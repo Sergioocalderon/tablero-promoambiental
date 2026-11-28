@@ -2681,8 +2681,10 @@ geotab.addin.alertasFallas = function () {
 
       // Teselas
       var n = Math.pow(2, z), pendientes = 0, errores = 0, total = 0, terminado = false;
-      function terminar() { if (terminado) return; terminado = true; if (total && errores === total) { var nota = document.createElement('div'); nota.textContent = 'Mapa base no disponible (sin conexión)'; nota.style.cssText = 'position:absolute;left:0;right:0;top:8px;text-align:center;font-size:11px;color:#64748b'; el.appendChild(nota); } listo(); }
-      function alTerminarTesela(fallo) { if (fallo) errores++; pendientes--; if (pendientes <= 0) terminar(); }
+      function terminar() { if (terminado) return; terminado = true;
+        if (total && errores === total) { var nota = document.createElement('div'); nota.textContent = 'Mapa base no disponible (sin conexión)'; nota.style.cssText = 'position:absolute;left:0;right:0;top:8px;text-align:center;font-size:11px;color:#64748b'; el.appendChild(nota); } listo(); }
+      function alTerminarTesela(fallo) { if (fallo) errores++; pendientes--;
+        if (pendientes <= 0) terminar(); }
       for (var tx = Math.floor(ox / TESELA); tx <= Math.floor((ox + W) / TESELA); tx++) {
         for (var ty = Math.floor(oy / TESELA); ty <= Math.floor((oy + H) / TESELA); ty++) {
           if (ty < 0 || ty >= n) continue;
@@ -2943,6 +2945,8 @@ geotab.addin.alertasFallas = function () {
       }, 'Intermitente'));
       pildoraInt.title = 'Se activó en las últimas ' + CONFIRMACION_HORAS + ' h y su último registro es inactivo: aparece y desaparece. Revisar cableado/conector del sensor.';
     }
+    fila.appendChild(celdaNivel);
+
     fila.appendChild(celdaFalla({
       fontFamily: "'Courier New', monospace", fontSize: '0.76rem', color: esBaja ? '#7AA6D6' : D.azul,
       fontWeight: '700', whiteSpace: 'nowrap'

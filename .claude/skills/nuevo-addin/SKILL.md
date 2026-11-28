@@ -106,6 +106,7 @@ Crear `_build_<slug>/cambios/YYYY-MM-DD_creacion-addin-<slug>.md` con: título y
 
 ## Paso 6 — Zip y entrega
 
+- Nada de `; if (` en una misma línea: el filtro del portal Copiloto rechaza el guardado (403 sin mensaje). Revisar con `python herramientas/revisar_filtro_copiloto.py <archivo.js>` antes de armar el zip.
 - Zip plano con `zipfile` de Python (`config.json`, `<archivoBase>.html`, `<archivoBase>.js`); en Git Bash no hay `zip`.
 - Copiarlo a la raíz del repo **y a `C:\Users\sergio.calderon\Downloads`** (siempre), y decir la ruta completa.
 - No hacer commit ni push sin que lo pida (el repo `tablero-promoambiental` es público); los zips y `_build_*` nuevos quedan sin commit hasta entonces.

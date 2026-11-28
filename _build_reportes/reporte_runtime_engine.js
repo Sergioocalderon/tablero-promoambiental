@@ -387,7 +387,8 @@
       return items.length ? {items: items, unit: 'eventos', color: '#2563eb', height: Math.max(200, items.length * 34)} : null;
     }, 'regla', 'Regla');
     [['velocidad', speed.length], ['ralenti', idle.length], ['pto', pto.length]].forEach(function(p){
-      var sec = byId(p[0]); if(sec) sec.classList.toggle('section-empty', p[1] === 0);
+      var sec = byId(p[0]);
+        if(sec) sec.classList.toggle('section-empty', p[1] === 0);
     });
   }
   function fmtSeconds(v){v=Math.round(v||0);var h=Math.floor(v/3600),m=Math.floor((v%3600)/60);return h?(h+' h '+String(m).padStart(2,'0')+' min'):(m+' min');}
@@ -637,7 +638,8 @@
         var total=0;
         var parts=[];
         spec.series.forEach(function(s){
-          var v=s.values[i]||0; if(!v) return;
+          var v=s.values[i]||0;
+            if(!v) return;
           var seg=document.createElement('div'); seg.className='bar-seg';
           seg.style.width=(v/max*100)+'%'; seg.style.background=s.color;
           track.appendChild(seg); total+=v;
@@ -661,7 +663,8 @@
         var col=document.createElement('div'); col.className='vbar-col';
         var total=0; var parts=[];
         spec.series.forEach(function(s){
-          var v=s.values[i]||0; if(!v) return;
+          var v=s.values[i]||0;
+            if(!v) return;
           var seg=document.createElement('div'); seg.className='vbar-seg';
           seg.style.height=(v/max*100)+'%'; seg.style.background=s.color;
           col.appendChild(seg); total+=v;
@@ -707,7 +710,8 @@
       var seg = document.createElement('div'); seg.className = 'vbar-seg evo-seg evo-stack';
       seg.style.height = (v / max * 100) + '%';
       types.forEach(function(t){
-        var n = st[t] || 0; if(!n || !v) return;
+        var n = st[t] || 0;
+          if(!n || !v) return;
         var part = document.createElement('div'); part.className = 'evo-part';
         part.style.height = (n / v * 100) + '%'; part.style.background = spec.colors[t];
         seg.appendChild(part);

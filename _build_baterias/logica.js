@@ -60,7 +60,8 @@
 
   function moda(valores) {
     var c = {}, mejor = null, nMejor = 0;
-    valores.forEach(function (x) { c[x] = (c[x] || 0) + 1; if (c[x] > nMejor || (c[x] === nMejor && x < mejor)) { mejor = x; nMejor = c[x]; } });
+    valores.forEach(function (x) { c[x] = (c[x] || 0) + 1;
+      if (c[x] > nMejor || (c[x] === nMejor && x < mejor)) { mejor = x; nMejor = c[x]; } });
     return mejor;
   }
 
@@ -175,7 +176,8 @@
       ultimoArranqueMs: ultimoArranqueMs, ultimoDatoMs: Math.max(ultimoEsrMs || 0, ultimoArranqueMs || 0) || null,
       resumen7d: s7, resumenPrev: sPrev
     };
-    function subir(nivel, motivo) { if (nivel > out.nivel) out.nivel = nivel; if (motivo) out.motivos.push(motivo); }
+    function subir(nivel, motivo) { if (nivel > out.nivel) out.nivel = nivel;
+      if (motivo) out.motivos.push(motivo); }
     function v1(x) { return (Math.round(x * 10) / 10).toFixed(1).replace('.', ','); }
 
     // 1) ESR de Geotab (referencia)

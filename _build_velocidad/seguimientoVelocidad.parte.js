@@ -36,7 +36,12 @@
     campana: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
     campanaOff: '<path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/>',
     pin: '<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>',
-    chevron: '<polyline points="9 18 15 12 9 6"/>'
+    chevron: '<polyline points="9 18 15 12 9 6"/>',
+    mapa: '<polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/>',
+    triangulo: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    velocimetro: '<path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
+    camion: '<rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/>',
+    sinSenal: '<line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>'
   };
   function crearIcono(nombre, lado, color) {
     var el = crear('span', { display: 'inline-flex', width: lado, height: lado, flex: 'none' });
@@ -68,7 +73,8 @@
     }).sort(function (a, b) {
       var d = ORDEN_ESTADO[a.ev.estado] - ORDEN_ESTADO[b.ev.estado];
       if (d) return d;
-      if (a.ev.estado === 'ALARMA') { var n = b.ev.severidad.nivel - a.ev.severidad.nivel; if (n) return n; }
+      if (a.ev.estado === 'ALARMA') { var n = b.ev.severidad.nivel - a.ev.severidad.nivel;
+        if (n) return n; }
       return (b.ev.velocidad || 0) - (a.ev.velocidad || 0);
     });
   }
@@ -162,22 +168,37 @@
   }
 
   // Botón "Mapa": abre la última posición del vehículo (la que informa Geotab) en una pestaña nueva.
-  function botonMapa(f) {
+  function posicionDe(f) {
     var inf = datos.info[f.v.id];
-    var hayPosicion = inf && typeof inf.lat === 'number' && typeof inf.lon === 'number' && !(inf.lat === 0 && inf.lon === 0);
+    return inf && typeof inf.lat === 'number' && typeof inf.lon === 'number' && !(inf.lat === 0 && inf.lon === 0) ? inf : null;
+  }
+  function enlazarMapa(a, inf) {
+    a.href = 'https://www.google.com/maps/search/?api=1&query=' + inf.lat + ',' + inf.lon;
+    a.target = '_blank'; a.rel = 'noopener noreferrer';
+    a.title = 'Ver en el mapa: última posición reportada hace ' + fmtDuracion((datos.ahora - inf.t) / 1000);
+  }
+  function botonMapa(f) {
+    var inf = posicionDe(f), hayPosicion = !!inf;
     var a = crear('a', {
       display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', padding: '10px', borderRadius: '8px', textDecoration: 'none',
       background: D.panelSoft, color: hayPosicion ? D.text : D.faint, fontSize: '0.88rem', fontWeight: '600', border: '1px solid ' + D.border
     });
-    a.appendChild(crearIcono('pin', '15px', hayPosicion ? D.text : D.faint));
-    a.appendChild(crear('span', {}, hayPosicion ? 'Mapa' : 'Sin posición'));
-    if (hayPosicion) {
-      a.href = 'https://www.google.com/maps/search/?api=1&query=' + inf.lat + ',' + inf.lon;
-      a.target = '_blank'; a.rel = 'noopener noreferrer';
-      a.title = 'Última posición reportada hace ' + fmtDuracion((datos.ahora - inf.t) / 1000);
-    }
+    a.appendChild(crearIcono(hayPosicion ? 'mapa' : 'pin', '16px', hayPosicion ? D.text : D.faint));
+    a.appendChild(crear('span', {}, hayPosicion ? 'Ver Mapa' : 'Sin posición'));
+    if (hayPosicion) enlazarMapa(a, inf);
     return a;
   }
+  // Botón chico (solo ícono) para las tablas.
+  function botonMapaChico(f) {
+    var inf = posicionDe(f);
+    var a = crear('a', { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '34px', height: '34px', borderRadius: '8px',
+      background: D.panelSoft, border: '1px solid ' + D.border, textDecoration: 'none' });
+    a.appendChild(crearIcono('mapa', '17px', inf ? D.verde : D.faint));
+    if (inf) enlazarMapa(a, inf); else a.title = 'Sin posición reportada';
+    a.setAttribute('aria-label', inf ? 'Ver ' + f.v.nombre + ' en el mapa' : 'Sin posición');
+    return a;
+  }
+  function haceTexto(t) { return t === null || t === undefined ? 'Sin lectura' : 'Hace ' + fmtDuracion((datos.ahora - t) / 1000); }
 
   // --- Zona principal: las alarmas ---------------------------------------------------------
   function tarjetaAlarma(f) {
@@ -188,16 +209,19 @@
     });
 
     var arriba = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '8px 18px', justifyContent: 'space-between', alignItems: 'flex-start' });
-    var izq = crear('div', { flex: '1 1 150px', minWidth: '140px' });
+    var izq = crear('div', { flex: '1 1 200px', minWidth: '140px' });
     var sev = crear('div', { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.85rem', color: D.muted });
     sev.appendChild(puntoPulso(color));
     sev.appendChild(crear('span', {}, 'Severidad ' + NOMBRE_SEVERIDAD[nivel]));
+    if (nivel === 3) sev.appendChild(crear('span', { fontSize: '0.95rem' }, '🚨'));
+    else sev.appendChild(crearIcono('triangulo', '15px', color));
     izq.appendChild(sev);
-    izq.appendChild(crear('div', { fontSize: '1.4rem', fontWeight: '800', color: D.text, marginTop: '4px', letterSpacing: '-0.01em' }, f.v.nombre));
+    izq.appendChild(crear('div', { fontSize: '1.3rem', fontWeight: '800', color: D.text, marginTop: '4px', letterSpacing: '-0.01em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, f.v.nombre));
+    izq.lastChild.title = f.v.nombre;
     izq.appendChild(crear('div', { fontSize: '0.88rem', color: D.muted, marginTop: '1px' }, f.v.ciudad));
     arriba.appendChild(izq);
 
-    var der = crear('div', { flex: '1 1 210px', minWidth: '190px', maxWidth: '300px' });
+    var der = crear('div', { flex: '1 1 170px', minWidth: '150px', maxWidth: '300px' });   // 200 + 170 + hueco caben en la tarjeta de 400 px
     var velocidad = numeroTabular(crear('div', { textAlign: 'right', color: color, lineHeight: '1', marginBottom: '6px' }));
     velocidad.appendChild(crear('span', { fontSize: '2.3rem', fontWeight: '800', letterSpacing: '-0.02em' }, fmtKmh(ev.velocidad)));
     velocidad.appendChild(crear('span', { fontSize: '1.1rem', fontWeight: '700', marginLeft: '5px' }, 'km/h'));
@@ -216,9 +240,12 @@
     return tarjeta;
   }
 
-  function tituloSeccion(texto, color, detalle) {
-    var t = crear('h2', { margin: '0', fontSize: '1.7rem', fontWeight: '800', color: color, letterSpacing: '0.005em' }, texto);
-    if (detalle) t.appendChild(crear('span', { fontSize: '1.2rem', fontWeight: '500', color: D.textSoft, marginLeft: '10px' }, detalle));
+  // detalle: pastilla ámbar al lado del título (p. ej. "En alerta").
+  function tituloSeccion(texto, color, detalle, icono) {
+    var t = crear('h2', { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '10px', margin: '0', fontSize: '1.7rem', fontWeight: '800', color: color, letterSpacing: '0.005em' });
+    if (icono) t.appendChild(crearIcono(icono, '26px', color));
+    t.appendChild(crear('span', {}, texto));
+    if (detalle) t.appendChild(crear('span', { fontSize: '0.95rem', fontWeight: '700', color: D.amarillo, background: 'rgba(250,204,21,0.12)', border: '1px solid ' + D.amarillo, borderRadius: '999px', padding: '3px 12px', letterSpacing: '0' }, detalle));
     return t;
   }
 
@@ -226,7 +253,7 @@
     var cont = vaciar(elementos.alarmas);
     var alarmas = filas.filter(function (f) { return f.ev.estado === 'ALARMA'; });
     if (alarmas.length) {
-      cont.appendChild(tituloSeccion((alarmas.length === 1 ? 'VEHÍCULO' : 'VEHÍCULOS') + ' SOBRE ' + LIMITE_KMH + ' km/h', D.rojo));
+      cont.appendChild(tituloSeccion((alarmas.length === 1 ? 'VEHÍCULO' : 'VEHÍCULOS') + ' SOBRE ' + LIMITE_KMH + ' km/h', D.rojo, null, 'triangulo'));
       cont.appendChild(crear('div', { fontSize: '0.82rem', color: D.muted, margin: '4px 0 14px' },
         'La alarma se activa cuando pasan de ' + LIMITE_KMH + ' km/h durante ' + SEGUNDOS_SOSTENIDO + ' s o más. Primero los más graves.'));
       var rejilla = crear('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 400px), 1fr))', gap: '16px' });
@@ -245,57 +272,112 @@
     var cont = vaciar(elementos.vigilancia);
     var sobre = filas.filter(function (f) { return f.ev.estado === 'SOBRE'; });
     if (!sobre.length) return;
-    cont.appendChild(tituloSeccion('ACABAN DE PASAR EL LÍMITE', D.text, '(En alerta)'));
+    cont.appendChild(tituloSeccion('ACABAN DE PASAR EL LÍMITE', D.text, 'En alerta'));
     cont.appendChild(crear('div', { fontSize: '0.82rem', color: D.muted, margin: '4px 0 8px' },
       'Todavía no cumplen los ' + SEGUNDOS_SOSTENIDO + ' s de la regla. Si siguen así, pasan a alarma.'));
-    sobre.forEach(function (f, i) {
-      var fila = crear('div', { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 22px', padding: '12px 4px', borderTop: i ? '1px solid ' + D.borde2 : '1px solid ' + D.borde2 });
-      fila.appendChild(crear('div', { flex: '0 0 170px', color: D.text, fontSize: '0.98rem' }, f.v.nombre));
-      fila.appendChild(numeroTabular(crear('div', { flex: '0 0 90px', fontWeight: '800', fontSize: '1.05rem', color: D.amarillo }, fmtKmh(f.ev.velocidad) + ' km/h')));
-      var avance = crear('div', { flex: '1 1 240px', display: 'flex', alignItems: 'center', gap: '16px' });
-      var pista = crear('div', { flex: '1', height: '10px', borderRadius: '5px', background: D.border, overflow: 'hidden' });
-      pista.appendChild(crear('div', { height: '100%', borderRadius: '5px', width: Math.min(100, f.ev.duracionS / SEGUNDOS_SOSTENIDO * 100) + '%', background: D.amarillo }));
-      avance.appendChild(pista);
-      avance.appendChild(numeroTabular(crear('span', { fontSize: '0.85rem', color: D.textSoft, whiteSpace: 'nowrap', minWidth: '62px', textAlign: 'right' }, Math.round(f.ev.duracionS) + ' de ' + SEGUNDOS_SOSTENIDO + ' s')));
-      fila.appendChild(avance);
-      cont.appendChild(fila);
+    sobre.forEach(function (f) { cont.appendChild(tarjetaVigilancia(f)); });
+  }
+
+  // v1.4 (diseño de referencia): tarjeta con borde ámbar; barra con globo "⚠ N s", marcas cada 10 s y anillo "N s de 30 s".
+  function tarjetaVigilancia(f) {
+    var seg = Math.round(f.ev.duracionS), pct = Math.min(100, f.ev.duracionS / SEGUNDOS_SOSTENIDO * 100);
+    var tarjeta = crear('div', { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '14px 28px', padding: '18px 24px', marginTop: '10px',
+      borderRadius: '12px', background: D.panel, border: '1.5px solid ' + D.amarillo, boxShadow: '0 0 16px rgba(250,204,21,0.12)' });
+
+    var izq = crear('div', { display: 'flex', alignItems: 'center', gap: '16px', flex: '0 0 auto' });
+    izq.appendChild(crear('div', { color: D.text, fontSize: '1.15rem', fontWeight: '800', whiteSpace: 'nowrap' }, f.v.nombre));
+    var vel = numeroTabular(crear('div', { display: 'flex', alignItems: 'center', gap: '6px', color: D.amarillo, fontWeight: '800', fontSize: '1.15rem', whiteSpace: 'nowrap' }));
+    vel.appendChild(crearIcono('velocimetro', '18px', D.amarillo));
+    vel.appendChild(crear('span', {}, fmtKmh(f.ev.velocidad) + ' km/h'));
+    izq.appendChild(vel);
+    tarjeta.appendChild(izq);
+
+    var caja = crear('div', { flex: '1 1 260px', position: 'relative', padding: '38px 0 22px' });
+    var pista = crear('div', { position: 'relative', height: '12px', borderRadius: '6px', background: D.border });
+    pista.appendChild(crear('div', { position: 'absolute', left: '0', top: '0', bottom: '0', width: pct + '%', borderRadius: '6px',
+      background: 'linear-gradient(90deg, #FDE047, #F59E0B)', boxShadow: '0 0 10px rgba(250,204,21,0.45)' }));
+    [10, 20].forEach(function (s10) {
+      pista.appendChild(crear('div', { position: 'absolute', top: '0', bottom: '0', width: '1px', left: (s10 / SEGUNDOS_SOSTENIDO * 100) + '%', background: 'rgba(148,163,184,0.45)' }));
     });
+    caja.appendChild(pista);
+    // Globo sobre la punta de la barra (se mantiene dentro de la caja cerca de los bordes).
+    var x = Math.max(6, Math.min(94, pct));
+    var globo = crear('div', { position: 'absolute', top: '0', left: x + '%', transform: 'translateX(-50%)', display: 'flex', alignItems: 'center', gap: '5px',
+      padding: '3px 10px', borderRadius: '8px', background: D.amarillo, color: '#1E222D', fontWeight: '800', fontSize: '0.9rem', whiteSpace: 'nowrap' });
+    globo.appendChild(crearIcono('triangulo', '15px', '#1E222D'));
+    globo.appendChild(numeroTabular(crear('span', {}, seg + ' s')));
+    globo.appendChild(crear('span', { position: 'absolute', left: '50%', bottom: '-5px', width: '10px', height: '10px', marginLeft: '-5px', background: D.amarillo, transform: 'rotate(45deg)' }));
+    caja.appendChild(globo);
+    [[0, '0 s'], [10, '10 s'], [20, '20 s'], [SEGUNDOS_SOSTENIDO, SEGUNDOS_SOSTENIDO + ' s (Límite)']].forEach(function (m) {
+      var p = m[0] / SEGUNDOS_SOSTENIDO * 100;
+      var estilo = { position: 'absolute', bottom: '0', fontSize: '0.75rem', color: D.muted, whiteSpace: 'nowrap' };
+      if (p === 0) estilo.left = '0'; else if (p === 100) estilo.right = '0'; else { estilo.left = p + '%'; estilo.transform = 'translateX(-50%)'; }
+      caja.appendChild(crear('span', estilo, m[1]));
+    });
+    tarjeta.appendChild(caja);
+
+    var der = crear('div', { display: 'flex', alignItems: 'center', gap: '12px', flex: '0 0 auto' });
+    var R = 13, C = 2 * Math.PI * R;
+    var anillo = crear('span', { display: 'inline-flex', width: '34px', height: '34px' });
+    anillo.setAttribute('aria-hidden', 'true');
+    anillo.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 34 34" width="34" height="34">' +
+      '<circle cx="17" cy="17" r="' + R + '" fill="none" stroke="' + D.border + '" stroke-width="4"/>' +
+      '<circle cx="17" cy="17" r="' + R + '" fill="none" stroke="' + D.amarillo + '" stroke-width="4" stroke-linecap="round" stroke-dasharray="' +
+      (C * pct / 100).toFixed(1) + ' ' + C.toFixed(1) + '" transform="rotate(-90 17 17)"/></svg>';
+    der.appendChild(anillo);
+    var cuenta = numeroTabular(crear('div', { fontSize: '1.5rem', whiteSpace: 'nowrap', color: D.textSoft }));
+    cuenta.appendChild(crear('span', { color: D.amarillo, fontWeight: '800' }, seg + ' s'));
+    cuenta.appendChild(crear('span', {}, ' de ' + SEGUNDOS_SOSTENIDO + ' s'));
+    der.appendChild(cuenta);
+    tarjeta.appendChild(der);
+    return tarjeta;
   }
 
   // --- El resto de la flota, plegado ---------------------------------------------------------
+  // v1.4 (diseño de referencia): tabla enmarcada, "Hace …", botón de mapa por fila y fila resaltada al pasar el mouse.
   function tablaOscura(filas) {
-    var tabla = crear('table', { width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem', fontFamily: T.font });
+    var tabla = crear('table', { width: '100%', borderCollapse: 'collapse', fontSize: '0.92rem', fontFamily: T.font });
     var cab = crear('tr');
-    ['Vehículo', 'Ciudad', 'Velocidad', 'Última lectura'].forEach(function (t, i) {
-      cab.appendChild(crear('th', { padding: '8px 14px', textAlign: i === 2 ? 'right' : 'left', fontSize: '0.75rem', fontWeight: '700', color: D.muted, background: 'rgba(0,0,0,0.18)' }, t));
+    ['Vehículo', 'Ciudad o grupo', 'Velocidad', 'Última lectura', 'Acciones'].forEach(function (t, i) {
+      cab.appendChild(crear('th', { padding: '12px 18px', textAlign: i === 4 ? 'right' : 'left', fontSize: '0.75rem', fontWeight: '700', color: D.muted,
+        textTransform: 'uppercase', letterSpacing: '0.04em', background: 'rgba(0,0,0,0.18)', whiteSpace: 'nowrap' }, t));
     });
     var thead = crear('thead'); thead.appendChild(cab); tabla.appendChild(thead);
     var cuerpo = crear('tbody');
     filas.forEach(function (f) {
       var tr = crear('tr', { borderTop: '1px solid ' + D.borde2 });
+      tr.addEventListener('mouseenter', function () { tr.style.background = 'rgba(0,208,132,0.06)'; });
+      tr.addEventListener('mouseleave', function () { tr.style.background = 'transparent'; });
+      var enMovimiento = f.ev.estado === 'NORMAL';
       var celdas = [
-        crear('b', { color: D.text }, f.v.nombre), f.v.ciudad,
-        numeroTabular(crear('span', {}, f.ev.velocidad === null ? '—' : fmtKmh(f.ev.velocidad) + ' km/h')),
-        f.ev.t === null ? 'sin lectura' : 'hace ' + fmtDuracion((datos.ahora - f.ev.t) / 1000)
+        crear('span', { color: D.text, fontWeight: '600', whiteSpace: 'nowrap' }, f.v.nombre), f.v.ciudad,
+        numeroTabular(crear('span', { color: enMovimiento ? D.verde : D.textSoft, fontWeight: enMovimiento ? '700' : '400', whiteSpace: 'nowrap' },
+          f.ev.velocidad === null ? '—' : fmtKmh(f.ev.velocidad) + ' km/h')),
+        crear('span', { color: D.muted, whiteSpace: 'nowrap' }, haceTexto(f.ev.t)),
+        botonMapaChico(f)
       ];
       celdas.forEach(function (c, i) {
-        var td = crear('td', { padding: '8px 14px', color: D.textSoft, textAlign: i === 2 ? 'right' : 'left' });
+        var td = crear('td', { padding: '10px 18px', color: D.textSoft, textAlign: i === 4 ? 'right' : 'left', verticalAlign: 'middle' });
         if (c && c.nodeType) td.appendChild(c); else td.textContent = c;
         tr.appendChild(td);
       });
       cuerpo.appendChild(tr);
     });
     tabla.appendChild(cuerpo);
-    var envoltorio = crear('div', { overflowX: 'auto' });
-    envoltorio.appendChild(tabla);
-    return envoltorio;
+    var marco = crear('div', { margin: '0 16px 16px', border: '1px solid ' + D.border, borderRadius: '10px', overflowX: 'auto', background: D.panel });
+    marco.appendChild(tabla);
+    return marco;
   }
 
-  function plegable(clave, titulo, filas) {
+  function plegable(clave, titulo, filas, icono) {
     var d = document.createElement('details');
     aplicarEstilo(d, { background: D.plegable, borderRadius: '10px', overflow: 'hidden' });
     var resumen = crear('summary', { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 18px', cursor: 'pointer', fontWeight: '700', fontSize: '1rem', color: D.text, listStyle: 'none' });
-    resumen.appendChild(crear('span', {}, titulo + ' (' + filas.length + ')'));
+    var izq = crear('span', { display: 'inline-flex', alignItems: 'center', gap: '12px' });
+    izq.appendChild(crearIcono(icono, '22px', D.muted));
+    izq.appendChild(crear('span', {}, titulo));
+    izq.appendChild(numeroTabular(crear('span', { fontSize: '0.85rem', fontWeight: '700', color: D.textSoft, background: D.border, borderRadius: '999px', padding: '2px 10px' }, String(filas.length))));
+    resumen.appendChild(izq);
     var flecha = crearIcono('chevron', '18px', D.text);
     flecha.style.transition = REDUCIR_MOVIMIENTO ? 'none' : 'transform 0.15s';
     resumen.appendChild(flecha);
@@ -310,8 +392,8 @@
 
   function pintarResto(filas) {
     var cont = vaciar(elementos.resto);
-    cont.appendChild(plegable('mov', 'En movimiento, bajo el límite', filas.filter(function (f) { return f.ev.estado === 'NORMAL'; })));
-    cont.appendChild(plegable('quietos', 'Sin movimiento o sin señal', filas.filter(function (f) { return f.ev.estado === 'DETENIDO' || f.ev.estado === 'SIN_SENAL'; })));
+    cont.appendChild(plegable('mov', 'En movimiento, bajo el límite', filas.filter(function (f) { return f.ev.estado === 'NORMAL'; }), 'camion'));
+    cont.appendChild(plegable('quietos', 'Sin movimiento o sin señal', filas.filter(function (f) { return f.ev.estado === 'DETENIDO' || f.ev.estado === 'SIN_SENAL'; }), 'sinSenal'));
   }
 
   function pintar() {
@@ -433,7 +515,7 @@
     nota.appendChild(crear('p', { margin: '6px 0 0', maxWidth: '760px' },
       'Usa la velocidad del motor en carretera, la misma señal de la regla V_VELOCIDAD MAYOR A 50 KM/H, con los últimos ' + VENTANA_MIN + ' minutos de cada vehículo. ' +
       'La severidad sale del pico de la racha: baja de 50 a menos de 60 km/h, media de 60 a menos de 70 y alta desde 70. ' +
-      'El tiempo sobre el límite se mide entre lecturas. El botón Mapa abre la última posición que reportó el equipo. ' +
+      'El tiempo sobre el límite se mide entre lecturas. El botón Ver Mapa abre la última posición que reportó el equipo. ' +
       'La alarma suena y se ve solo con esta pantalla abierta y visible; los excesos con la pantalla cerrada quedan en las reglas de Geotab.'));
     raiz.appendChild(nota);
     ajustarAlturaRaiz();

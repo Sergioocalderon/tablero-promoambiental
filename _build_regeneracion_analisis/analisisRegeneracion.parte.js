@@ -180,8 +180,10 @@
 
     // Tendencia diaria
     var dias = [], vistos = {};
-    for (var t = datosCache.desde; t <= datosCache.hasta; t += MS_DIA) { var k = claveDia(t); if (!vistos[k]) { vistos[k] = true; dias.push({ clave: k, ms: t }); } }
-    var kFin = claveDia(datosCache.hasta); if (!vistos[kFin]) dias.push({ clave: kFin, ms: datosCache.hasta });
+    for (var t = datosCache.desde; t <= datosCache.hasta; t += MS_DIA) { var k = claveDia(t);
+      if (!vistos[k]) { vistos[k] = true; dias.push({ clave: k, ms: t }); } }
+    var kFin = claveDia(datosCache.hasta);
+      if (!vistos[kFin]) dias.push({ clave: kFin, ms: datosCache.hasta });
     var porDiaReg = {}, porDiaSol = {};
     filtrados.forEach(function (r) {
       r.regeneraciones.forEach(function (e) { var c = claveDia(e.inicio); porDiaReg[c] = (porDiaReg[c] || 0) + 1; });

@@ -16,6 +16,8 @@ import json
 import pathlib
 import zipfile
 
+from revisar_filtro_copiloto import exigir_sin_bloqueos   # filtro WAF de Copiloto (informe Connect 25/11/2026)
+
 CARPETA_REPO = pathlib.Path(__file__).resolve().parent.parent
 CARPETA = CARPETA_REPO / '_build_baterias'
 UI_COMUN = CARPETA_REPO / '_build_regeneracion_comun' / 'ui.js'
@@ -38,7 +40,8 @@ HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div id="validacionBateriasRoot"></div>
-  <script src="validacionBaterias.js"></script>
+  <!-- ?v= obliga al navegador a bajar el js nuevo en cada versión (si no, MyGeotab sirve el viejo de caché) -->
+  <script src="validacionBaterias.js?v=__VERSION__"></script>
 </body>
 </html>
 """ % CHART_JS
@@ -47,10 +50,10 @@ HTML = """<!DOCTYPE html>
 def main():
     piezas = [CARPETA / 'logica.js', CARPETA / 'datos.js', UI_COMUN, CARPETA / f'{ARCHIVO}.parte.js']
     js = CABECERA_JS + ''.join(p.read_text(encoding='utf-8') for p in piezas) + '\n};\n'
+    exigir_sin_bloqueos(js, f'{ARCHIVO}.js')
     (CARPETA / f'{ARCHIVO}.js').write_text(js, encoding='utf-8', newline='\n')
-    (CARPETA / f'{ARCHIVO}.html').write_text(HTML, encoding='utf-8', newline='\n')
-
     config = json.loads((CARPETA / 'config.json').read_text(encoding='utf-8'))
+    (CARPETA / f'{ARCHIVO}.html').write_text(HTML.replace('__VERSION__', config['version']), encoding='utf-8', newline='\n')
     destino = CARPETA_REPO / 'ValidacionBaterias_addin.zip'
     with zipfile.ZipFile(destino, 'w', zipfile.ZIP_DEFLATED) as z:
         for f in ('config.json', f'{ARCHIVO}.html', f'{ARCHIVO}.js'):

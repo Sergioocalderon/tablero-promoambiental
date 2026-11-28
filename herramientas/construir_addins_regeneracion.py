@@ -16,6 +16,8 @@ import pathlib
 import sys
 import zipfile
 
+from revisar_filtro_copiloto import exigir_sin_bloqueos   # filtro WAF de Copiloto (informe Connect 25/11/2026)
+
 CARPETA_REPO = pathlib.Path(__file__).resolve().parent.parent
 COMUN = CARPETA_REPO / '_build_regeneracion_comun'
 PIEZAS_COMUNES = ['logica_1_hollin.js', 'logica_2_lampara.js', 'datos.js', 'ui.js']
@@ -43,7 +45,8 @@ HTML = """<!DOCTYPE html>
 {chart}</head>
 <body>
   <div id="{root}"></div>
-  <script src="{archivo}.js"></script>
+  <!-- ?v= obliga al navegador a bajar el js nuevo en cada versión (si no, MyGeotab sirve el viejo de caché) -->
+  <script src="{archivo}.js?v={version}"></script>
 </body>
 </html>
 """
@@ -55,12 +58,12 @@ def armar(nombre):
     parte = (carpeta / f'{archivo}.parte.js').read_text(encoding='utf-8')
     comunes = ''.join((COMUN / p).read_text(encoding='utf-8') for p in PIEZAS_COMUNES)
     js = CABECERA_JS.format(carpeta=carpeta_n, archivo=archivo, global_=global_) + comunes + '\n' + parte + '\n};\n'
+    exigir_sin_bloqueos(js, f'{archivo}.js')
     (carpeta / f'{archivo}.js').write_text(js, encoding='utf-8', newline='\n')
-    chart = f'  <script src="{CHART_JS}"></script>\n' if usa_chart else ''
-    html = HTML.format(archivo=archivo, root=root, chart=chart)
-    (carpeta / f'{archivo}.html').write_text(html, encoding='utf-8', newline='\n')
-
     config = json.loads((carpeta / 'config.json').read_text(encoding='utf-8'))
+    chart = f'  <script src="{CHART_JS}"></script>\n' if usa_chart else ''
+    html = HTML.format(archivo=archivo, root=root, chart=chart, version=config['version'])
+    (carpeta / f'{archivo}.html').write_text(html, encoding='utf-8', newline='\n')
     destino = CARPETA_REPO / zip_n
     with zipfile.ZipFile(destino, 'w', zipfile.ZIP_DEFLATED) as z:
         for f in ('config.json', f'{archivo}.html', f'{archivo}.js'):

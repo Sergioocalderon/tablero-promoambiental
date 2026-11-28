@@ -7,7 +7,7 @@
   var api = null;
   var state = null;
 
-  // Volumen medido el 2026-10-27 (83 vehículos en alcance, 30 días, TODA la
+  // Volumen medido el 2026-10-27 (83 vehículos en alcance, hoy toda la flota activa ~86; 30 días, TODA la
   // flota): hollín ~4.000 filas/día, ignición ~860, lámpara ~250, interruptor
   // ~260. Tramos de 5 días dejan el hollín en ~20.000 filas (3 MB), muy bajo el
   // tope de página de 50.000; si algún tramo lo alcanzara igual, se parte a la
@@ -56,7 +56,8 @@
     if (err.message) return err.message;
     if (err.error) return typeof err.error === 'string' ? err.error : describirError(err.error);
     if (err.name) return err.name;
-    try { var t = JSON.stringify(err); if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
+    try { var t = JSON.stringify(err);
+      if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
     return 'Error al consultar Geotab (sin detalle -- ver consola del navegador, F12).';
   }
 
@@ -66,45 +67,35 @@
     return (texto || '').toLowerCase().replace(/(^|[^a-záéíóúñü])([a-záéíóúñü])/g, function (_, pre, letra) { return pre + letra.toUpperCase(); });
   }
 
-  // --- Alcance: vehículos dentro de los grupos de la regla de saturación DPF ---
+  // --- Alcance: todos los vehículos activos dentro del grupo raíz (NOMBRE_GRUPO_RAIZ) ---
   var alcanceCache = null;
 
   function obtenerAlcance() {
     if (alcanceCache) return Promise.resolve(alcanceCache);
     return Promise.all([
-      apiCall('Get', { typeName: 'Rule' }),
       apiCall('Get', { typeName: 'Device' }),
       apiCall('Get', { typeName: 'Group' })
     ]).then(function (r) {
-      var reglas = r[0] || [], devices = r[1] || [], grupos = r[2] || [];
-      var regla = null, objetivo = NOMBRE_REGLA_ALCANCE.trim().toUpperCase();
-      for (var i = 0; i < reglas.length && !regla; i++) if (reglas[i].id === ID_REGLA_ALCANCE) regla = reglas[i];
-      for (var j = 0; j < reglas.length && !regla; j++) if ((reglas[j].name || '').trim().toUpperCase() === objetivo) regla = reglas[j];
-      if (!regla) throw new Error("No se encontró la regla de alcance '" + NOMBRE_REGLA_ALCANCE + "' (id " + ID_REGLA_ALCANCE + ") en Geotab.");
-
+      var devices = r[0] || [], grupos = r[1] || [];
       var porId = {}, padre = {};
       grupos.forEach(function (g) { if (g && g.id) porId[g.id] = g; });
       grupos.forEach(function (g) { (g.children || []).forEach(function (h) { padre[idDe(h)] = g.id; }); });
-      var raiz = null;
-      grupos.forEach(function (g) { if (!raiz && g && typeof g.name === 'string' && g.name.trim().indexOf('*') === 0) raiz = g; });
+      var objetivo = NOMBRE_GRUPO_RAIZ.trim().toLowerCase(), raiz = null;
+      grupos.forEach(function (g) { if (!raiz && g && typeof g.name === 'string' && g.name.trim().toLowerCase() === objetivo) raiz = g; });
+      if (!raiz) throw new Error("No se encontró el grupo '" + NOMBRE_GRUPO_RAIZ + "' en Geotab.");
       var raizHijos = {};
-      ((raiz && raiz.children) || []).forEach(function (h) { raizHijos[idDe(h)] = true; });
+      (raiz.children || []).forEach(function (h) { raizHijos[idDe(h)] = true; });
 
-      var idsRegla = {};
-      (regla.groups || []).forEach(function (g) { idsRegla[idDe(g)] = true; });
-      var sinGrupos = !(regla.groups && regla.groups.length);   // sin grupos = alcance total (comportamiento de Geotab)
-
-      function enAlcance(gid) {
-        for (var d = 0; gid && d < 30; d++) {
-          if (idsRegla[gid]) return true;
-          gid = padre[gid];
-        }
+      function dentroDeRaiz(gid) {
+        for (var d = 0; gid && d < 30; d++) { if (gid === raiz.id) return true; gid = padre[gid]; }
         return false;
       }
 
-      var vehiculos = [];
+      var ahora = Date.now(), vehiculos = [];
       devices.forEach(function (dev) {
-        if (!sinGrupos && !(dev.groups || []).some(function (g) { return enAlcance(idDe(g)); })) return;
+        if (!(dev.groups || []).some(function (g) { return dentroDeRaiz(idDe(g)); })) return;
+        var hasta = dev.activeTo ? Date.parse(dev.activeTo) : NaN;
+        if (!isNaN(hasta) && hasta < ahora) return;                       // dado de baja
         var ciudad = null, marca = null;
         (dev.groups || []).forEach(function (g) {
           var gid = idDe(g);

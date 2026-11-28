@@ -1,7 +1,7 @@
 {
     "name": "Reportes de Regeneraciones DPF",
     "supportEmail": "sergio.calderon@promoambientaldistrito.com",
-    "version": "1.2",
+    "version": "1.4",
     "enableViewSecurityId": true,
     "items": [
         {

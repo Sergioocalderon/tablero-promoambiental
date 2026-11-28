@@ -65,7 +65,8 @@ geotab.addin.validacionBaterias = function () {
 
   function moda(valores) {
     var c = {}, mejor = null, nMejor = 0;
-    valores.forEach(function (x) { c[x] = (c[x] || 0) + 1; if (c[x] > nMejor || (c[x] === nMejor && x < mejor)) { mejor = x; nMejor = c[x]; } });
+    valores.forEach(function (x) { c[x] = (c[x] || 0) + 1;
+      if (c[x] > nMejor || (c[x] === nMejor && x < mejor)) { mejor = x; nMejor = c[x]; } });
     return mejor;
   }
 
@@ -180,7 +181,8 @@ geotab.addin.validacionBaterias = function () {
       ultimoArranqueMs: ultimoArranqueMs, ultimoDatoMs: Math.max(ultimoEsrMs || 0, ultimoArranqueMs || 0) || null,
       resumen7d: s7, resumenPrev: sPrev
     };
-    function subir(nivel, motivo) { if (nivel > out.nivel) out.nivel = nivel; if (motivo) out.motivos.push(motivo); }
+    function subir(nivel, motivo) { if (nivel > out.nivel) out.nivel = nivel;
+      if (motivo) out.motivos.push(motivo); }
     function v1(x) { return (Math.round(x * 10) / 10).toFixed(1).replace('.', ','); }
 
     // 1) ESR de Geotab (referencia)
@@ -289,7 +291,8 @@ geotab.addin.validacionBaterias = function () {
     if (err.message) return err.message;
     if (err.error) return typeof err.error === 'string' ? err.error : describirError(err.error);
     if (err.name) return err.name;
-    try { var t = JSON.stringify(err); if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
+    try { var t = JSON.stringify(err);
+      if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
     return 'Error al consultar Geotab (sin detalle -- ver consola del navegador, F12).';
   }
 
@@ -684,14 +687,56 @@ geotab.addin.validacionBaterias = function () {
   var REFRESCO_MS = 30 * 60 * 1000;     // el ESR y el mínimo de arranque cambian por días, no por minutos
   var elementos = {};
   var datos = null;                     // { filas, ahoraMs }
-  var filtros = { ciudad: '', sistema: '', estado: '', texto: '' };
+  var filtros = { ciudad: '', sistema: '', estado: '', texto: '', rapido: '' };
   var seleccionado = null;              // id del vehículo con detalle abierto
   var graficoActual = null;
   var cargando = false;
   var temporizador = null;
 
-  var COLOR_NORMAL = { fondo: '#EAF4DF', texto: '#3F6B12', borde: '#C5E0A5' };
   var ORDEN_ESTADOS = ['Alerta', 'Revisar', 'Vigilar', 'Normal', 'Sin datos'];
+
+  // v1.5: tema oscuro, el mismo de Seguimiento de Velocidad y Regeneraciones. Se pisan los colores del kit ui.js SOLO
+  // en este add-in (cada add-in lleva su propia copia de ui.js dentro de su js); las funciones de ui.js leen T al pintar.
+  var OSCURO = {
+    primary: '#00D084', primaryDark: '#00D084', primarySoft: 'rgba(0,208,132,0.14)',
+    ink: '#F1F5F9', body: '#CBD5E1', muted: '#94A3B8',
+    surface: '#1E222D', canvas: '#131722', border: '#2A2E39', borderStrong: '#374151',
+    danger: '#FF4D4F', dangerSoft: 'rgba(255,77,79,0.10)', dangerBorder: '#7F1D1D'
+  };
+  Object.keys(OSCURO).forEach(function (k) { T.color[k] = OSCURO[k]; });
+  T.shadow.card = 'none';
+  var AMBAR = '#FBBF24';               // dato viejo (ESR desactualizado)
+  // Controles de formulario de ui.js traen fondo blanco fijo: se pasan a oscuro.
+  function oscurecerControl(el) { aplicarEstilo(el, { background: T.color.surface, color: T.color.ink, border: '1px solid ' + T.color.borderStrong, colorScheme: 'dark' }); return el; }
+  // MyGeotab deja el resto de la página en blanco: el fondo oscuro llega hasta el borde inferior de la ventana.
+  function ajustarAlturaRaiz() {
+    var raiz = document.getElementById('validacionBateriasRoot');
+    if (raiz) raiz.style.minHeight = Math.max(300, window.innerHeight - Math.max(0, raiz.getBoundingClientRect().top)) + 'px';
+  }
+  // v1.4 (diseño de referencia): color sólido por estado; texto blanco con contraste suficiente en todos.
+  var COLOR_ESTADO = { 'Alerta': '#C81E1E', 'Revisar': '#C2410C', 'Vigilar': '#A16207', 'Normal': '#15803D', 'Sin datos': '#64748B' };
+  var CRITERIO_ESTADO = {
+    'Alerta': 'ESR < ' + ESR_ALERTA + ' o falla grave', 'Revisar': 'ESR bajo, caída o sin recuperar',
+    'Vigilar': 'Mínimo de arranque bajo', 'Normal': 'Sin novedad', 'Sin datos': 'Sin ESR ni arranques suficientes'
+  };
+  // Filtros rápidos del panel lateral: [clave, texto, condición]
+  var FILTROS_RAPIDOS = [
+    ['sinDatos', 'Sin datos nuevos', function (f) { return f.estado === 'Sin datos'; }],
+    ['noRecupera', 'No recupera tras arrancar', function (f) { return f.noRecuperaPct !== null && f.arranquesRec7d >= RECUPERA_MIN_ARRANQUES && f.noRecuperaPct >= RECUPERA_FRACCION; }],
+    ['cayoSemana', 'El mínimo cayó vs semana previa', function (f) { return f.cambioMinimoV !== null && f.cambioMinimoV <= -TENDENCIA_VIGILAR_V * (f.nominal / 12); }],
+    ['sinEsr24', '24 V sin ESR de referencia', function (f) { return f.sinReferencia; }]
+  ];
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var ICONOS = {
+    camion: '<rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/>',
+    triangulo: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>'
+  };
+  function crearIcono(nombre, lado, color) {
+    var el = crear('span', { display: 'inline-flex', width: lado, height: lado, flex: 'none', color: color });
+    el.setAttribute('aria-hidden', 'true');
+    el.innerHTML = '<svg xmlns="' + SVG_NS + '" viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICONOS[nombre] + '</svg>';
+    return el;
+  }
 
   function fmtV(x) { return (x === null || x === undefined || isNaN(x)) ? '—' : (Math.round(x * 10) / 10).toFixed(1).replace('.', ','); }
   function fmtVcon(x) { return (x === null || x === undefined || isNaN(x)) ? '—' : (x > 0 ? '+' : '') + fmtV(x); }
@@ -706,13 +751,25 @@ geotab.addin.validacionBaterias = function () {
   }
 
   function pildoraEstado(ev) {
-    if (ev.estado === 'Normal') {
-      return crear('span', {
-        display: 'inline-block', padding: '2px 10px', borderRadius: T.radius.pill, fontSize: '0.72rem', fontWeight: '700',
-        background: COLOR_NORMAL.fondo, color: COLOR_NORMAL.texto, border: '1px solid ' + COLOR_NORMAL.borde, whiteSpace: 'nowrap'
-      }, ev.sinReferencia ? 'Normal*' : 'Normal');
-    }
-    return crearPildora(ev.estado, ev.estado === 'Sin datos' ? 0 : ev.nivel);
+    return crear('span', {
+      display: 'inline-block', padding: '3px 12px', borderRadius: T.radius.pill, fontSize: '0.72rem', fontWeight: '800', letterSpacing: '0.03em',
+      background: COLOR_ESTADO[ev.estado], color: '#FFFFFF', whiteSpace: 'nowrap', textTransform: 'uppercase'
+    }, ev.estado === 'Normal' && ev.sinReferencia ? 'Normal*' : ev.estado);
+  }
+
+  // Mini-gráfica del mínimo al arrancar (mediana diaria, voltios reales). Sin datos inventados: con menos de 2 días, "—".
+  function sparkline(serie, color) {
+    if (!serie || serie.length < 2) return crear('span', { color: T.color.muted }, '—');
+    var W = 150, H = 34, vs = serie.map(function (p) { return p.valor; });
+    var lo = Math.min.apply(null, vs), hi = Math.max.apply(null, vs), rango = Math.max(hi - lo, 0.4);
+    var pts = vs.map(function (v, i) { return [(i / (vs.length - 1)) * (W - 4) + 2, H - 3 - ((v - lo) / rango) * (H - 8)]; });
+    var linea = pts.map(function (q) { return q[0].toFixed(1) + ',' + q[1].toFixed(1); }).join(' ');
+    var caja = crear('span', { display: 'inline-block', width: W + 'px', height: H + 'px' });
+    caja.title = 'Mínimo al arrancar por día: ' + serie.map(function (p) { return p.dia.slice(8, 10) + '-' + MESES[parseInt(p.dia.slice(5, 7), 10) - 1] + ' ' + fmtV(p.valor) + ' V'; }).join(' · ');
+    caja.innerHTML = '<svg xmlns="' + SVG_NS + '" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">' +
+      '<polygon points="2,' + (H - 1) + ' ' + linea + ' ' + (W - 2) + ',' + (H - 1) + '" fill="' + color + '" fill-opacity="0.14"/>' +
+      '<polyline points="' + linea + '" fill="none" stroke="' + color + '" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>';
+    return caja;
   }
 
   // --- Filtros ---------------------------------------------------------------------
@@ -724,6 +781,7 @@ geotab.addin.validacionBaterias = function () {
       if (filtros.sistema && String(ev.nominal) !== filtros.sistema) return false;
       if (filtros.estado && ev.estado !== filtros.estado) return false;
       if (q && ev.vehiculo.nombre.toLowerCase().indexOf(q) === -1) return false;
+      if (filtros.rapido && !FILTROS_RAPIDOS.filter(function (r) { return r[0] === filtros.rapido; })[0][2](ev)) return false;
       return true;
     });
   }
@@ -739,34 +797,78 @@ geotab.addin.validacionBaterias = function () {
     });
   }
 
-  // --- KPIs ------------------------------------------------------------------------
+  // --- KPIs: recuadros de color (clic = filtrar la tabla por ese estado) ----------------
   function pintarKpis(filas) {
     var cont = vaciar(elementos.kpis);
-    function contar(est) { return filas.filter(function (f) { return f.estado === est; }).length; }
-    var conEsr = filas.filter(function (f) { return f.esrVigente; }).length;
-    var sinRef = filas.filter(function (f) { return f.sinReferencia; }).length;
-    var defs = [
-      [String(filas.length), 'Vehículos evaluados', 'ESR vigente en ' + conEsr + ' · señales en ' + (filas.length - conEsr), undefined, ''],
-      [String(contar('Alerta')), 'Alerta', 'ESR < ' + ESR_ALERTA + ' o falla grave', 3, 'Alerta'],
-      [String(contar('Revisar')), 'Revisar', 'ESR bajo, caída o sin recuperar', 2, 'Revisar'],
-      [String(contar('Vigilar')), 'Vigilar', 'Mínimo de arranque bajo', 1, 'Vigilar'],
-      [String(contar('Sin datos')), 'Sin datos', 'Sin ESR ni arranques suficientes', 0, 'Sin datos'],
-      [String(sinRef), 'Sin ESR (24 V)', 'Sin umbral absoluto: solo comparación', 0, '']
-    ];
-    defs.forEach(function (d) {
-      var t = crearTarjetaKpi(d[0], d[1], d[2], d[3]);
-      if (d[4]) {
-        t.style.cursor = 'pointer';
-        if (filtros.estado === d[4]) t.style.outline = '2px solid ' + T.color.primary;
-        t.title = 'Clic para filtrar la tabla por "' + d[4] + '" (otro clic lo quita)';
-        t.addEventListener('click', function () {
-          filtros.estado = filtros.estado === d[4] ? '' : d[4];
-          elementos.estadoSel.select.value = filtros.estado;
-          repintar();
-        });
-      }
+    var total = crearPanel({ padding: '16px 18px', flex: '1 1 170px', minWidth: '160px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' });
+    var tt = crear('div');
+    tt.appendChild(crear('div', { fontSize: '0.92rem', color: T.color.ink, fontWeight: '600' }, 'Total vehículos'));
+    tt.appendChild(crear('div', { fontSize: '2.3rem', fontWeight: '800', color: T.color.ink, lineHeight: '1.1', fontVariantNumeric: 'tabular-nums' }, String(filas.length)));
+    tt.appendChild(crear('div', { fontSize: '0.72rem', color: T.color.muted }, 'ESR vigente en ' + filas.filter(function (f) { return f.esrVigente; }).length));
+    total.appendChild(tt);
+    total.appendChild(crearIcono('camion', '42px', T.color.muted));
+    cont.appendChild(total);
+    ORDEN_ESTADOS.forEach(function (est) {
+      var n = filas.filter(function (f) { return f.estado === est; }).length;
+      var activo = filtros.estado === est;
+      var c = COLOR_ESTADO[est], vacio = n === 0;
+      var t = crear('button', {
+        flex: '1 1 150px', minWidth: '140px', padding: '14px 16px', borderRadius: T.radius.md, cursor: 'pointer', textAlign: 'left', fontFamily: T.font,
+        background: vacio ? c + '33' : c, color: vacio ? T.color.body : '#FFFFFF', border: '1px solid ' + (vacio ? c + '88' : c),
+        boxShadow: activo ? '0 0 0 2px ' + T.color.canvas + ', 0 0 0 4px ' + T.color.ink : 'none'
+      });
+      t.title = 'Clic para filtrar la tabla por "' + est + '" (otro clic lo quita)';
+      t.setAttribute('aria-pressed', activo ? 'true' : 'false');
+      t.appendChild(crear('div', { fontSize: '0.92rem', fontWeight: '600' }, est));
+      t.appendChild(crear('div', { fontSize: '2.3rem', fontWeight: '800', lineHeight: '1.1', fontVariantNumeric: 'tabular-nums', color: vacio ? '#FF8587' : '#FFFFFF' }, String(n)));
+      t.appendChild(crear('div', { fontSize: '0.72rem', opacity: '0.9' }, CRITERIO_ESTADO[est]));
+      t.addEventListener('click', function () {
+        filtros.estado = activo ? '' : est;
+        elementos.estadoSel.select.value = filtros.estado;
+        repintar();
+      });
       cont.appendChild(t);
     });
+  }
+
+  // --- Panel lateral: alertas y filtros rápidos -----------------------------------------
+  function pintarLateral() {
+    var cont = vaciar(elementos.lateral);
+    var base = datos.filas.filter(function (f) { return !filtros.ciudad || f.vehiculo.ciudad === filtros.ciudad; });
+
+    var pa = crearPanel({ padding: '16px 18px' });
+    var hayAlertas = base.some(function (f) { return f.estado === 'Alerta' || f.estado === 'Revisar'; });
+    if (hayAlertas) aplicarEstilo(pa, { border: '1.5px solid ' + T.color.danger, boxShadow: '0 0 18px rgba(255,77,79,0.25)' });
+    pa.appendChild(crear('div', { fontSize: '1.05rem', fontWeight: '800', color: T.color.ink, marginBottom: '6px' }, 'Alertas'));
+    var alertas = ordenarFilas(base.filter(function (f) { return f.estado === 'Alerta' || f.estado === 'Revisar'; }));
+    if (!alertas.length) pa.appendChild(crear('div', { fontSize: '0.8rem', color: T.color.muted }, 'Ningún vehículo en Alerta o Revisar.'));
+    alertas.slice(0, 8).forEach(function (f, i) {
+      var it = crear('button', { display: 'flex', gap: '10px', alignItems: 'flex-start', width: '100%', textAlign: 'left', background: 'none', border: 'none',
+        borderTop: i ? '1px solid ' + T.color.border : 'none', padding: '10px 0', cursor: 'pointer', fontFamily: T.font });
+      it.appendChild(crearIcono('triangulo', '20px', COLOR_ESTADO[f.estado]));
+      var tx = crear('div', { minWidth: '0' });
+      tx.appendChild(crear('div', { fontSize: '0.85rem', fontWeight: '700', color: T.color.ink }, f.vehiculo.nombre + ' · ' + f.estado));
+      tx.appendChild(crear('div', { fontSize: '0.75rem', color: T.color.body, marginTop: '2px', lineHeight: '1.35' }, f.motivos[0] || ''));
+      it.appendChild(tx);
+      it.addEventListener('click', function () { seleccionado = f.vehiculo.id; pintarDetalle(); });
+      pa.appendChild(it);
+    });
+    if (alertas.length > 8) pa.appendChild(crear('div', { fontSize: '0.75rem', color: T.color.muted, marginTop: '6px' }, '… y ' + (alertas.length - 8) + ' más en la tabla.'));
+    cont.appendChild(pa);
+
+    var pf = crearPanel({ padding: '16px 18px' });
+    pf.appendChild(crear('div', { fontSize: '1.05rem', fontWeight: '800', color: T.color.ink, marginBottom: '10px' }, 'Filtros rápidos'));
+    var chips = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '8px' });
+    FILTROS_RAPIDOS.forEach(function (r) {
+      var activo = filtros.rapido === r[0], n = base.filter(r[2]).length;
+      var c = crear('button', { padding: '6px 12px', borderRadius: T.radius.sm, fontSize: '0.8rem', fontFamily: T.font, cursor: 'pointer', fontWeight: activo ? '700' : '500',
+        background: activo ? T.color.primary : '#2A3448', color: activo ? '#04281C' : T.color.ink, border: '1px solid ' + (activo ? T.color.primary : T.color.borderStrong) }, r[1] + ' (' + n + ')');
+      c.setAttribute('aria-pressed', activo ? 'true' : 'false');
+      c.addEventListener('click', function () { filtros.rapido = activo ? '' : r[0]; repintar(); });
+      chips.appendChild(c);
+    });
+    pf.appendChild(chips);
+    cont.appendChild(pf);
   }
 
   // --- Tabla -----------------------------------------------------------------------
@@ -777,39 +879,35 @@ geotab.addin.validacionBaterias = function () {
       return;
     }
     var ahora = datos.ahoraMs;
+    function abrir(f) { seleccionado = seleccionado === f.vehiculo.id ? null : f.vehiculo.id; pintarDetalle(); }
     var columnas = [
       { titulo: 'Vehículo', valor: function (f) {
-          var d = crear('div'); d.appendChild(crear('div', { fontWeight: '700' }, f.vehiculo.nombre));
-          d.appendChild(crear('div', { fontSize: '0.7rem', color: T.color.muted }, f.vehiculo.marca)); return d;
+          var d = crear('div'); d.appendChild(crear('div', { fontWeight: '700', whiteSpace: 'nowrap' }, f.vehiculo.nombre));
+          d.appendChild(crear('div', { fontSize: '0.7rem', color: T.color.muted }, f.vehiculo.marca + (f.nominal ? ' · ' + f.nominal + ' V' : ''))); return d;
         }, orden: function (f) { return f.vehiculo.nombre; } },
       { titulo: 'Ciudad', valor: function (f) { return f.vehiculo.ciudad; }, orden: function (f) { return f.vehiculo.ciudad; } },
-      { titulo: 'Sistema', valor: function (f) { return f.nominal ? f.nominal + ' V' : '—'; }, orden: function (f) { return f.nominal || 0; }, alinear: 'center' },
-      { titulo: 'Estado', valor: pildoraEstado, orden: function (f) { return ORDEN_ESTADOS.indexOf(f.estado); } },
-      { titulo: 'Motivo', valor: function (f) {
-          return crear('div', { fontSize: '0.75rem', color: T.color.body, minWidth: '280px' }, f.motivos.join(' · ') || (f.sinReferencia ? 'Sin novedad (sin ESR de referencia)' : 'Sin novedad'));
-        } },
-      { titulo: 'Fuente', valor: function (f) { return f.esrVigente ? 'ESR Geotab' : (f.sinReferencia ? 'Señales · sin ESR' : 'Señales (estimado)'); }, orden: function (f) { return f.esrVigente ? 0 : 1; } },
+      { titulo: 'Último dato', valor: function (f) { return fmtEdad(f.ultimoDatoMs, ahora); }, orden: function (f) { return f.ultimoDatoMs ? -f.ultimoDatoMs : null; } },
+      { titulo: 'Mín. al arrancar', alinear: 'right', valor: function (f) {
+          return crear('span', { fontWeight: '700', fontSize: '0.9rem', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }, f.minimoV === null ? '—' : fmtV(f.minimoV) + ' V');
+        }, orden: function (f) { return f.minimoV; } },
       { titulo: 'ESR', alinear: 'right', valor: function (f) {
           if (f.esr === null) return '—';
           var d = crear('div'); d.appendChild(crear('div', { fontWeight: '700' }, String(Math.round(f.esr))));
-          d.appendChild(crear('div', { fontSize: '0.68rem', color: f.esrVigente ? T.color.muted : COLOR_NIVEL[2].texto }, f.esrVigente ? f.esrBanda : f.esrBanda + ' · ' + fmtEdad(ahora - f.esrEdadH * MS_HORA, ahora)));
+          d.appendChild(crear('div', { fontSize: '0.68rem', color: f.esrVigente ? T.color.muted : AMBAR, whiteSpace: 'nowrap' }, f.esrBanda));
+          if (!f.esrVigente) d.appendChild(crear('div', { fontSize: '0.68rem', color: AMBAR, whiteSpace: 'nowrap' }, fmtEdad(ahora - f.esrEdadH * MS_HORA, ahora)));
           return d;
         }, orden: function (f) { return f.esr; } },
-      { titulo: 'Mín. al arrancar (V)', alinear: 'right', valor: function (f) { return fmtV(f.minimoV); }, orden: function (f) { return f.minimoV; } },
-      { titulo: 'Cambio vs sem. previa (V)', alinear: 'right', valor: function (f) {
-          var s = crear('span', null, fmtVcon(f.cambioMinimoV));
-          if (f.cambioMinimoV !== null && f.cambioMinimoV <= -TENDENCIA_VIGILAR_V * (f.nominal / 12)) { s.style.color = COLOR_NIVEL[2].texto; s.style.fontWeight = '700'; }
-          return s;
-        }, orden: function (f) { return f.cambioMinimoV; } },
-      { titulo: 'Recuperación (V)', alinear: 'right', valor: function (f) {
-          var s = crear('span', null, fmtVcon(f.recuperacionV));
-          if (f.noRecuperaPct !== null && f.arranquesRec7d >= RECUPERA_MIN_ARRANQUES && f.noRecuperaPct >= RECUPERA_FRACCION) { s.style.color = COLOR_NIVEL[2].texto; s.style.fontWeight = '700'; }
-          return s;
-        }, orden: function (f) { return f.recuperacionV; } },
-      { titulo: 'Arranques 7 d', alinear: 'right', valor: function (f) { return f.arranques7d; }, orden: function (f) { return f.arranques7d; } },
-      { titulo: 'Último dato', valor: function (f) { return fmtEdad(f.ultimoDatoMs, ahora); }, orden: function (f) { return f.ultimoDatoMs; } }
+      { titulo: 'Estado', valor: pildoraEstado, orden: function (f) { return ORDEN_ESTADOS.indexOf(f.estado); } },
+      { titulo: 'Mín. al arrancar, ' + DIAS_ARRANQUES + ' d', valor: function (f) { return sparkline(f.serieMinimo, COLOR_ESTADO[f.estado]); } },
+      { titulo: 'Motivo', valor: function (f) {
+          return crear('div', { fontSize: '0.75rem', color: T.color.body, minWidth: '220px', maxWidth: '360px' }, f.motivos.join(' · ') || (f.sinReferencia ? 'Sin novedad (sin ESR de referencia)' : 'Sin novedad'));
+        } },
+      { titulo: 'Acciones', valor: function (f) {
+          return crear('button', { padding: '6px 12px', borderRadius: T.radius.sm, border: '1px solid ' + T.color.borderStrong, background: '#262B36', color: T.color.ink,
+            fontWeight: '600', fontSize: '0.78rem', fontFamily: T.font, cursor: 'pointer', whiteSpace: 'nowrap' }, 'Ver detalle');
+        } }
     ];
-    cont.appendChild(crearTabla(columnas, ordenarFilas(filas), function (f) { seleccionado = seleccionado === f.vehiculo.id ? null : f.vehiculo.id; pintarDetalle(); }));
+    cont.appendChild(crearTabla(columnas, ordenarFilas(filas), abrir));
   }
 
   // --- Detalle de un vehículo (gráfico ESR + mínimo de arranque) -------------------------
@@ -822,7 +920,7 @@ geotab.addin.validacionBaterias = function () {
     if (seleccionado && datos) datos.filas.forEach(function (f) { if (f.vehiculo.id === seleccionado) ev = f; });
     if (!ev) { cont.style.display = 'none'; return; }
     cont.style.display = 'block';
-    var panel = crearPanel({ padding: '16px 18px', margin: '0 22px 16px 22px' });
+    var panel = crearPanel({ padding: '16px 18px', marginBottom: '16px' });
     var cab = crear('div', { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '8px' });
     cab.appendChild(crear('div', { fontWeight: '800', fontSize: '1rem', color: T.color.ink }, ev.vehiculo.nombre));
     cab.appendChild(pildoraEstado(ev));
@@ -833,6 +931,25 @@ geotab.addin.validacionBaterias = function () {
     panel.appendChild(cab);
     panel.appendChild(crear('div', { fontSize: '0.8rem', color: T.color.body, marginBottom: '10px' },
       ev.motivos.length ? ev.motivos.join(' · ') : 'Sin novedad.' + (ev.sinReferencia ? ' (24 V: sin ESR de referencia, la ausencia de alertas no es una garantía de buen estado.)' : '')));
+
+    // v1.4: las cifras que salieron de la tabla quedan aquí.
+    var cifras = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' });
+    [
+      ['Fuente', ev.esrVigente ? 'ESR Geotab' : (ev.sinReferencia ? 'Señales · sin ESR' : 'Señales (estimado)')],
+      ['ESR', ev.esr === null ? '—' : Math.round(ev.esr) + ' · ' + ev.esrBanda],
+      ['Mín. al arrancar', ev.minimoV === null ? '—' : fmtV(ev.minimoV) + ' V'],
+      ['Cambio vs semana previa', ev.cambioMinimoV === null ? '—' : fmtVcon(ev.cambioMinimoV) + ' V'],
+      ['Recuperación', ev.recuperacionV === null ? '—' : fmtVcon(ev.recuperacionV) + ' V'],
+      ['Sin recuperar', ev.noRecuperaPct === null ? '—' : Math.round(ev.noRecuperaPct * 100) + ' % de ' + ev.arranquesRec7d],
+      ['Arranques 7 d', String(ev.arranques7d)],
+      ['Último dato', fmtEdad(ev.ultimoDatoMs, datos.ahoraMs)]
+    ].forEach(function (c) {
+      var k = crear('div', { flex: '1 1 130px', padding: '8px 12px', background: T.color.canvas, borderRadius: T.radius.sm, border: '1px solid ' + T.color.border });
+      k.appendChild(crear('div', { fontSize: '0.68rem', color: T.color.muted, fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.03em' }, c[0]));
+      k.appendChild(crear('div', { fontSize: '0.92rem', color: T.color.ink, fontWeight: '700', marginTop: '2px' }, c[1]));
+      cifras.appendChild(k);
+    });
+    panel.appendChild(cifras);
 
     var dias = {};
     ev.serieEsr.forEach(function (p) { dias[p.dia] = true; });
@@ -848,6 +965,7 @@ geotab.addin.validacionBaterias = function () {
       var mapaEsr = {}, mapaMin = {};
       ev.serieEsr.forEach(function (p) { mapaEsr[p.dia] = p.valor; });
       ev.serieMinimo.forEach(function (p) { mapaMin[p.dia] = Math.round(p.valor * 100) / 100; });
+      if (Chart.defaults) { Chart.defaults.color = T.color.muted; Chart.defaults.borderColor = T.color.border; }
       graficoActual = new Chart(lienzo.getContext('2d'), {
         type: 'line',
         data: {
@@ -917,6 +1035,7 @@ geotab.addin.validacionBaterias = function () {
     var filas = filasFiltradas();
     pintarKpis(filas);
     pintarTabla(filas);
+    pintarLateral();
     pintarDetalle();
     elementos.estadoCarga.textContent = 'Datos de ' + fmtFecha(datos.ahoraMs) + ' · ESR de ' + DIAS_ESR + ' d y arranques de ' + DIAS_ARRANQUES + ' d · se actualiza cada ' + (REFRESCO_MS / 60000) + ' min · ' + filas.length + ' de ' + datos.filas.length + ' vehículos';
   }
@@ -967,7 +1086,7 @@ geotab.addin.validacionBaterias = function () {
     initialize: function (freshApi, freshState, initializedCallback) {
       api = freshApi; state = freshState;
       var raiz = document.getElementById('validacionBateriasRoot');
-      aplicarEstilo(raiz, { fontFamily: T.font, background: T.color.canvas, padding: '4px' });
+      aplicarEstilo(raiz, { fontFamily: T.font, background: T.color.canvas, color: T.color.ink, colorScheme: 'dark', padding: '4px', boxSizing: 'border-box' });
       var enc = crearEncabezado('🔋', 'Validación de Baterías',
         'Estado del sistema eléctrico de la flota: ESR de Geotab y señales de arranque, con la fuente y la antigüedad de cada dato.');
 
@@ -978,7 +1097,9 @@ geotab.addin.validacionBaterias = function () {
       var campoBuscar = crear('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
       campoBuscar.appendChild(crear('label', { fontSize: '0.75rem', color: T.color.muted, fontWeight: '600' }, 'Vehículo'));
       var inputBuscar = crear('input', { padding: '7px 10px', border: '1px solid ' + T.color.borderStrong, borderRadius: T.radius.sm, fontSize: '0.82rem', fontFamily: T.font, color: T.color.ink, width: '150px' });
-      inputBuscar.type = 'text'; inputBuscar.placeholder = 'Placa o número';
+      oscurecerControl(inputBuscar);
+      [elementos.ciudadSel, elementos.sistemaSel, elementos.estadoSel].forEach(function (x) { oscurecerControl(x.select); });
+      inputBuscar.type = 'text'; inputBuscar.placeholder = 'Buscar vehículo…';
       campoBuscar.appendChild(inputBuscar);
       elementos.ciudadSel.select.addEventListener('change', function () { filtros.ciudad = this.value; repintar(); });
       elementos.sistemaSel.select.addEventListener('change', function () { filtros.sistema = this.value; repintar(); });
@@ -986,6 +1107,7 @@ geotab.addin.validacionBaterias = function () {
       inputBuscar.addEventListener('input', function () { filtros.texto = this.value; repintar(); });
 
       elementos.botonActualizar = crearBoton('Actualizar', true);
+      elementos.botonActualizar.style.color = '#04281C';   // texto oscuro sobre el verde (el blanco no se lee)
       elementos.botonActualizar.addEventListener('click', cargar);
       var botonCsv = crearBoton('Descargar CSV', false), botonMsg = crearBoton('Copiar mensaje WhatsApp', false);
       botonCsv.addEventListener('click', function () {
@@ -997,22 +1119,30 @@ geotab.addin.validacionBaterias = function () {
         var r = copiarTexto(construirMensaje(filasFiltradas()));
         Promise.resolve(r).then(function (ok) { botonMsg.textContent = ok ? 'Copiado ✓' : 'No se pudo copiar'; setTimeout(function () { botonMsg.textContent = 'Copiar mensaje WhatsApp'; }, 2500); });
       });
-      [elementos.ciudadSel.envoltorio, elementos.sistemaSel.envoltorio, elementos.estadoSel.envoltorio, campoBuscar, elementos.botonActualizar, botonCsv, botonMsg].forEach(function (e) { barra.appendChild(e); });
+      [campoBuscar, elementos.ciudadSel.envoltorio, elementos.sistemaSel.envoltorio, elementos.estadoSel.envoltorio, elementos.botonActualizar, botonCsv, botonMsg].forEach(function (e) { barra.appendChild(e); });
       enc.appendChild(barra);
       elementos.estadoCarga = crear('div', { fontSize: '0.72rem', color: T.color.muted, marginTop: '10px' }, '');
       enc.appendChild(elementos.estadoCarga);
       raiz.appendChild(enc);
 
-      elementos.kpis = crear('div', { display: 'flex', gap: '12px', flexWrap: 'wrap', padding: '16px 22px 0 22px' });
-      raiz.appendChild(elementos.kpis);
-      elementos.detalle = crear('div', { display: 'none', paddingTop: '16px' });   // sobre la tabla: con 85 filas, abajo no se vería
-      raiz.appendChild(elementos.detalle);
-      var panelTabla = crearPanel({ margin: '16px 22px', padding: '4px 0', overflow: 'hidden' });
+      // Principal (recuadros, detalle, tabla) y panel lateral (alertas, filtros rápidos); en pantallas angostas se apilan.
+      var cuerpo = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '16px', padding: '16px 22px', alignItems: 'flex-start' });
+      var principal = crear('div', { flex: '999 1 640px', minWidth: '0' });   // 999: se queda con el espacio sobrante
+      elementos.kpis = crear('div', { display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '16px' });
+      principal.appendChild(elementos.kpis);
+      elementos.detalle = crear('div', { display: 'none' });   // sobre la tabla: con 85 filas, abajo no se vería
+      principal.appendChild(elementos.detalle);
+      var panelTabla = crearPanel({ padding: '4px 0', overflow: 'hidden' });
       elementos.tabla = crear('div');
       panelTabla.appendChild(elementos.tabla);
-      raiz.appendChild(panelTabla);
+      principal.appendChild(panelTabla);
+      elementos.lateral = crear('div', { flex: '1 1 280px', minWidth: '240px', display: 'flex', flexDirection: 'column', gap: '16px' });
+      cuerpo.appendChild(principal);
+      cuerpo.appendChild(elementos.lateral);
+      raiz.appendChild(cuerpo);
       raiz.appendChild(construirNotaMetodologia());
 
+      ajustarAlturaRaiz();
       initializedCallback();
       cargar();
     },
@@ -1020,9 +1150,11 @@ geotab.addin.validacionBaterias = function () {
     focus: function (freshApi, freshState) {
       api = freshApi; state = freshState;
       programarRefresco();
+      window.addEventListener('resize', ajustarAlturaRaiz);
+      ajustarAlturaRaiz();
       if (datos && Date.now() - datos.ahoraMs > REFRESCO_MS) cargar();
     },
-    blur: function () { detenerRefresco(); }
+    blur: function () { detenerRefresco(); window.removeEventListener('resize', ajustarAlturaRaiz); }
   };
 
 };

@@ -116,8 +116,10 @@
 
   function seccionTendencia(datos) {
     var dias = [], vistos = {};
-    for (var t = datos.desde; t <= datos.hasta; t += MS_DIA) { var k = claveDia(t); if (!vistos[k]) { vistos[k] = true; dias.push({ clave: k, ms: t }); } }
-    var kFin = claveDia(datos.hasta); if (!vistos[kFin]) dias.push({ clave: kFin, ms: datos.hasta });
+    for (var t = datos.desde; t <= datos.hasta; t += MS_DIA) { var k = claveDia(t);
+      if (!vistos[k]) { vistos[k] = true; dias.push({ clave: k, ms: t }); } }
+    var kFin = claveDia(datos.hasta);
+      if (!vistos[kFin]) dias.push({ clave: kFin, ms: datos.hasta });
     var sol = {}, reg = {};
     datos.resultados.forEach(function (r) {
       r.solicitudes.forEach(function (e) { var c = claveDia(e.inicio); sol[c] = (sol[c] || 0) + 1; });
@@ -197,7 +199,7 @@
     }
     h += '<div class="nota">Método: una solicitud es un episodio de lámpara DPF encendida (se ignoran parpadeos de menos de 5 min y ceros con el motor apagado o con el interruptor manual activo). ' +
       'Una regeneración detectada es una caída sostenida del hollín de 10 puntos o más en 40 min. Los tiempos de reacción cuentan solo con el motor encendido. ' +
-      'Vehículos: los del alcance de la regla "' + escaparHtml(NOMBRE_REGLA_ALCANCE) + '".</div>';
+      'Vehículos: todos los vehículos activos del grupo ' + escaparHtml(NOMBRE_GRUPO_RAIZ) + '.</div>';
     return h + '</div></body></html>';
   }
 
@@ -256,7 +258,8 @@
     var opciones = [], valor = '', visibles = [], activo = -1, alCambiar = null;
     function etiquetaDe(v) { for (var i = 0; i < opciones.length; i++) if (opciones[i].valor === v) return opciones[i].etiqueta; return ''; }
     function cerrar() { lista.style.display = 'none'; entrada.value = etiquetaDe(valor); }
-    function elegir(v) { var cambio = v !== valor; valor = v; cerrar(); if (cambio && alCambiar) alCambiar(v); }
+    function elegir(v) { var cambio = v !== valor; valor = v; cerrar();
+      if (cambio && alCambiar) alCambiar(v); }
     function resaltar(i) {
       activo = i;
       Array.prototype.forEach.call(lista.children, function (el, k) { el.style.background = k === i ? T.color.primarySoft : '#FFFFFF'; });
@@ -279,12 +282,16 @@
 
     entrada.addEventListener('focus', abrir);
     entrada.addEventListener('click', function () { if (lista.style.display === 'none') abrir(); });
-    entrada.addEventListener('input', function () { pintar(entrada.value); lista.style.display = 'block'; if (visibles.length) resaltar(0); });
+    entrada.addEventListener('input', function () { pintar(entrada.value); lista.style.display = 'block';
+      if (visibles.length) resaltar(0); });
     entrada.addEventListener('blur', function () { setTimeout(cerrar, 120); });
     entrada.addEventListener('keydown', function (e) {
-      if (e.key === 'ArrowDown') { e.preventDefault(); if (lista.style.display === 'none') abrir(); else if (visibles.length) resaltar(Math.min(visibles.length - 1, activo + 1)); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); if (visibles.length) resaltar(Math.max(0, activo - 1)); }
-      else if (e.key === 'Enter') { e.preventDefault(); if (activo >= 0 && visibles[activo]) elegir(visibles[activo].valor); else if (visibles.length === 1) elegir(visibles[0].valor); }
+      if (e.key === 'ArrowDown') { e.preventDefault();
+        if (lista.style.display === 'none') abrir(); else if (visibles.length) resaltar(Math.min(visibles.length - 1, activo + 1)); }
+      else if (e.key === 'ArrowUp') { e.preventDefault();
+        if (visibles.length) resaltar(Math.max(0, activo - 1)); }
+      else if (e.key === 'Enter') { e.preventDefault();
+        if (activo >= 0 && visibles[activo]) elegir(visibles[activo].valor); else if (visibles.length === 1) elegir(visibles[0].valor); }
       else if (e.key === 'Escape') { cerrar(); entrada.blur(); }
     });
 

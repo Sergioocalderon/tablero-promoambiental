@@ -1359,7 +1359,8 @@ geotab.addin.mantenimiento = function () {
   function valorCercano(serie, tMs) {
     if (!serie || !serie.length) return null;
     var lo = 0, hi = serie.length - 1;
-    while (lo < hi) { var mid = (lo + hi) >> 1; if (serie[mid][0] < tMs) lo = mid + 1; else hi = mid; }
+    while (lo < hi) { var mid = (lo + hi) >> 1;
+      if (serie[mid][0] < tMs) lo = mid + 1; else hi = mid; }
     var mejor = serie[lo];
     if (lo > 0 && Math.abs(serie[lo - 1][0] - tMs) < Math.abs(mejor[0] - tMs)) mejor = serie[lo - 1];
     return Math.abs(mejor[0] - tMs) <= TOLERANCIA_CONTADOR_MS ? mejor[1] : null;

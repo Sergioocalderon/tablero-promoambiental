@@ -26,12 +26,11 @@ geotab.addin.reportesRegeneracion = function () {
   // "Estado de regeneración activa" del filtro de partículas: encendido = el motor está regenerando. Lo usa el
   // tablero de Seguimiento (el aviso por Telegram usa el mismo diagnóstico: dd.ID_DIAGNOSTICO_REGEN_ACTIVA).
   var ID_DIAG_REGEN_ACTIVA = 'a2MenjAEB90iHUfy6X1oc2A';
-  // Regla cuyo alcance de grupos define "la flota con DPF" (la misma que usan
-  // vigilancia_cumplimiento_regeneracion.py y reporte_regeneracion_ciudades.py:
-  // 83 vehículos el 2026-10-27). El ID no cambia si alguien renombra la regla;
-  // el nombre queda de respaldo.
-  var ID_REGLA_ALCANCE = 'aQ06wSzKCu0iGNW-dBoI9kQ';
-  var NOMBRE_REGLA_ALCANCE = 'Regeneración Manual Inactiva y Lámpara DPF Encendida - C';
+  // Alcance (2026-11-27, pedido del usuario): TODOS los vehículos activos del grupo raíz, sin depender de los grupos
+  // de una regla (antes: regla 'Regeneración Manual Inactiva y Lámpara DPF Encendida - C', 83 vehículos): un grupo
+  // nuevo que nadie agregó a la regla dejaba vehículos sin vigilar. Los que no reportan hollín ni lámpara (sin DPF o
+  // sin señal) quedan en el aviso "sin señal". La base de Geotab se comparte con otras cuentas: por eso el grupo raíz.
+  var NOMBRE_GRUPO_RAIZ = '*Promoambiental';
 
   // --- Detector de regeneraciones por caída de hollín -------------------------
   // Valores validados el 2026-10-03 contra 40 regeneraciones de referencia.
@@ -376,7 +375,7 @@ geotab.addin.reportesRegeneracion = function () {
   var api = null;
   var state = null;
 
-  // Volumen medido el 2026-10-27 (83 vehículos en alcance, 30 días, TODA la
+  // Volumen medido el 2026-10-27 (83 vehículos en alcance, hoy toda la flota activa ~86; 30 días, TODA la
   // flota): hollín ~4.000 filas/día, ignición ~860, lámpara ~250, interruptor
   // ~260. Tramos de 5 días dejan el hollín en ~20.000 filas (3 MB), muy bajo el
   // tope de página de 50.000; si algún tramo lo alcanzara igual, se parte a la
@@ -425,7 +424,8 @@ geotab.addin.reportesRegeneracion = function () {
     if (err.message) return err.message;
     if (err.error) return typeof err.error === 'string' ? err.error : describirError(err.error);
     if (err.name) return err.name;
-    try { var t = JSON.stringify(err); if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
+    try { var t = JSON.stringify(err);
+      if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
     return 'Error al consultar Geotab (sin detalle -- ver consola del navegador, F12).';
   }
 
@@ -435,45 +435,35 @@ geotab.addin.reportesRegeneracion = function () {
     return (texto || '').toLowerCase().replace(/(^|[^a-záéíóúñü])([a-záéíóúñü])/g, function (_, pre, letra) { return pre + letra.toUpperCase(); });
   }
 
-  // --- Alcance: vehículos dentro de los grupos de la regla de saturación DPF ---
+  // --- Alcance: todos los vehículos activos dentro del grupo raíz (NOMBRE_GRUPO_RAIZ) ---
   var alcanceCache = null;
 
   function obtenerAlcance() {
     if (alcanceCache) return Promise.resolve(alcanceCache);
     return Promise.all([
-      apiCall('Get', { typeName: 'Rule' }),
       apiCall('Get', { typeName: 'Device' }),
       apiCall('Get', { typeName: 'Group' })
     ]).then(function (r) {
-      var reglas = r[0] || [], devices = r[1] || [], grupos = r[2] || [];
-      var regla = null, objetivo = NOMBRE_REGLA_ALCANCE.trim().toUpperCase();
-      for (var i = 0; i < reglas.length && !regla; i++) if (reglas[i].id === ID_REGLA_ALCANCE) regla = reglas[i];
-      for (var j = 0; j < reglas.length && !regla; j++) if ((reglas[j].name || '').trim().toUpperCase() === objetivo) regla = reglas[j];
-      if (!regla) throw new Error("No se encontró la regla de alcance '" + NOMBRE_REGLA_ALCANCE + "' (id " + ID_REGLA_ALCANCE + ") en Geotab.");
-
+      var devices = r[0] || [], grupos = r[1] || [];
       var porId = {}, padre = {};
       grupos.forEach(function (g) { if (g && g.id) porId[g.id] = g; });
       grupos.forEach(function (g) { (g.children || []).forEach(function (h) { padre[idDe(h)] = g.id; }); });
-      var raiz = null;
-      grupos.forEach(function (g) { if (!raiz && g && typeof g.name === 'string' && g.name.trim().indexOf('*') === 0) raiz = g; });
+      var objetivo = NOMBRE_GRUPO_RAIZ.trim().toLowerCase(), raiz = null;
+      grupos.forEach(function (g) { if (!raiz && g && typeof g.name === 'string' && g.name.trim().toLowerCase() === objetivo) raiz = g; });
+      if (!raiz) throw new Error("No se encontró el grupo '" + NOMBRE_GRUPO_RAIZ + "' en Geotab.");
       var raizHijos = {};
-      ((raiz && raiz.children) || []).forEach(function (h) { raizHijos[idDe(h)] = true; });
+      (raiz.children || []).forEach(function (h) { raizHijos[idDe(h)] = true; });
 
-      var idsRegla = {};
-      (regla.groups || []).forEach(function (g) { idsRegla[idDe(g)] = true; });
-      var sinGrupos = !(regla.groups && regla.groups.length);   // sin grupos = alcance total (comportamiento de Geotab)
-
-      function enAlcance(gid) {
-        for (var d = 0; gid && d < 30; d++) {
-          if (idsRegla[gid]) return true;
-          gid = padre[gid];
-        }
+      function dentroDeRaiz(gid) {
+        for (var d = 0; gid && d < 30; d++) { if (gid === raiz.id) return true; gid = padre[gid]; }
         return false;
       }
 
-      var vehiculos = [];
+      var ahora = Date.now(), vehiculos = [];
       devices.forEach(function (dev) {
-        if (!sinGrupos && !(dev.groups || []).some(function (g) { return enAlcance(idDe(g)); })) return;
+        if (!(dev.groups || []).some(function (g) { return dentroDeRaiz(idDe(g)); })) return;
+        var hasta = dev.activeTo ? Date.parse(dev.activeTo) : NaN;
+        if (!isNaN(hasta) && hasta < ahora) return;                       // dado de baja
         var ciudad = null, marca = null;
         (dev.groups || []).forEach(function (g) {
           var gid = idDe(g);
@@ -956,8 +946,10 @@ geotab.addin.reportesRegeneracion = function () {
 
   function seccionTendencia(datos) {
     var dias = [], vistos = {};
-    for (var t = datos.desde; t <= datos.hasta; t += MS_DIA) { var k = claveDia(t); if (!vistos[k]) { vistos[k] = true; dias.push({ clave: k, ms: t }); } }
-    var kFin = claveDia(datos.hasta); if (!vistos[kFin]) dias.push({ clave: kFin, ms: datos.hasta });
+    for (var t = datos.desde; t <= datos.hasta; t += MS_DIA) { var k = claveDia(t);
+      if (!vistos[k]) { vistos[k] = true; dias.push({ clave: k, ms: t }); } }
+    var kFin = claveDia(datos.hasta);
+      if (!vistos[kFin]) dias.push({ clave: kFin, ms: datos.hasta });
     var sol = {}, reg = {};
     datos.resultados.forEach(function (r) {
       r.solicitudes.forEach(function (e) { var c = claveDia(e.inicio); sol[c] = (sol[c] || 0) + 1; });
@@ -1037,7 +1029,7 @@ geotab.addin.reportesRegeneracion = function () {
     }
     h += '<div class="nota">Método: una solicitud es un episodio de lámpara DPF encendida (se ignoran parpadeos de menos de 5 min y ceros con el motor apagado o con el interruptor manual activo). ' +
       'Una regeneración detectada es una caída sostenida del hollín de 10 puntos o más en 40 min. Los tiempos de reacción cuentan solo con el motor encendido. ' +
-      'Vehículos: los del alcance de la regla "' + escaparHtml(NOMBRE_REGLA_ALCANCE) + '".</div>';
+      'Vehículos: todos los vehículos activos del grupo ' + escaparHtml(NOMBRE_GRUPO_RAIZ) + '.</div>';
     return h + '</div></body></html>';
   }
 
@@ -1096,7 +1088,8 @@ geotab.addin.reportesRegeneracion = function () {
     var opciones = [], valor = '', visibles = [], activo = -1, alCambiar = null;
     function etiquetaDe(v) { for (var i = 0; i < opciones.length; i++) if (opciones[i].valor === v) return opciones[i].etiqueta; return ''; }
     function cerrar() { lista.style.display = 'none'; entrada.value = etiquetaDe(valor); }
-    function elegir(v) { var cambio = v !== valor; valor = v; cerrar(); if (cambio && alCambiar) alCambiar(v); }
+    function elegir(v) { var cambio = v !== valor; valor = v; cerrar();
+      if (cambio && alCambiar) alCambiar(v); }
     function resaltar(i) {
       activo = i;
       Array.prototype.forEach.call(lista.children, function (el, k) { el.style.background = k === i ? T.color.primarySoft : '#FFFFFF'; });
@@ -1119,12 +1112,16 @@ geotab.addin.reportesRegeneracion = function () {
 
     entrada.addEventListener('focus', abrir);
     entrada.addEventListener('click', function () { if (lista.style.display === 'none') abrir(); });
-    entrada.addEventListener('input', function () { pintar(entrada.value); lista.style.display = 'block'; if (visibles.length) resaltar(0); });
+    entrada.addEventListener('input', function () { pintar(entrada.value); lista.style.display = 'block';
+      if (visibles.length) resaltar(0); });
     entrada.addEventListener('blur', function () { setTimeout(cerrar, 120); });
     entrada.addEventListener('keydown', function (e) {
-      if (e.key === 'ArrowDown') { e.preventDefault(); if (lista.style.display === 'none') abrir(); else if (visibles.length) resaltar(Math.min(visibles.length - 1, activo + 1)); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); if (visibles.length) resaltar(Math.max(0, activo - 1)); }
-      else if (e.key === 'Enter') { e.preventDefault(); if (activo >= 0 && visibles[activo]) elegir(visibles[activo].valor); else if (visibles.length === 1) elegir(visibles[0].valor); }
+      if (e.key === 'ArrowDown') { e.preventDefault();
+        if (lista.style.display === 'none') abrir(); else if (visibles.length) resaltar(Math.min(visibles.length - 1, activo + 1)); }
+      else if (e.key === 'ArrowUp') { e.preventDefault();
+        if (visibles.length) resaltar(Math.max(0, activo - 1)); }
+      else if (e.key === 'Enter') { e.preventDefault();
+        if (activo >= 0 && visibles[activo]) elegir(visibles[activo].valor); else if (visibles.length === 1) elegir(visibles[0].valor); }
       else if (e.key === 'Escape') { cerrar(); entrada.blur(); }
     });
 

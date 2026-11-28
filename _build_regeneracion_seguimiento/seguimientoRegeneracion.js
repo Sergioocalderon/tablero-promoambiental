@@ -26,12 +26,11 @@ geotab.addin.seguimientoRegeneracion = function () {
   // "Estado de regeneración activa" del filtro de partículas: encendido = el motor está regenerando. Lo usa el
   // tablero de Seguimiento (el aviso por Telegram usa el mismo diagnóstico: dd.ID_DIAGNOSTICO_REGEN_ACTIVA).
   var ID_DIAG_REGEN_ACTIVA = 'a2MenjAEB90iHUfy6X1oc2A';
-  // Regla cuyo alcance de grupos define "la flota con DPF" (la misma que usan
-  // vigilancia_cumplimiento_regeneracion.py y reporte_regeneracion_ciudades.py:
-  // 83 vehículos el 2026-10-27). El ID no cambia si alguien renombra la regla;
-  // el nombre queda de respaldo.
-  var ID_REGLA_ALCANCE = 'aQ06wSzKCu0iGNW-dBoI9kQ';
-  var NOMBRE_REGLA_ALCANCE = 'Regeneración Manual Inactiva y Lámpara DPF Encendida - C';
+  // Alcance (2026-11-27, pedido del usuario): TODOS los vehículos activos del grupo raíz, sin depender de los grupos
+  // de una regla (antes: regla 'Regeneración Manual Inactiva y Lámpara DPF Encendida - C', 83 vehículos): un grupo
+  // nuevo que nadie agregó a la regla dejaba vehículos sin vigilar. Los que no reportan hollín ni lámpara (sin DPF o
+  // sin señal) quedan en el aviso "sin señal". La base de Geotab se comparte con otras cuentas: por eso el grupo raíz.
+  var NOMBRE_GRUPO_RAIZ = '*Promoambiental';
 
   // --- Detector de regeneraciones por caída de hollín -------------------------
   // Valores validados el 2026-10-03 contra 40 regeneraciones de referencia.
@@ -376,7 +375,7 @@ geotab.addin.seguimientoRegeneracion = function () {
   var api = null;
   var state = null;
 
-  // Volumen medido el 2026-10-27 (83 vehículos en alcance, 30 días, TODA la
+  // Volumen medido el 2026-10-27 (83 vehículos en alcance, hoy toda la flota activa ~86; 30 días, TODA la
   // flota): hollín ~4.000 filas/día, ignición ~860, lámpara ~250, interruptor
   // ~260. Tramos de 5 días dejan el hollín en ~20.000 filas (3 MB), muy bajo el
   // tope de página de 50.000; si algún tramo lo alcanzara igual, se parte a la
@@ -425,7 +424,8 @@ geotab.addin.seguimientoRegeneracion = function () {
     if (err.message) return err.message;
     if (err.error) return typeof err.error === 'string' ? err.error : describirError(err.error);
     if (err.name) return err.name;
-    try { var t = JSON.stringify(err); if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
+    try { var t = JSON.stringify(err);
+      if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
     return 'Error al consultar Geotab (sin detalle -- ver consola del navegador, F12).';
   }
 
@@ -435,45 +435,35 @@ geotab.addin.seguimientoRegeneracion = function () {
     return (texto || '').toLowerCase().replace(/(^|[^a-záéíóúñü])([a-záéíóúñü])/g, function (_, pre, letra) { return pre + letra.toUpperCase(); });
   }
 
-  // --- Alcance: vehículos dentro de los grupos de la regla de saturación DPF ---
+  // --- Alcance: todos los vehículos activos dentro del grupo raíz (NOMBRE_GRUPO_RAIZ) ---
   var alcanceCache = null;
 
   function obtenerAlcance() {
     if (alcanceCache) return Promise.resolve(alcanceCache);
     return Promise.all([
-      apiCall('Get', { typeName: 'Rule' }),
       apiCall('Get', { typeName: 'Device' }),
       apiCall('Get', { typeName: 'Group' })
     ]).then(function (r) {
-      var reglas = r[0] || [], devices = r[1] || [], grupos = r[2] || [];
-      var regla = null, objetivo = NOMBRE_REGLA_ALCANCE.trim().toUpperCase();
-      for (var i = 0; i < reglas.length && !regla; i++) if (reglas[i].id === ID_REGLA_ALCANCE) regla = reglas[i];
-      for (var j = 0; j < reglas.length && !regla; j++) if ((reglas[j].name || '').trim().toUpperCase() === objetivo) regla = reglas[j];
-      if (!regla) throw new Error("No se encontró la regla de alcance '" + NOMBRE_REGLA_ALCANCE + "' (id " + ID_REGLA_ALCANCE + ") en Geotab.");
-
+      var devices = r[0] || [], grupos = r[1] || [];
       var porId = {}, padre = {};
       grupos.forEach(function (g) { if (g && g.id) porId[g.id] = g; });
       grupos.forEach(function (g) { (g.children || []).forEach(function (h) { padre[idDe(h)] = g.id; }); });
-      var raiz = null;
-      grupos.forEach(function (g) { if (!raiz && g && typeof g.name === 'string' && g.name.trim().indexOf('*') === 0) raiz = g; });
+      var objetivo = NOMBRE_GRUPO_RAIZ.trim().toLowerCase(), raiz = null;
+      grupos.forEach(function (g) { if (!raiz && g && typeof g.name === 'string' && g.name.trim().toLowerCase() === objetivo) raiz = g; });
+      if (!raiz) throw new Error("No se encontró el grupo '" + NOMBRE_GRUPO_RAIZ + "' en Geotab.");
       var raizHijos = {};
-      ((raiz && raiz.children) || []).forEach(function (h) { raizHijos[idDe(h)] = true; });
+      (raiz.children || []).forEach(function (h) { raizHijos[idDe(h)] = true; });
 
-      var idsRegla = {};
-      (regla.groups || []).forEach(function (g) { idsRegla[idDe(g)] = true; });
-      var sinGrupos = !(regla.groups && regla.groups.length);   // sin grupos = alcance total (comportamiento de Geotab)
-
-      function enAlcance(gid) {
-        for (var d = 0; gid && d < 30; d++) {
-          if (idsRegla[gid]) return true;
-          gid = padre[gid];
-        }
+      function dentroDeRaiz(gid) {
+        for (var d = 0; gid && d < 30; d++) { if (gid === raiz.id) return true; gid = padre[gid]; }
         return false;
       }
 
-      var vehiculos = [];
+      var ahora = Date.now(), vehiculos = [];
       devices.forEach(function (dev) {
-        if (!sinGrupos && !(dev.groups || []).some(function (g) { return enAlcance(idDe(g)); })) return;
+        if (!(dev.groups || []).some(function (g) { return dentroDeRaiz(idDe(g)); })) return;
+        var hasta = dev.activeTo ? Date.parse(dev.activeTo) : NaN;
+        if (!isNaN(hasta) && hasta < ahora) return;                       // dado de baja
         var ciudad = null, marca = null;
         (dev.groups || []).forEach(function (g) {
           var gid = idDe(g);
@@ -853,7 +843,8 @@ geotab.addin.seguimientoRegeneracion = function () {
   //
   // Un clic en una fila abre el EXPEDIENTE DEL MÓVIL: modal oscuro con el estado, qué
   // hacer, tiempos y la gráfica de hollín de las últimas 48 h, con imagen para compartir
-  // en WhatsApp (copiar o descargar). Ver la sección "EXPEDIENTE DEL MÓVIL".
+  // en WhatsApp (copiar o descargar). Ver la sección "EXPEDIENTE DEL MÓVIL". Debajo (v1.19), las regeneraciones
+  // de los últimos 7 días del móvil, una tarjeta por regeneración (se consultan al abrirlo).
   // ============================================================================
 
   var DIAS_HISTORIA_LAMPARA = 14;                 // igual que reporte_regeneracion_ciudades.py --dias
@@ -865,6 +856,9 @@ geotab.addin.seguimientoRegeneracion = function () {
   var cargaEnCurso = false;
   var idIntervalo = null;
   var contenedorResultados = null;
+  // Sonido al entrar un vehículo en "próximos" (v1.18). Apagado al abrir: el navegador solo deja sonar tras un clic.
+  var sonidoActivo = false, audioCtx = null, proximosAvisados = null;   // null = aún no hay carga base
+  var pararAvisados = null;   // v1.31: ids en "Parar el vehículo" en la carga anterior (null = aún no hay carga base)
 
   // --- Tema oscuro (el mismo del expediente y de Alertas por Severidad) -------------------------
   var D = {
@@ -881,6 +875,8 @@ geotab.addin.seguimientoRegeneracion = function () {
     actualizar: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
     chat: '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
     info: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
+    campana: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+    campanaOff: '<path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/>',
     alerta: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>'
   };
 
@@ -906,16 +902,20 @@ geotab.addin.seguimientoRegeneracion = function () {
       return cargarSenales(alcance.vehiculos, rangos, function (hechos, total) {
         if (elementos.lineaProgreso) elementos.lineaProgreso.textContent = 'Consultando señales de Geotab… ' + hechos + ' de ' + total;
       }).then(function (senales) {
-        var resultados = alcance.vehiculos.map(function (v) {
-          var sen = senales[v.id];
-          var r = analizarVehiculo(v, sen, ahora - DIAS_HISTORIA_LAMPARA * MS_DIA, ahora, ahora);
-          r.tieneRegen = sen.regen.length > 0;
-          r.regen = analizarRegeneracionActiva(sen.regen, sen.hollin, sen.interruptor, ahora);
-          return r;
-        });
+        var resultados = alcance.vehiculos.map(function (v) { return resultadoDe(v, senales[v.id], ahora); });
         return { ahora: ahora, resultados: resultados, senales: senales };
       });
     });
+  }
+
+  // Todo lo que el tablero sabe de un vehículo a partir de sus señales. Lo usa también imagenExpediente (bot de Telegram).
+  function resultadoDe(v, sen, ahora) {
+    var r = analizarVehiculo(v, sen, ahora - DIAS_HISTORIA_LAMPARA * MS_DIA, ahora, ahora);
+    r.tieneRegen = sen.regen.length > 0;
+    r.regen = analizarRegeneracionActiva(sen.regen, sen.hollin, sen.interruptor, ahora, sen.ignicion);
+    r.lamparaUltima = sen.lampara.length ? sen.lampara[sen.lampara.length - 1] : null;
+    r.boton = resultadoBoton(sen.interruptor, sen.hollin, ahora);
+    return r;
   }
 
   // --- Regeneración activa (testigo) -------------------------------------------------------------
@@ -938,7 +938,47 @@ geotab.addin.seguimientoRegeneracion = function () {
   var REGEN_SIN_LECTURAS_MIN = 90;   // el diagnóstico llega cada ~30 min: 3 lecturas sin dato ya es raro
   var REGEN_MARGEN_MANUAL_MIN = 30;  // el interruptor puede apretarse un rato antes de que el testigo se encienda
   var HOLLIN_MUY_ALTO = 150;         // desde aquí el texto dice "muy por encima" de donde se enciende la lámpara
+  // v1.31 (pedido del usuario 2026-11-28, casos 1148 233 %, 1158 200 %, 3804 200 %, 3096 184 %): desde aquí hay que PARAR el
+  // carro. Coincide con HOLLIN_MAX_VALIDO: una sola lectura >= 150 se descarta como ruido, así que la alerta exige dos
+  // lecturas seguidas (lo hace ultimoHollinValido). El aviso de Telegram usa el mismo umbral (UMBRAL_HOLLIN_PARAR).
+  var HOLLIN_PARAR = 150;
   var REGEN_MANUALES_SIN_EFECTO = 3; // con esta cantidad de manuales y el hollín alto, se manda a taller en vez de insistir
+
+  // --- Botón de regeneración manual: ¿el conductor lo oprimió y regeneró? (v1.15, caso 1159-NWY131) ----------------
+  // Se mira la ÚLTIMA vez que se oprimió en HORAS_BOTON y cuánto bajó el hollín después. Una manual que sí funciona
+  // baja ~135 pts (calibración 2026-10-29); REGEN_CAIDA_MIN_PP basta para decir que regeneró.
+  var HORAS_BOTON = 48;
+  var BOTON_ESPERA_MIN = 60;          // antes de esto no se dice "no regeneró": la manual tarda en bajar el hollín
+
+  // Devuelve null si no se oprimió, o { veces, t, antes, despues, minutos, estado:{codigo, etiqueta, texto, tono} }.
+  function resultadoBoton(interruptor, hollin, ahoraMs) {
+    var pulsos = (interruptor || []).filter(function (m) { return m[1] >= 1 && m[0] >= ahoraMs - HORAS_BOTON * MS_HORA && m[0] <= ahoraMs; });
+    if (!pulsos.length) return null;
+    var t = pulsos[pulsos.length - 1][0];
+    var limpias = limpiarLecturasHollin(hollin || []);
+    var antes = null, despues = null, actual = null;
+    limpias.forEach(function (p) {
+      if (p[0] <= t && p[0] >= t - 3 * MS_HORA) antes = p[1];                      // última lectura antes de oprimir (máx. 3 h)
+      if (p[0] > t && (despues === null || p[1] < despues)) despues = p[1];        // la más baja después
+      if (p[0] > t && p[0] <= ahoraMs) actual = p;                                 // la más reciente después
+    });
+    // v1.21 (caso 1151-NWX183, 25/11): oprimió 12:33, bajó 89 → 66 % y en la noche volvió a subir a más de 140 %. La fila
+    // decía solo "89 % → 66 %, regeneró" con el hollín ya alto: se muestra también el valor actual si volvió a subir.
+    var volvio = actual !== null && despues !== null && actual[1] - despues >= REGEN_CAIDA_MIN_PP ? { valor: actual[1], t: actual[0] } : null;
+    var minutos = (ahoraMs - t) / MS_MIN;
+    var estado;
+    if (antes !== null && despues !== null && antes - despues >= REGEN_CAIDA_MIN_PP) {
+      estado = { codigo: 'REGENERO', etiqueta: volvio ? 'Regeneró, volvió a subir' : 'Regeneró', tono: volvio ? 1 : 'regen', texto: 'El hollín bajó ' + Math.round(antes - despues) + ' pts después de oprimir' +
+        (volvio ? '; después volvió a subir a ' + Math.round(volvio.valor) + ' % (' + fmtFecha(volvio.t) + ')' : '') };
+    } else if (minutos < BOTON_ESPERA_MIN) {
+      estado = { codigo: 'EN_CURSO', etiqueta: 'Esperando', tono: 1, texto: 'Oprimido hace ' + fmtMinutos(minutos) + ': todavía es pronto para ver si bajó' };
+    } else if (despues === null) {
+      estado = { codigo: 'SIN_DATO', etiqueta: 'Sin lecturas', tono: 0, texto: 'No llegó hollín después de oprimir: no se puede saber si regeneró' };
+    } else {
+      estado = { codigo: 'NO_REGENERO', etiqueta: 'No regeneró', tono: 3, texto: 'Oprimió pero el hollín no bajó: verificar con el conductor que lo dejó estacionado hasta terminar' };
+    }
+    return { veces: pulsos.length, t: t, antes: antes, despues: despues, volvio: volvio, minutos: minutos, estado: estado };
+  }
 
   // Rachas de testigo encendido: [{desde, hasta, abierta}]. La que sigue encendida llega hasta ahora.
   function sesionesRegen(regen, ahoraMs) {
@@ -956,7 +996,17 @@ geotab.addin.seguimientoRegeneracion = function () {
   // `tipo`: MANUAL si el interruptor manual se vio activado desde poco antes del inicio hasta ahora (el conductor
   // la pidió o la completó a mano); AUTOMATICA si no. El interruptor se registra por eventos y casi siempre se
   // aprieta con el testigo ya encendido (la automática no terminaba), así que se mira de ahí en adelante.
-  function analizarRegeneracionActiva(regen, hollin, interruptor, ahoraMs) {
+  // Pico de hollín (v1.17, caso 1156-NWX542): durante la regeneración el hollín suele subir primero y luego bajar
+  // (90 → 108 → 100 %); si solo se compara con el inicio parece que "no baja" aunque ya bajó desde el pico.
+  var REGEN_BAJA_DESDE_PICO_PP = 5;
+
+  // Momento en que se apagó el motor si sigue apagado y fue después del inicio de la regeneración; si no, null.
+  function motorApagadoDesde(ignicion, inicio) {
+    var u = ignicion && ignicion.length ? ignicion[ignicion.length - 1] : null;
+    return u && u[1] < 1 && u[0] >= inicio ? u[0] : null;
+  }
+
+  function analizarRegeneracionActiva(regen, hollin, interruptor, ahoraMs, ignicion) {
     if (!regen.length || regen[regen.length - 1][1] < 1) return null;
     var i = regen.length - 1;
     while (i > 0 && regen[i - 1][1] >= 1) i--;
@@ -966,11 +1016,13 @@ geotab.addin.seguimientoRegeneracion = function () {
     var desdeAntes = i === 0 && (regen[0][0] - (ahoraMs - HORAS_REGEN_ACTIVA * MS_HORA)) < 45 * MS_MIN;
 
     var limpias = limpiarLecturasHollin(hollin).filter(function (p) { return p[0] <= ahoraMs; });
-    var antes = null, minimo = null;
+    var antes = null, minimo = null, pico = null;
     limpias.forEach(function (p) {
       if (p[0] <= inicio) antes = p[1];
       if (p[0] >= inicio && (minimo === null || p[1] < minimo)) minimo = p[1];
+      if (p[0] >= inicio && (pico === null || p[1] > pico)) pico = p[1];
     });
+    var apagado = motorApagadoDesde(ignicion, inicio);
     var actual = limpias.length ? limpias[limpias.length - 1] : null;
     // Techo del sensor sostenido (>= 2 lecturas seguidas de 199 % o más): es la lectura actual aunque la limpieza la descarte.
     var techo = hollinPegadoEnTecho(hollin, ahoraMs);
@@ -1021,6 +1073,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     } else {
       estado = { codigo: 'EN_CURSO', nivel: 1, tono: 'regen', etiqueta: testigo >= 2 ? 'Pendiente' : 'En curso',
         texto: testigo >= 2 ? 'El motor pide la regeneración (estado "necesaria") desde ' + fmtFecha(testigoDesde) + ' pero no la está ejecutando: mientras tanto el hollín no baja.'
+          : apagado !== null ? 'El motor se apagó ' + fmtFecha(apagado) + ' en medio de la regeneración: quedó cortada hasta que vuelva a encender.'
           : (caida !== null && caida >= REGEN_CAIDA_MIN_PP ? 'Regenerando: el hollín ya bajó ' + Math.round(caida) + ' puntos.'
             : (!actual ? 'Regeneración en marcha; este vehículo no reporta hollín, así que no se puede medir cuánto bajó.'
               : 'Regeneración en marcha: se espera que baje el hollín (llega cada ~30 min).')) };
@@ -1045,7 +1098,9 @@ geotab.addin.seguimientoRegeneracion = function () {
     }
     return {
       inicio: inicio, minutos: minutos, desdeAntes: desdeAntes, hollinAntes: antes, hollinMin: minimo, caida: caida,
-      hollinActual: actual ? { valor: actual[1], t: actual[0] } : null,
+      hollinActual: actual ? { valor: actual[1], t: actual[0] } : null, motorApagado: apagado,
+      // Pico solo si el hollín subió sobre el inicio y ya bajó al menos REGEN_BAJA_DESDE_PICO_PP desde ahí.
+      hollinPico: pico !== null && actual && pico > (antes === null ? actual[1] : Math.max(antes, actual[1])) && pico - actual[1] >= REGEN_BAJA_DESDE_PICO_PP ? pico : null,
       ultima: regen[regen.length - 1][0], edad: edad, estado: estado, tipo: tipo, consejo: consejo, llamar: llamar
     };
   }
@@ -1054,6 +1109,94 @@ geotab.addin.seguimientoRegeneracion = function () {
   // Un vehículo que ya está regenerando no es "próximo": aparece en su propia sección.
   function listaProximos(resultados) {
     return resultados.filter(function (r) { return r.proximo && !r.regen; }).sort(function (a, b) { return b.hollinActual.valor - a.hollinActual.valor; });
+  }
+
+  // --- Sonido de "próximos" (mismo pitido del add-in de Seguimiento de Velocidad) -----------------
+  function pitar() {
+    if (!sonidoActivo || !audioCtx) return;
+    try {
+      [0, 0.28, 0.56].forEach(function (d) {
+        var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.15;
+        o.connect(g); g.connect(audioCtx.destination);
+        o.start(audioCtx.currentTime + d); o.stop(audioCtx.currentTime + d + 0.18);
+      });
+    } catch (e) { /* sin audio: el aviso en pantalla sigue */ }
+  }
+
+  function pintarBotonSonido() {
+    var b = elementos.botonSonido;
+    while (b.firstChild) b.removeChild(b.firstChild);
+    b.appendChild(crearIcono(sonidoActivo ? 'campana' : 'campanaOff', '16px', sonidoActivo ? D.verde : D.amarillo));
+    b.appendChild(crear('span', {}, sonidoActivo ? 'Sonido de alertas: activado' : 'Sonido de alertas: apagado'));
+    aplicarEstilo(b, { color: sonidoActivo ? D.verde : D.amarillo, background: sonidoActivo ? 'rgba(0,208,132,0.14)' : 'transparent',
+      border: '1px solid ' + (sonidoActivo ? 'rgba(0,208,132,0.55)' : 'rgba(250,204,21,0.55)') });
+  }
+
+  function alternarSonido() {
+    if (sonidoActivo) sonidoActivo = false;
+    else {
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        sonidoActivo = true;
+        pitar();   // prueba: si no se oye, el navegador o el equipo lo están bloqueando
+      } catch (e) { sonidoActivo = false; }
+    }
+    pintarBotonSonido();
+  }
+
+  // Suena solo cuando un vehículo ENTRA en "próximos" (de la base elegida), no en cada refresco.
+  // La primera carga es la base: lo que ya estaba al abrir no suena.
+  function revisarSonidoProximos(resultados) {
+    var ahora = {}, nuevos = [];
+    listaProximos(resultados).forEach(function (r) {
+      if (ciudadElegida && r.ciudad !== ciudadElegida) return;
+      ahora[r.id] = true;
+      if (proximosAvisados && !proximosAvisados[r.id]) nuevos.push(r.nombre + ' (' + Math.round(r.hollinActual.valor) + ' %)');
+    });
+    proximosAvisados = ahora;
+    if (!nuevos.length) return;
+    pitar();
+    // Sin auto-borrado (a diferencia de mostrarAviso): si nadie estaba mirando, el aviso sigue ahí con su hora.
+    clearTimeout(temporizadorAviso);
+    if (elementos.aviso) {
+      elementos.aviso.textContent = '🔔 ' + fmtFecha(Date.now()) + ' · Próximo a regenerar: ' + nuevos.join(', ');
+      elementos.aviso.style.color = D.verde;
+    }
+  }
+  // Pitido más grave y largo que el de "próximos", para distinguirlo sin mirar.
+  function pitarParar() {
+    if (!sonidoActivo || !audioCtx) return;
+    try {
+      [0, 0.35, 0.7, 1.05, 1.4].forEach(function (d) {
+        var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'sawtooth'; o.frequency.value = 520; g.gain.value = 0.18;
+        o.connect(g); g.connect(audioCtx.destination);
+        o.start(audioCtx.currentTime + d); o.stop(audioCtx.currentTime + d + 0.25);
+      });
+    } catch (e) { /* sin audio: la sección roja sigue en pantalla */ }
+  }
+  // Suena cuando un vehículo ENTRA en "Parar el vehículo" (toda la flota, sin importar la base elegida: es la alerta más
+  // grave). Lo que ya estaba al abrir no suena: se ve en la sección roja.
+  function revisarSonidoParar(resultados) {
+    var ahora = {}, nuevos = [];
+    listaParar(resultados).forEach(function (r) {
+      ahora[r.id] = true;
+      if (pararAvisados && !pararAvisados[r.id]) nuevos.push(r.nombre + ' (' + Math.round(hollinDe(r).valor) + ' %)');
+    });
+    pararAvisados = ahora;
+    if (!nuevos.length) return;
+    pitarParar();
+    clearTimeout(temporizadorAviso);
+    if (elementos.aviso) {
+      elementos.aviso.textContent = '🛑 ' + fmtFecha(Date.now()) + ' · PARAR EL VEHÍCULO: ' + nuevos.join(', ');
+      elementos.aviso.style.color = D.rojo;
+    }
+  }
+  function listaParar(resultados) {
+    return resultados.filter(function (r) { var h = hollinDe(r); return h && h.valor >= HOLLIN_PARAR; })
+      .sort(function (a, b) { return hollinDe(b).valor - hollinDe(a).valor; });
   }
   function delaCiudad(resultados) {
     return resultados.filter(function (r) { return !ciudadElegida || r.ciudad === ciudadElegida; });
@@ -1120,6 +1263,8 @@ geotab.addin.seguimientoRegeneracion = function () {
 
   // --- Panel -----------------------------------------------------------------------------
   var estadoElegido = '';   // '' = cualquiera; LLAMAR, REVISAR, ESPERAR o PROXIMO
+  var vista = 'seguimiento';  // v1.29: 'seguimiento' o 'barrido' (hollín actual de todos los vehículos)
+  var busquedaBarrido = '';   // v1.30: texto del buscador del barrido (se conserva entre refrescos)
 
   // Pastilla de "qué hacer", sólida como en el boceto: rojo = escalar o taller, naranja = avisar, ámbar = en observación.
   var PILDORA_NIVEL = {
@@ -1192,6 +1337,7 @@ geotab.addin.seguimientoRegeneracion = function () {
   function mostrarAviso(texto) {
     if (!elementos.aviso) return;
     elementos.aviso.textContent = texto;
+    elementos.aviso.style.color = D.verde;
     clearTimeout(temporizadorAviso);
     temporizadorAviso = setTimeout(function () { elementos.aviso.textContent = ''; }, 8000);
   }
@@ -1358,19 +1504,53 @@ geotab.addin.seguimientoRegeneracion = function () {
     return caja;
   }
 
-  // Situación: los dos hechos del vehículo (lámpara y regeneración) en dos líneas, sin repetir filas.
+  // Estado de la lámpara DPF del tablero cuando no hay episodio abierto (v1.17): apagada, última lectura encendida o sin dato.
+  function textoLamparaCerrada(r) {
+    var u = r.lamparaUltima;
+    if (!u) return 'Lámpara DPF del tablero: sin dato en ' + DIAS_HISTORIA_LAMPARA + ' días';
+    return 'Lámpara DPF del tablero: ' + (u[1] >= 1 ? 'última lectura encendida' : 'apagada') + ' (lectura ' + fmtFecha(u[0]) + ')';
+  }
+
+  // Situación: los hechos del vehículo (lámpara, regeneración, motor y botón), una línea cada uno.
   function celdaSituacion(r) {
     var caja = crear('div', { fontSize: '0.74rem', color: D.textSoft, lineHeight: '1.5', minWidth: '210px' });
     if (r.abierto) {
-      caja.appendChild(crear('div', {}, 'Lámpara desde ' + fmtFecha(r.abierto.desde) + ' · ' + fmtHoras(r.abierto.horasMotor) + ' h de motor' +
+      caja.appendChild(crear('div', { color: '#FF8587' }, 'Lámpara DPF encendida desde ' + fmtFecha(r.abierto.desde) + ' · ' + fmtHoras(r.abierto.horasMotor) + ' h de motor' +
         (r.abierto.interruptorDesde !== null ? ' · manual activada ' + fmtFecha(r.abierto.interruptorDesde) : '')));
+    } else {
+      caja.appendChild(crear('div', {}, textoLamparaCerrada(r)));
     }
     if (r.regen) {
       var g = r.regen;
       caja.appendChild(crear('div', {}, 'Regeneración ' + g.tipo.etiqueta.toLowerCase() + ' desde ' + (g.desdeAntes ? 'antes del ' : '') + fmtFecha(g.inicio) +
         ' · ' + (g.desdeAntes ? '≥ ' : '') + fmtDuracion(g.minutos / 60) + ' · última lectura hace ' + fmtMinutos(g.edad)));
+      if (g.motorApagado !== null) caja.appendChild(crear('div', { color: '#FAAD14' }, 'Motor apagado desde ' + fmtFecha(g.motorApagado) + ': la regeneración quedó cortada'));
     }
+    var b = r.boton;
+    caja.appendChild(crear('div', { color: !b ? D.muted : b.estado.codigo === 'REGENERO' ? D.verde : b.estado.codigo === 'NO_REGENERO' ? '#FF8587' : D.textSoft },
+      b ? 'Botón oprimido ' + fmtFecha(b.t) + ' → ' + b.estado.etiqueta.toLowerCase() : 'Botón manual sin oprimir en ' + HORAS_BOTON + ' h'));
     return caja;
+  }
+
+  // Todos los vehículos donde se oprimió el botón: responde "le dije al conductor, ¿lo hizo y sirvió?".
+  function seccionBoton(lista) {
+    var panel = seccionPanel(D.verde, 'Botón de regeneración oprimido', '(últimas ' + HORAS_BOTON + ' h · ' + sustantivo(lista.length, 'vehículo', 'vehículos') + ')',
+      'Si un vehículo al que se le pidió la manual no aparece aquí, el conductor no oprimió el botón.');
+    if (!lista.length) { panel.appendChild(mensajeVacio('Nadie oprimió el botón de regeneración en las últimas ' + HORAS_BOTON + ' h.')); return panel; }
+    panel.appendChild(crearTablaOscura([
+      { titulo: 'Vehículo', valor: celdaVehiculo, orden: function (r) { return r.nombre; } },
+      { titulo: 'Ciudad', valor: function (r) { return r.ciudad; }, orden: function (r) { return r.ciudad; } },
+      { titulo: 'Oprimido', valor: function (r) { return fmtFecha(r.boton.t) + (r.boton.veces > 1 ? ' (' + r.boton.veces + ' veces)' : ''); }, orden: function (r) { return r.boton.t; } },
+      { titulo: 'Resultado', valor: function (r) { return celdaConEstado(r.boton.estado); } },
+      {
+        titulo: 'Hollín', alinear: 'right', valor: function (r) {
+          var b = r.boton;
+          return (b.antes !== null ? Math.round(b.antes) + ' %' : '?') + ' → ' + (b.despues !== null ? Math.round(b.despues) + ' %' : '?') +
+            (b.volvio ? ' → ' + Math.round(b.volvio.valor) + ' % ahora' : '');
+        }
+      }
+    ], lista, { alClicFila: abrirExpediente }));
+    return panel;
   }
 
   // Hollín con su tendencia: sube = rojo, baja = verde.
@@ -1383,6 +1563,8 @@ geotab.addin.seguimientoRegeneracion = function () {
       (antes !== null ? Math.round(antes) + ' % → ' : '') + Math.round(h.valor) + ' %'));
     if (antes !== null) caja.appendChild(crear('div', { fontSize: '0.7rem', color: h.valor > antes ? '#FF8587' : D.verde },
       (h.valor > antes ? '▲ subió ' : '▼ bajó ') + Math.abs(Math.round(h.valor - antes)) + ' pts'));
+    if (g && g.hollinPico !== null) caja.appendChild(crear('div', { fontSize: '0.7rem', color: D.verde },
+      '▼ pico ' + Math.round(g.hollinPico) + ' %, ya bajó ' + Math.round(g.hollinPico - h.valor) + ' pts'));
     return caja;
   }
 
@@ -1500,20 +1682,188 @@ geotab.addin.seguimientoRegeneracion = function () {
     return caja;
   }
 
+  // --- Barrido: hollín actual de TODOS los vehículos (v1.29) ----------------------------------------
+  // Pedido del usuario: "mirar el porcentaje actual de todos los vehículos como para hacer un barrido". Usa los datos
+  // ya cargados (no consulta más a Geotab). Hollín actual = el mismo que usa el tablero (durante una regeneración, el de
+  // la regeneración); sin lectura válida en las últimas HORAS_HOLLIN_RECIENTE h se muestra "—", no se inventa.
+  var BARRIDO_LECTURA_VIEJA_H = 6;   // lectura más vieja que esto: probablemente parqueado; se marca en ámbar
+  function hollinDe(r) { return r.regen && r.regen.hollinActual ? r.regen.hollinActual : r.hollinActual; }
+  function nivelBarrido(r) {
+    var h = hollinDe(r);
+    if (!h) return { codigo: 'SIN', etiqueta: 'Sin lectura', color: D.faint };
+    if (h.valor >= HOLLIN_LAMPARA_APROX) return { codigo: 'ALTO', etiqueta: 'Zona de lámpara', color: D.rojo };
+    if (h.valor >= r.umbralHollin) return { codigo: 'UMBRAL', etiqueta: 'Sobre el umbral', color: D.amarillo };
+    return { codigo: 'BAJO', etiqueta: 'Bajo el umbral', color: D.verde };
+  }
+  function celdaBarraHollin(r) {
+    var h = hollinDe(r);
+    if (!h) return crear('span', { color: D.faint }, '—');
+    var n = nivelBarrido(r), tope = 200;
+    var caja = crear('div', { display: 'flex', alignItems: 'center', gap: '10px', justifyContent: 'flex-end' });
+    caja.appendChild(crear('b', { fontSize: '0.95rem', color: n.color, minWidth: '52px', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, Math.round(h.valor) + ' %'));
+    var pista = crear('div', { position: 'relative', width: '140px', height: '8px', borderRadius: '4px', background: D.border, flex: 'none' });
+    pista.appendChild(crear('div', { position: 'absolute', left: '0', top: '0', bottom: '0', borderRadius: '4px', background: n.color, width: Math.min(100, h.valor / tope * 100) + '%' }));
+    var marca = crear('div', { position: 'absolute', top: '-3px', bottom: '-3px', width: '2px', background: '#FFFFFF', left: Math.min(100, r.umbralHollin / tope * 100) + '%' });
+    marca.title = 'Umbral de la marca: ' + r.umbralHollin + ' %';
+    pista.appendChild(marca);
+    caja.appendChild(pista);
+    return caja;
+  }
+  function celdaLecturaBarrido(r) {
+    var h = hollinDe(r);
+    if (!h) return crear('span', { color: D.faint }, r.tieneHollin ? 'sin lectura válida en ' + HORAS_HOLLIN_RECIENTE + ' h' : 'no reporta hollín');
+    var horas = (datosCache.ahora - h.t) / MS_HORA, vieja = horas > BARRIDO_LECTURA_VIEJA_H;
+    var caja = crear('div');
+    caja.appendChild(crear('div', {}, fmtFecha(h.t)));
+    caja.appendChild(crear('div', { fontSize: '0.7rem', color: vieja ? D.amarillo : D.muted }, 'hace ' + fmtMinutos(horas * 60) + (vieja ? ' · ¿parqueado?' : '')));
+    return caja;
+  }
+  function celdaEstadoBarrido(r) {
+    if (r.abierto || r.regen) return crearPildoraEstado(accionDe(r).estado);
+    if (r.proximo) return crear('span', { display: 'inline-block', padding: '2px 10px', borderRadius: T.radius.pill, fontSize: '0.7rem', fontWeight: '700', background: '#FACC15', color: '#1F1300' }, 'Próximo');
+    return crear('span', { color: D.faint, fontSize: '0.75rem' }, '—');
+  }
+  function seccionBarrido(resultados) {
+    var lista = resultados.slice().sort(function (a, b) {
+      var ha = hollinDe(a), hb = hollinDe(b);
+      if (!ha || !hb) return ha ? -1 : hb ? 1 : (a.nombre < b.nombre ? -1 : 1);
+      return hb.valor - ha.valor;
+    });
+    var cuenta = { ALTO: 0, UMBRAL: 0, BAJO: 0, SIN: 0 };
+    lista.forEach(function (r) { cuenta[nivelBarrido(r).codigo]++; });
+    var panel = seccionPanel('#4EA8FF', 'Barrido de hollín', '(' + sustantivo(lista.length, 'vehículo', 'vehículos') + ')',
+      'Hollín actual de cada vehículo, de mayor a menor. La raya blanca de la barra es el umbral de su marca. Clic en una fila con lectura para ver su expediente.');
+    var resumen = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '10px', padding: '12px 16px', borderBottom: '1px solid ' + D.borde2 });
+    [['ALTO', 'Zona de lámpara (≥ ' + HOLLIN_LAMPARA_APROX + ' %)', D.rojo], ['UMBRAL', 'Sobre el umbral de la marca', D.amarillo],
+      ['BAJO', 'Bajo el umbral', D.verde], ['SIN', 'Sin lectura en ' + HORAS_HOLLIN_RECIENTE + ' h', D.faint]].forEach(function (c) {
+      var chip = crear('div', { display: 'flex', alignItems: 'baseline', gap: '8px', padding: '8px 14px', borderRadius: '8px', background: D.panelAlt, border: '1px solid ' + D.border });
+      chip.appendChild(crear('b', { fontSize: '1.3rem', color: c[2], fontVariantNumeric: 'tabular-nums' }, String(cuenta[c[0]])));
+      chip.appendChild(crear('span', { fontSize: '0.78rem', color: D.textSoft }, c[1]));
+      resumen.appendChild(chip);
+    });
+    panel.appendChild(resumen);
+
+    // v1.30: buscador por móvil o placa (el nombre del vehículo es "móvil-placa"). Solo se repinta la tabla, así el
+    // campo no pierde el foco mientras se escribe; lo escrito se conserva en busquedaBarrido entre refrescos.
+    var barra = crear('div', { display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', borderBottom: '1px solid ' + D.borde2, flexWrap: 'wrap' });
+    var buscador = crear('input', {
+      padding: '8px 12px', background: D.bg, border: '1px solid ' + (busquedaBarrido ? D.verde : D.border), borderRadius: T.radius.sm, fontSize: '0.86rem',
+      fontFamily: T.font, color: D.text, outline: 'none', colorScheme: 'dark', width: '260px', maxWidth: '100%'
+    });
+    buscador.type = 'search';
+    buscador.placeholder = 'Buscar móvil o placa…';
+    buscador.setAttribute('aria-label', 'Buscar móvil o placa');
+    buscador.id = 'buscadorBarrido';
+    buscador.value = busquedaBarrido;
+    var conteo = crear('span', { fontSize: '0.78rem', color: D.muted });
+    barra.appendChild(buscador);
+    barra.appendChild(conteo);
+    panel.appendChild(barra);
+    var zonaTabla = crear('div');
+    panel.appendChild(zonaTabla);
+
+    function normalizar(t) { return String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+    function pintarTablaBarrido() {
+      var q = normalizar(busquedaBarrido);
+      var visibles = q ? lista.filter(function (r) { return normalizar(r.nombre).indexOf(q) !== -1; }) : lista;
+      conteo.textContent = q ? visibles.length + ' de ' + lista.length : '';
+      buscador.style.borderColor = q ? D.verde : D.border;
+      vaciar(zonaTabla);
+      if (!visibles.length) { zonaTabla.appendChild(mensajeVacio('Ningún vehículo coincide con "' + busquedaBarrido + '".')); return; }
+      zonaTabla.appendChild(crearTablaOscura([
+        { titulo: 'Vehículo', valor: celdaVehiculo, orden: function (r) { return r.nombre; } },
+        { titulo: 'Ciudad', valor: function (r) { return r.ciudad; }, orden: function (r) { return r.ciudad; } },
+        { titulo: 'Marca', valor: function (r) { return r.marca; }, orden: function (r) { return r.marca; } },
+        { titulo: 'Hollín actual', alinear: 'right', valor: celdaBarraHollin, orden: function (r) { var h = hollinDe(r); return h ? -h.valor : null; } },
+        { titulo: 'Umbral', alinear: 'right', valor: function (r) { return r.umbralHollin + ' %'; } },
+        { titulo: 'Lectura', valor: celdaLecturaBarrido, orden: function (r) { var h = hollinDe(r); return h ? -h.t : null; } },
+        { titulo: 'Estado', valor: celdaEstadoBarrido }
+      ], visibles, {
+        alClicFila: function (r) { if (r.abierto || r.regen || r.hollinActual) abrirExpediente(r); },
+        estiloFila: function (r) { var n = nivelBarrido(r); return n.codigo === 'ALTO' ? { fondo: 'rgba(255,77,79,0.08)', hover: 'rgba(255,77,79,0.16)', borde: D.rojo } : null; }
+      }));
+    }
+    buscador.addEventListener('input', function () { busquedaBarrido = buscador.value; pintarTablaBarrido(); });
+    pintarTablaBarrido();
+    return panel;
+  }
+
+  // v1.31: "Parar el vehículo" — hollín de HOLLIN_PARAR o más. Va arriba de todo en Seguimiento.
+  function seccionParar(lista) {
+    var panel = seccionPanel(D.rojo, 'Parar el vehículo', '(' + sustantivo(lista.length, 'vehículo', 'vehículos') + ')',
+      'Hollín de ' + HOLLIN_PARAR + ' % o más (dos lecturas seguidas): el filtro de partículas está muy cargado y hay que detener el carro. ' +
+      'Si la lectura es vieja, el carro puede estar parqueado: detenerlo antes de que vuelva a operar.');
+    aplicarEstilo(panel, { border: '1.5px solid ' + D.rojo, boxShadow: '0 0 18px rgba(255,77,79,0.25)' });
+    panel.appendChild(crearTablaOscura([
+      { titulo: 'Vehículo', valor: celdaVehiculo, orden: function (r) { return r.nombre; } },
+      { titulo: 'Ciudad', valor: function (r) { return r.ciudad; }, orden: function (r) { return r.ciudad; } },
+      { titulo: 'Hollín actual', alinear: 'right', valor: celdaBarraHollin, orden: function (r) { return -hollinDe(r).valor; } },
+      { titulo: 'Lectura', valor: celdaLecturaBarrido, orden: function (r) { return -hollinDe(r).t; } },
+      { titulo: 'Estado', valor: celdaEstadoBarrido },
+      { titulo: 'Acción', alinear: 'center', valor: botonImagenWhatsapp }
+    ], lista, {
+      alClicFila: abrirExpediente,
+      estiloFila: function () { return { fondo: 'rgba(255,77,79,0.10)', hover: 'rgba(255,77,79,0.18)', borde: D.rojo }; }
+    }));
+    return panel;
+  }
+
+  // Pestañas: Seguimiento (lo de siempre) y Barrido (todos los vehículos).
+  function pintarPestanas() {
+    var cont = vaciar(elementos.pestanas);
+    var total = delaCiudad(datosCache ? datosCache.resultados : []).length;
+    var nParar = datosCache ? listaParar(delaCiudad(datosCache.resultados)).length : 0;
+    [['seguimiento', 'Seguimiento' + (nParar ? ' · 🛑 ' + nParar + ' para parar' : '')], ['barrido', 'Barrido de hollín' + (datosCache ? ' (' + total + ')' : '')]].forEach(function (p) {
+      var activa = vista === p[0];
+      var b = crear('button', {
+        padding: '10px 18px', background: 'transparent', border: 'none', borderBottom: '3px solid ' + (activa ? D.verde : 'transparent'),
+        color: activa ? '#FFFFFF' : D.muted, fontFamily: T.font, fontSize: '0.92rem', fontWeight: activa ? '700' : '500', cursor: 'pointer'
+      }, p[1]);
+      b.type = 'button';
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', activa ? 'true' : 'false');
+      b.addEventListener('click', function () {
+        vista = p[0];
+        if (datosCache) renderizar(); else pintarPestanas();
+      });
+      cont.appendChild(b);
+    });
+    // El filtro de estado solo aplica al seguimiento.
+    if (elementos.selectEstado) elementos.selectEstado.style.display = vista === 'barrido' ? 'none' : '';
+  }
+
   function renderizar() {
+    var teniaFoco = document.activeElement && document.activeElement.id === 'buscadorBarrido';   // antes de vaciar
+    pintarPestanas();
     var cont = vaciar(contenedorResultados);
     var resultados = delaCiudad(datosCache.resultados);
+    if (vista === 'barrido') {
+      // El refresco automático rehace la sección: si el buscador tenía el foco, se le devuelve.
+      cont.appendChild(seccionBarrido(resultados));
+      if (teniaFoco) { var b = document.getElementById('buscadorBarrido');
+        b.focus(); b.setSelectionRange(b.value.length, b.value.length); }
+      return;
+    }
     var por = listaAtencion(resultados), prox = listaProximos(resultados);
     // Sin señal = no hay hollín, lámpara ni regeneración activa: el tablero no puede vigilarlo.
     var sinSenal = resultados.filter(function (r) { return !r.tieneHollin && !r.tieneLampara && !r.tieneRegen; });
+
+    // v1.31: la sección "Parar el vehículo" va arriba de todo (salvo que el filtro de estado pida otro grupo).
+    var parar = listaParar(resultados);
+    if (parar.length && (estadoElegido === '' || estadoElegido === 'PARAR')) cont.appendChild(seccionParar(parar));
+    if (estadoElegido === 'PARAR') return;
 
     // El filtro de estado elige qué grupo se ve (LLAMAR, REVISAR, ESPERAR o PROXIMO); vacío = todos.
     var hay = false;
     GRUPOS_ACCION.forEach(function (g) {
       if ((estadoElegido === '' || estadoElegido === g.codigo) && por[g.codigo].length) { cont.appendChild(seccionAccion(g, por[g.codigo])); hay = true; }
     });
-    if (!hay && estadoElegido === '') cont.appendChild(seccionPanel(D.verde, 'Nada por atender', '(sin lámpara encendida ni regeneración en curso)')).appendChild(mensajeVacio('✅ Ningún vehículo con la lámpara encendida ni regenerando por ahora.'));
-    if (estadoElegido === '' || estadoElegido === 'PROXIMO') cont.appendChild(seccionProximos(prox));
+    if (!hay && estadoElegido === '' && !parar.length) cont.appendChild(seccionPanel(D.verde, 'Nada por atender', '(sin lámpara encendida ni regeneración en curso)')).appendChild(mensajeVacio('✅ Ningún vehículo con la lámpara encendida ni regenerando por ahora.'));
+    if (estadoElegido === '') {
+      cont.appendChild(seccionBoton(resultados.filter(function (r) { return r.boton; }).sort(function (a, b) { return b.boton.t - a.boton.t; })));
+    }
+    // Los que ya están en "Parar el vehículo" no se repiten en próximos.
+    if (estadoElegido === '' || estadoElegido === 'PROXIMO') cont.appendChild(seccionProximos(prox.filter(function (r) { return parar.indexOf(r) === -1; })));
     if (sinSenal.length) cont.appendChild(avisoSinSenal(sinSenal));
     cont.appendChild(crear('div', { fontSize: '0.7rem', color: D.faint, padding: '0 2px 14px 2px', lineHeight: '1.45' },
       'Horas de motor = tiempo con la ignición encendida y la lámpara prendida. Se actualiza solo cada 5 min mientras el tablero está abierto.'));
@@ -1553,6 +1903,10 @@ geotab.addin.seguimientoRegeneracion = function () {
     der.appendChild(actualizacion);
 
     var botones = crear('div', { display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'flex-end' });
+    elementos.botonSonido = botonCabecera('Sonido de alertas', 'campanaOff');
+    elementos.botonSonido.addEventListener('click', alternarSonido);
+    pintarBotonSonido();
+    botones.appendChild(elementos.botonSonido);
     elementos.botonCopiar = botonCabecera('Copiar reporte general', 'chat', D.whatsapp);
     aplicarEstilo(elementos.botonCopiar, { color: D.whatsapp, background: 'transparent', border: '1px solid rgba(37,211,102,0.55)' });
     elementos.botonCopiar.addEventListener('mouseenter', function () { elementos.botonCopiar.style.background = 'rgba(37,211,102,0.12)'; });
@@ -1634,6 +1988,8 @@ geotab.addin.seguimientoRegeneracion = function () {
 
     var base = delaCiudad(datosCache.resultados);
     var opciones = [{ valor: '', etiqueta: 'Cualquier estado' }];
+    var nParar = listaParar(base).length;
+    if (nParar) opciones.push({ valor: 'PARAR', etiqueta: '🛑 Parar el vehículo (' + nParar + ')' });
     var porBase = listaAtencion(base);
     GRUPOS_ACCION.forEach(function (g) {
       if (porBase[g.codigo].length) opciones.push({ valor: g.codigo, etiqueta: g.titulo + ' (' + porBase[g.codigo].length + ')' });
@@ -1722,7 +2078,8 @@ geotab.addin.seguimientoRegeneracion = function () {
 
     var tLampara = sen.lampara.length ? sen.lampara[sen.lampara.length - 1][0] : null;
     var tHollin = puntos.length ? puntos[puntos.length - 1][0] : null;
-    var ultimo = ab ? (Math.max(tLampara || 0, tHollin || 0) || null) : (rg ? rg.ultima : (r.hollinActual ? r.hollinActual.t : null));
+    var ultimo = ab ? (Math.max(tLampara || 0, tHollin || 0) || null)
+      : (rg ? Math.max(rg.ultima, rg.hollinActual ? rg.hollinActual.t : 0) : (r.hollinActual ? r.hollinActual.t : null));
     var hace = ultimo ? 'hace ' + fmtMinutos((ahora - ultimo) / MS_MIN) : '';
 
     // La situación que describe el expediente: la lámpara encendida manda; luego la regeneración en curso; luego el hollín próximo.
@@ -1730,52 +2087,61 @@ geotab.addin.seguimientoRegeneracion = function () {
     var notas = [];
     if (ab && ab.interruptorDesde !== null) notas.push('Interruptor manual activo desde ' + fmtFechaSeg(ab.interruptorDesde) + ' (hace ' + fmtDuracion(ab.horasDesdeInterruptor) + ').');
     if (ab && rg) notas.push('El testigo de regeneración está activo desde ' + (rg.desdeAntes ? 'antes del ' : '') + fmtFechaSeg(rg.inicio) + ' (' + rg.tipo.etiqueta.toLowerCase() + ').');
+    if (!ab) notas.push(textoLamparaCerrada(r) + '.');
+    if (rg && rg.motorApagado !== null) notas.push('Motor apagado desde ' + fmtFechaSeg(rg.motorApagado) + ': la regeneración quedó cortada.');
 
     var m = {
       r: r, ahora: ahora,
       codigo: partes.length > 1 ? partes[0] : r.nombre,
       placa: partes.length > 1 ? partes.slice(1).join('-') : '',
-      chipTexto: estado ? estado.etiqueta.toUpperCase() : 'PRÓXIMO',
-      chipNivel: estado ? (estado.tono !== undefined ? estado.tono : estado.nivel) : 'prox',
+      chipTexto: estado ? estado.etiqueta.toUpperCase() : (r.proximo ? 'PRÓXIMO' : 'NORMAL'),
+      chipNivel: estado ? (estado.tono !== undefined ? estado.tono : estado.nivel) : (r.proximo ? 'prox' : 0),
       titulo: ab ? 'LÁMPARA DPF ENCENDIDA — ' + r.estado.etiqueta.toUpperCase()
-        : (rg ? 'REGENERACIÓN ACTIVA — ' + rg.estado.etiqueta.toUpperCase() : 'HOLLÍN PRÓXIMO AL UMBRAL — ' + Math.round(r.hollinActual.valor) + ' %'),
+        : (rg ? 'REGENERACIÓN ACTIVA — ' + rg.estado.etiqueta.toUpperCase()
+          : (r.proximo ? 'HOLLÍN PRÓXIMO AL UMBRAL — ' : 'HOLLÍN BAJO EL UMBRAL — ') + Math.round(r.hollinActual.valor) + ' %'),
       // Con la lámpara encendida el estado manda, pero si la regeneración ya muestra que el hollín no cede (validar / atención)
       // su consejo va también: p. ej. "29 manuales y sigue en 180 %: taller" no puede quedar como "esperando que la lámpara se apague".
       accion: estado ? estado.texto + (rg && rg.consejo && (!ab || rg.estado.codigo === 'VALIDAR' || rg.estado.codigo === 'ATENCION') ? (/[.!?]$/.test(estado.texto) ? ' ' : '. ') + rg.consejo : '')
-        : 'Hollín sobre el umbral de la marca (' + r.umbralHollin + ' %) con la lámpara apagada: hay horas de adelanto para regenerar antes de que la lámpara se encienda.',
+        : r.proximo ? 'Hollín sobre el umbral de la marca (' + r.umbralHollin + ' %) con la lámpara apagada: hay horas de adelanto para regenerar antes de que la lámpara se encienda.'
+          : 'Hollín bajo el umbral de la marca (' + r.umbralHollin + ' %): no pide acción por ahora.',
       nota: notas.join(' '),
       tarjetas: []
     };
 
     if (ab) {
-      m.tarjetas.push({ titulo: 'Duración observada', valor: fmtDuracion(ab.horasTotal), sub: fmtDuracion(ab.horasMotor) + ' con el motor encendido' });
-      m.tarjetas.push({ titulo: 'Inicio', valor: fmtFechaSeg(ab.desde), sub: 'lámpara DPF encendida' });
-      m.tarjetas.push({ titulo: 'Último registro', valor: ultimo ? fmtFechaSeg(ultimo) : '—', sub: hace });
+      m.tarjetas.push({ titulo: 'Duración observada', valor: fmtDuracion(ab.horasTotal), sub: fmtDuracion(ab.horasMotor) + ' con el motor encendido', icono: 'reloj' });
+      m.tarjetas.push({ titulo: 'Inicio', valor: fmtFechaSeg(ab.desde), sub: 'lámpara DPF encendida', icono: 'calendario' });
+      m.tarjetas.push({ titulo: 'Último registro', valor: ultimo ? fmtFechaSeg(ultimo) : '—', sub: hace, pastilla: hace || null });
       // hollinActual descarta lecturas >= HOLLIN_MAX_VALIDO AISLADAS (ruido); si la gráfica sí tiene una, se muestra
       // aclarando que el tablero no la usa, para que la tarjeta y la gráfica no se contradigan.
       var ultimaLectura = puntos.length ? puntos[puntos.length - 1] : null;
-      if (r.hollinActual) m.tarjetas.push({ titulo: 'Hollín actual', valor: fmtPct(r.hollinActual.valor), sub: 'umbral de la marca ' + r.umbralHollin + ' %' });
+      if (r.hollinActual) m.tarjetas.push({ titulo: 'Hollín actual', valor: fmtPct(r.hollinActual.valor), sub: 'umbral de la marca ' + r.umbralHollin + ' %', nivel: { valor: r.hollinActual.valor, umbral: r.umbralHollin } });
       else if (ultimaLectura) m.tarjetas.push({ titulo: 'Última lectura de hollín', valor: fmtPct(ultimaLectura[1]), sub: 'sobre ' + HOLLIN_MAX_VALIDO + ' %: el tablero no la usa para "próximos"' });
       else m.tarjetas.push({ titulo: 'Hollín actual', valor: '—', sub: 'sin lectura en las últimas 48 h' });
     } else if (rg) {
       m.tarjetas.push({
         titulo: 'Duración observada', valor: (rg.desdeAntes ? '≥ ' : '') + fmtDuracion(rg.minutos / 60),
-        sub: rg.desdeAntes ? 'ya estaba activo al empezar las ' + HORAS_REGEN_ACTIVA + ' h' : 'testigo de regeneración activo'
+        sub: rg.desdeAntes ? 'ya estaba activo al empezar las ' + HORAS_REGEN_ACTIVA + ' h' : 'testigo de regeneración activo', icono: 'reloj'
       });
       m.tarjetas.push({
         titulo: 'Inicio', valor: (rg.desdeAntes ? 'antes del ' : '') + fmtFechaSeg(rg.inicio),
-        sub: rg.tipo.codigo === 'MANUAL' ? 'manual: activó el interruptor ' + fmtFecha(rg.tipo.primera) : 'automática: no se vio el interruptor'
+        sub: rg.tipo.codigo === 'MANUAL' ? 'manual: activó el interruptor ' + fmtFecha(rg.tipo.primera) : 'automática: no se vio el interruptor', icono: 'calendario'
       });
       m.tarjetas.push({
-        titulo: 'Hollín', valor: rg.hollinActual ? (rg.hollinAntes !== null && Math.round(rg.hollinAntes) !== Math.round(rg.hollinActual.valor) ? fmtPct(rg.hollinAntes) + ' → ' : '') + fmtPct(rg.hollinActual.valor) : '—',
-        sub: rg.caida === null ? (rg.hollinActual && rg.hollinAntes === null ? 'sin lectura de hollín antes del inicio: no se mide la caída' : 'aún sin lecturas para medir la caída')
+        titulo: 'Hollín', valor: rg.hollinActual ? (rg.hollinAntes !== null && Math.round(rg.hollinAntes) !== Math.round(rg.hollinActual.valor) ? fmtPct(rg.hollinAntes) + ' → ' : '') +
+          (rg.hollinPico !== null ? fmtPct(rg.hollinPico) + ' → ' : '') + fmtPct(rg.hollinActual.valor) : '—',
+        sub: rg.hollinPico !== null ? 'subió hasta ' + fmtPct(rg.hollinPico) + ' y ya bajó ' + Math.round(rg.hollinPico - rg.hollinActual.valor) + ' puntos desde ese pico'
+          : rg.caida === null ? (rg.hollinActual && rg.hollinAntes === null ? 'sin lectura de hollín antes del inicio: no se mide la caída' : 'aún sin lecturas para medir la caída')
+          // Se compara el valor ACTUAL con el inicio; el mínimo solo como dato (caso 1148: 93 → 165 % decía "bajó 3 puntos").
+          : Math.round(rg.hollinActual.valor - rg.hollinAntes) > 0 ? 'subió ' + Math.round(rg.hollinActual.valor - rg.hollinAntes) + ' puntos' +
+            (rg.caida >= 1 ? ' (llegó a bajar hasta ' + fmtPct(rg.hollinMin) + ')' : ': no está bajando')
           : (rg.caida < 0 ? 'subió ' + Math.round(-rg.caida) + ' puntos: no está bajando' : 'bajó ' + Math.round(rg.caida) + ' puntos (mínimo ' + fmtPct(rg.hollinMin) + ')')
       });
-      m.tarjetas.push({ titulo: 'Último registro', valor: fmtFechaSeg(rg.ultima), sub: hace });
+      m.tarjetas.push({ titulo: 'Último registro', valor: fmtFechaSeg(rg.ultima), sub: hace, pastilla: hace || null });
     } else {
-      m.tarjetas.push({ titulo: 'Hollín actual', valor: fmtPct(r.hollinActual.valor), sub: 'lectura ' + hace });
+      m.tarjetas.push({ titulo: 'Hollín actual', valor: fmtPct(r.hollinActual.valor), sub: 'lectura ' + hace, nivel: { valor: r.hollinActual.valor, umbral: r.umbralHollin } });
       m.tarjetas.push({ titulo: 'Umbral de la marca', valor: r.umbralHollin + ' %', sub: r.marca });
-      m.tarjetas.push({ titulo: 'Último registro', valor: fmtFechaSeg(ultimo), sub: hace });
+      m.tarjetas.push({ titulo: 'Último registro', valor: fmtFechaSeg(ultimo), sub: hace, pastilla: hace || null });
     }
 
     // Gráfica: solo si hay lecturas de hollín en las últimas 48 h.
@@ -1792,12 +2158,14 @@ geotab.addin.seguimientoRegeneracion = function () {
         interruptorActivo = mm[1] > 0;
       });
       m.grafica = {
-        t0: t0, t1: ahora, puntos: puntos, umbral: r.umbralHollin,
+        // v1.16: el eje arranca 1 h antes de la primera lectura (no 48 h fijas): si solo hay datos de las últimas horas,
+        // la curva ocupa todo el ancho en vez de quedar apretada en el borde derecho.
+        t0: Math.max(t0, Math.min(puntos[0][0] - MS_HORA, ahora - 6 * MS_HORA)), t1: ahora, puntos: puntos, umbral: r.umbralHollin,
         ymax: Math.max(140, Math.ceil((maxVal + 5) / 10) * 10),
         lamparas: lamparas, interruptores: interruptores,
         regen: sesionesRegen(regen, ahora).filter(function (s) { return s.hasta >= t0 && s.desde <= ahora; }),
         regeneraciones: (r.regeneraciones || []).filter(function (e) { return e.fin >= t0 && e.fin <= ahora; }),
-        etiqueta: 'Hollín de las últimas 48 horas. Lectura más reciente: ' + fmtPct(puntos[puntos.length - 1][1]) + '.'
+        etiqueta: 'Hollín reciente. Lectura más reciente: ' + fmtPct(puntos[puntos.length - 1][1]) + '.'
       };
     }
     return m;
@@ -1826,10 +2194,14 @@ geotab.addin.seguimientoRegeneracion = function () {
       'aria-label="' + g.etiqueta + '" style="display:block;font-family:Arial,Helvetica,sans-serif">'];
 
     // Bandas de severidad (BAJA hasta el umbral de la marca, MEDIA hasta donde se enciende la lámpara, ALTA por encima).
-    [[0, g.umbral, C.baja, 'BAJA', C.txtBaja], [g.umbral, HOLLIN_LAMPARA_APROX, C.media, 'MEDIA', C.txtMedia], [HOLLIN_LAMPARA_APROX, g.ymax, C.alta, 'ALTA', C.txtAlta]]
+    // En la imagen (conTramos, v1.24) las bandas llevan más color: BAJA verde, MEDIA ámbar, ALTA rojo.
+    var B = g.conTramos ? { baja: 'rgba(0,208,132,0.10)', media: 'rgba(250,173,20,0.17)', alta: 'rgba(255,77,79,0.20)', txtBaja: '#34D399' }
+      : { baja: C.baja, media: C.media, alta: C.alta, txtBaja: C.txtBaja };
+    [[0, g.umbral, B.baja, 'BAJA', B.txtBaja], [g.umbral, HOLLIN_LAMPARA_APROX, B.media, 'MEDIA', C.txtMedia], [HOLLIN_LAMPARA_APROX, g.ymax, B.alta, 'ALTA', C.txtAlta]]
       .forEach(function (b) {
         s.push('<rect x="' + GRAF.ml + '" y="' + n(y(b[1])) + '" width="' + pw + '" height="' + n(y(b[0]) - y(b[1])) + '" fill="' + b[2] + '"/>');
-        s.push('<text x="' + (GRAF.ml + pw - 6) + '" y="' + n(y(b[1]) + 12) + '" text-anchor="end" font-size="9" font-weight="700" fill="' + b[4] + '">' + b[3] + '</text>');
+        // A la izquierda: a la derecha quedaba encima del valor de la lectura más reciente.
+        s.push('<text x="' + (GRAF.ml + 6) + '" y="' + n(y(b[1]) + 12) + '" text-anchor="start" font-size="9" font-weight="700" fill="' + b[4] + '">' + b[3] + '</text>');
       });
 
     // Rejilla y ejes: horizontal cada 25 %, vertical cada 6 h en punto (hora Bogotá).
@@ -1837,7 +2209,9 @@ geotab.addin.seguimientoRegeneracion = function () {
       s.push('<line x1="' + GRAF.ml + '" x2="' + (GRAF.ml + pw) + '" y1="' + n(y(v)) + '" y2="' + n(y(v)) + '" stroke="' + C.rejilla + '" stroke-width="1"/>');
       s.push('<text x="' + (GRAF.ml - 6) + '" y="' + n(y(v) + 3.5) + '" text-anchor="end" font-size="10" fill="' + C.texto + '">' + v + '</text>');
     }
-    var seisHoras = 6 * MS_HORA;
+    // Marcas de hora según el rango mostrado: ~6-8 marcas (cada 1, 2, 3 o 6 h).
+    var horasRango = span / MS_HORA;
+    var seisHoras = (horasRango <= 8 ? 1 : horasRango <= 16 ? 2 : horasRango <= 24 ? 3 : 6) * MS_HORA;
     for (var t = Math.ceil((g.t0 - 5 * MS_HORA) / seisHoras) * seisHoras + 5 * MS_HORA; t <= g.t1; t += seisHoras) {
       var p = partesBogota(t);
       s.push('<line x1="' + n(x(t)) + '" x2="' + n(x(t)) + '" y1="' + GRAF.mt + '" y2="' + (GRAF.mt + ph) + '" stroke="' + C.rejilla + '" stroke-width="1"/>');
@@ -1888,6 +2262,62 @@ geotab.addin.seguimientoRegeneracion = function () {
         '" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>');
     });
 
+    // % de cada pico y valle y cuánto subió o bajó desde el anterior, en letra grande (v1.23 en la imagen; v1.25 también en el
+    // modal, pedido del usuario). Pico: etiqueta arriba; valle: abajo (si no cabe, al otro lado).
+    // Lectura más reciente: punto y valor al final de la línea, para no tener que buscarla con el cursor.
+    var ult = g.puntos[g.puntos.length - 1], ux = x(ult[0]), uy = y(ult[1]);
+    // v1.27: las etiquetas no se enciman. Se ubican primero los cambios más grandes; cada una prueba arriba/abajo y más lejos
+    // del punto; si no cabe en ningún lado queda solo el punto (el cursor da el valor).
+    if (g.puntos.length > 1) {
+      // Reservados: valor de la última lectura, "Umbral N %" y los rótulos BAJA/MEDIA/ALTA de la izquierda.
+      var ocupadas = [{ x0: ux - 50, x1: ux, y0: Math.max(GRAF.mt + 12, uy - 8) - 13, y1: Math.max(GRAF.mt + 12, uy - 8) + 3 },
+        { x0: GRAF.ml + 6, x1: GRAF.ml + 66, y0: y(g.umbral) - 13, y1: y(g.umbral) - 2 }];
+      [g.umbral, HOLLIN_LAMPARA_APROX, g.ymax].forEach(function (v) {
+        ocupadas.push({ x0: GRAF.ml + 6, x1: GRAF.ml + 40, y0: y(v) + 3, y1: y(v) + 14 });
+      });
+      var choca = function (b) {
+        return b.y0 < GRAF.mt - 6 || b.y1 > GRAF.mt + ph + 6 || ocupadas.some(function (o) {
+          return b.x0 < o.x1 + 4 && b.x1 > o.x0 - 4 && b.y0 < o.y1 + 2 && b.y1 > o.y0 - 2;
+        });
+      };
+      var tramos = tramosHollin(g.puntos, TRAMO_HOLLIN_MIN_PP);
+      var maxV = Math.max.apply(null, tramos.map(function (tr) { return tr.v1; }));
+      // El pico más alto va primero: es el dato que más importa y no debe quedarse sin etiqueta.
+      tramos.map(function (tr, i) { return { tr: tr, i: i, d: Math.abs(tr.v1 - tr.v0), p: Math.abs(tr.v1 - tr.v0) + (tr.v1 === maxV ? 1000 : 0) }; })
+        .sort(function (a, b) { return b.p - a.p; })
+        .forEach(function (o) {
+          var tr = o.tr, sube = tr.v1 > tr.v0, d = Math.round(o.d);
+          var px = x(tr.t1), py = y(tr.v1), color = sube ? '#FF8587' : C.regen;
+          // El último extremo pegado a la lectura más reciente (caso 1151: 164 % a las 01:10, 163 % a las 01:15) no repite valor.
+          var esUltimo = o.i === tramos.length - 1 && ux - px < 60;
+          var txtV = Math.round(tr.v1) + ' %', txtD = (sube ? '▲ +' : '▼ −') + d;
+          var ancho = Math.max(esUltimo ? 0 : txtV.length * 10, txtD.length * 8.5);
+          var ancla = px > GRAF.ml + pw - 50 ? 'end' : px < GRAF.ml + 50 ? 'start' : 'middle';
+          var bx0 = ancla === 'end' ? px - ancho : ancla === 'start' ? px : px - ancho / 2;
+          var lados = esUltimo ? [false] : (sube ? [true, false] : [false, true]);
+          var elegido = null;
+          [0, 14, 28].some(function (desp) {
+            return lados.some(function (arriba) {
+              var yV = arriba ? py - 10 - desp : py + 22 + desp;
+              var yD = esUltimo ? yV : (arriba ? yV - 19 : yV + 18);
+              var b = { x0: bx0, x1: bx0 + ancho, y0: Math.min(yV, yD) - 15, y1: Math.max(yV, yD) + 4 };
+              if (choca(b)) return false;
+              elegido = { yV: yV, yD: yD, b: b };
+              return true;
+            });
+          });
+          s.push('<circle cx="' + n(px) + '" cy="' + n(py) + '" r="4" fill="' + color + '" stroke="' + C.fondo + '" stroke-width="1.5"/>');
+          if (!elegido) return;
+          ocupadas.push(elegido.b);
+          var contorno = ' stroke="' + C.fondo + '" stroke-width="4" paint-order="stroke" text-anchor="' + ancla + '"';
+          if (!esUltimo) s.push('<text x="' + n(px) + '" y="' + n(elegido.yV) + '" font-size="17" font-weight="700" fill="#FFFFFF"' + contorno + '>' + txtV + '</text>');
+          s.push('<text x="' + n(px) + '" y="' + n(elegido.yD) + '" font-size="14" font-weight="700" fill="' + color + '"' + contorno + '>' + txtD + '</text>');
+        });
+    }
+    s.push('<circle cx="' + n(ux) + '" cy="' + n(uy) + '" r="4.5" fill="' + C.linea + '" stroke="' + C.fondo + '" stroke-width="2"/>');
+    s.push('<text x="' + n(ux - 8) + '" y="' + n(Math.max(GRAF.mt + 12, uy - 8)) + '" text-anchor="end" font-size="13" font-weight="700" fill="#FFFFFF">' +
+      Math.round(ult[1]) + ' %</text>');
+
     // Guía y punto del cursor (los mueve activarHoverGrafica).
     s.push('<line id="hv-guia" x1="0" x2="0" y1="' + GRAF.mt + '" y2="' + (GRAF.mt + ph) + '" stroke="' + C.eje + '" stroke-width="1" visibility="hidden"/>');
     s.push('<circle id="hv-punto" cx="0" cy="0" r="4" fill="' + C.linea + '" stroke="' + C.fondo + '" stroke-width="2" visibility="hidden"/>');
@@ -1930,7 +2360,8 @@ geotab.addin.seguimientoRegeneracion = function () {
       var vx = (e.clientX - r.left) / r.width * GRAF.W;
       var t = g.t0 + (vx - GRAF.ml) / pw * (g.t1 - g.t0);
       var lo = 0, hi = g.puntos.length - 1;
-      while (lo < hi) { var mid = (lo + hi) >> 1; if (g.puntos[mid][0] < t) lo = mid + 1; else hi = mid; }
+      while (lo < hi) { var mid = (lo + hi) >> 1;
+        if (g.puntos[mid][0] < t) lo = mid + 1; else hi = mid; }
       var mejor = g.puntos[lo];
       if (lo > 0 && Math.abs(g.puntos[lo - 1][0] - t) < Math.abs(mejor[0] - t)) mejor = g.puntos[lo - 1];
       if (Math.abs(mejor[0] - t) > HUECO_SIN_LECTURAS_MIN * MS_MIN) { ocultar(); return; }
@@ -1945,6 +2376,247 @@ geotab.addin.seguimientoRegeneracion = function () {
       tip.style.top = (py / GRAF.H * r.height - 34) + 'px';
       tip.style.transform = 'translateX(-50%)';
     });
+  }
+
+  // --- Regeneraciones de los últimos días en el expediente (v1.19) -------------------------------
+  // Pedido del usuario: ver cada regeneración del móvil como un evento (cuánto duró, inicio, fin, resultado),
+  // al estilo del informe de temperatura del 1153. Se consulta solo ese móvil al abrir el expediente.
+  // Mismos criterios del informe Foton y del 1158/1159: racha del testigo en 1 (2 = "necesaria" no regenera);
+  // rachas a menos de 15 min se juntan; menos de 2 min = abortada; entrada del DPF sin pasar de 100 °C = no calentó;
+  // efectiva = el hollín bajó >= 10 pts y la entrada del DPF llegó a 450 °C.
+  var DIAS_HISTORIAL_REGEN = 7;
+  var ID_DIAG_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw';   // temperatura del gas de admisión del DPF
+  var HIST_FUSION_MIN = 15, HIST_ABORTADA_MIN = 2, HIST_T_SIN_CALENTAR = 100, HIST_T_EFECTIVA = 450;
+  var HIST_HOLLIN_ANTES_MAX_H = 3, HIST_HOLLIN_DESPUES_MIN = 60, HIST_MARGEN_GRAFICA_MIN = 90;
+
+  var RESULTADO_REGEN = {
+    EFECTIVA: { etiqueta: 'Efectiva', color: D.verde },
+    BAJO_SIN_T: { etiqueta: 'Bajó el hollín (sin dato de temperatura)', color: '#86EFAC' },
+    // Bajó pero sin la temperatura de una regeneración completa: separado de "no bajó" para que la etiqueta
+    // no contradiga la caída que se ve en la tarjeta (caso 1157, 24/11: bajó 66 pts con 441 °C).
+    BAJO_T_BAJA: { etiqueta: 'Bajó el hollín (el DPF no llegó a ' + HIST_T_EFECTIVA + ' °C)', color: D.amarillo },
+    INCOMPLETA: { etiqueta: 'No bajó el hollín', color: D.naranja },
+    SIN_CALENTAR: { etiqueta: 'No calentó el filtro', color: D.muted },
+    ABORTADA: { etiqueta: 'Abortada (menos de 2 min)', color: D.muted },
+    SIN_DATO: { etiqueta: 'Sin hollín para medir', color: D.muted },
+    EN_CURSO: { etiqueta: 'En curso', color: '#4EA8FF' }
+  };
+
+  function senalDeVehiculo(idDiag, idVeh, desdeMs, hastaMs) {
+    return apiCall('Get', {
+      typeName: 'StatusData',
+      search: { deviceSearch: { id: idVeh }, diagnosticSearch: { id: idDiag }, fromDate: new Date(desdeMs).toISOString(), toDate: new Date(hastaMs).toISOString() }
+    }).then(function (filas) {
+      if ((filas || []).length >= LIMITE_PAGINA_STATUSDATA) throw new Error('Demasiadas lecturas en ' + DIAS_HISTORIAL_REGEN + ' días: no se pueden traer completas.');
+      return aMuestras(filas);
+    });
+  }
+
+  // regen, hollin (sin limpiar), temp, interruptor: [[ms, valor]] ordenados. Devuelve las sesiones, la más antigua primero.
+  function sesionesHistorial(regen, hollin, temp, interruptor, ahoraMs) {
+    var crudas = [], ini = null;
+    regen.forEach(function (m) {
+      if (m[1] === 1) { if (ini === null) ini = m[0]; }
+      else if (ini !== null) { crudas.push({ desde: ini, hasta: m[0], abierta: false }); ini = null; }
+    });
+    if (ini !== null) {
+      // Con el testigo mudo la sesión llega hasta su última lectura: no se inventan horas sin dato.
+      var ult = regen[regen.length - 1][0];
+      crudas.push({ desde: ini, hasta: (ahoraMs - ult) / MS_MIN > REGEN_SIN_LECTURAS_MIN ? ult : ahoraMs, abierta: true });
+    }
+    var sesiones = [];
+    crudas.forEach(function (s) {
+      var prev = sesiones[sesiones.length - 1];
+      if (prev && (s.desde - prev.hasta) / MS_MIN < HIST_FUSION_MIN) { prev.hasta = s.hasta; prev.abierta = s.abierta; }
+      else sesiones.push(s);
+    });
+
+    var limpias = limpiarLecturasHollin(hollin);
+    var flancos = [], activo = false;
+    interruptor.forEach(function (m) { if (m[1] > 0 && !activo) flancos.push(m[0]); activo = m[1] > 0; });
+
+    sesiones.forEach(function (s) {
+      s.minutos = (s.hasta - s.desde) / MS_MIN;
+      s.hollinAntes = null; s.hollinMin = null; s.tMin = null;
+      limpias.forEach(function (p) {
+        if (p[0] <= s.desde && p[0] >= s.desde - HIST_HOLLIN_ANTES_MAX_H * MS_HORA) s.hollinAntes = p[1];
+        if (p[0] >= s.desde && p[0] <= s.hasta + HIST_HOLLIN_DESPUES_MIN * MS_MIN && (s.hollinMin === null || p[1] < s.hollinMin)) { s.hollinMin = p[1]; s.tMin = p[0]; }
+      });
+      s.caida = s.hollinAntes !== null && s.hollinMin !== null ? s.hollinAntes - s.hollinMin : null;
+      s.tempMax = null;
+      temp.forEach(function (p) { if (p[0] >= s.desde && p[0] <= s.hasta && (s.tempMax === null || p[1] > s.tempMax)) s.tempMax = p[1]; });
+      s.manuales = flancos.filter(function (t) { return t >= s.desde - REGEN_MARGEN_MANUAL_MIN * MS_MIN && t <= s.hasta; });
+      s.resultado = s.abierta ? 'EN_CURSO'
+        : s.minutos < HIST_ABORTADA_MIN ? 'ABORTADA'
+        : s.tempMax !== null && s.tempMax < HIST_T_SIN_CALENTAR ? 'SIN_CALENTAR'
+        : s.caida === null ? 'SIN_DATO'
+        : s.caida >= REGEN_CAIDA_MIN_PP && s.tempMax === null ? 'BAJO_SIN_T'
+        : s.caida >= REGEN_CAIDA_MIN_PP && s.tempMax >= HIST_T_EFECTIVA ? 'EFECTIVA'
+        : s.caida >= REGEN_CAIDA_MIN_PP ? 'BAJO_T_BAJA'
+        : 'INCOMPLETA';
+    });
+    return sesiones;
+  }
+
+  // Gráfica de una regeneración: hollín desde 90 min antes hasta 90 min después, con la franja del testigo.
+  // Solo números y textos fijos en el SVG (ningún dato de Geotab entra como texto).
+  var GRAF_EV = { W: 960, H: 190, ml: 40, mr: 14, mt: 22, mb: 26 };
+  function svgRegenEvento(s, lecturas) {
+    var C = TEMA_GRAFICA, t0 = s.desde - HIST_MARGEN_GRAFICA_MIN * MS_MIN, t1 = s.hasta + HIST_MARGEN_GRAFICA_MIN * MS_MIN;
+    var pts = lecturas.filter(function (p) { return p[0] >= t0 && p[0] <= t1; });
+    if (!pts.length) return null;
+    var vals = pts.map(function (p) { return p[1]; });
+    var lo = Math.max(0, Math.floor((Math.min.apply(null, vals) - 10) / 10) * 10), hi = Math.ceil((Math.max.apply(null, vals) + 10) / 10) * 10;
+    var pw = GRAF_EV.W - GRAF_EV.ml - GRAF_EV.mr, ph = GRAF_EV.H - GRAF_EV.mt - GRAF_EV.mb;
+    function x(t) { return GRAF_EV.ml + Math.max(0, Math.min(1, (t - t0) / (t1 - t0))) * pw; }
+    function y(v) { return GRAF_EV.mt + ph - (v - lo) / (hi - lo) * ph; }
+    function n(v) { return Math.round(v * 10) / 10; }
+    var out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + GRAF_EV.W + ' ' + GRAF_EV.H + '" width="100%" role="img" aria-label="Hollín alrededor de la regeneración" style="display:block;font-family:Arial,Helvetica,sans-serif">'];
+    var paso = (hi - lo) / 4;
+    for (var k = 0; k <= 4; k++) {
+      var v = Math.round(lo + k * paso);
+      out.push('<line x1="' + GRAF_EV.ml + '" x2="' + (GRAF_EV.ml + pw) + '" y1="' + n(y(v)) + '" y2="' + n(y(v)) + '" stroke="' + C.rejilla + '"/>');
+      out.push('<text x="' + (GRAF_EV.ml - 6) + '" y="' + n(y(v) + 3.5) + '" text-anchor="end" font-size="10" fill="' + C.texto + '">' + v + '</text>');
+    }
+    var horas = (t1 - t0) / MS_HORA, salto = (horas <= 4 ? 0.5 : horas <= 8 ? 1 : horas <= 16 ? 2 : 4) * MS_HORA;
+    for (var t = Math.ceil((t0 - 5 * MS_HORA) / salto) * salto + 5 * MS_HORA; t <= t1; t += salto) {
+      var p = partesBogota(t);
+      out.push('<text x="' + n(x(t)) + '" y="' + (GRAF_EV.H - 8) + '" text-anchor="middle" font-size="10" fill="' + C.texto + '">' + pad2(p.h) + ':' + pad2(p.mi) + '</text>');
+    }
+    // Franja del testigo de regeneración, con la barra arriba como en el expediente de alertas.
+    var x1 = x(s.desde), x2 = Math.max(x1 + 2, x(s.hasta));
+    out.push('<rect x="' + n(x1) + '" y="' + GRAF_EV.mt + '" width="' + n(x2 - x1) + '" height="' + ph + '" fill="' + C.regenActiva + '"/>');
+    out.push('<rect x="' + n(x1) + '" y="' + (GRAF_EV.mt - 6) + '" width="' + n(x2 - x1) + '" height="3" fill="' + C.regenActivaTxt + '"/>');
+    out.push('<text x="' + n(x1) + '" y="' + (GRAF_EV.mt - 10) + '" font-size="9" font-weight="700" fill="' + C.regenActivaTxt + '">REGENERACIÓN</text>');
+    s.manuales.forEach(function (tm) {
+      out.push('<line x1="' + n(x(tm)) + '" x2="' + n(x(tm)) + '" y1="' + GRAF_EV.mt + '" y2="' + (GRAF_EV.mt + ph) + '" stroke="' + C.interruptor + '" stroke-width="1.6"/>');
+    });
+    // Curva: continua entre lecturas cercanas, discontinua donde faltan lecturas.
+    for (var i = 1; i < pts.length; i++) {
+      var hueco = pts[i][0] - pts[i - 1][0] > HUECO_SIN_LECTURAS_MIN * MS_MIN;
+      out.push('<line x1="' + n(x(pts[i - 1][0])) + '" y1="' + n(y(pts[i - 1][1])) + '" x2="' + n(x(pts[i][0])) + '" y2="' + n(y(pts[i][1])) + '" stroke="' +
+        (hueco ? C.hueco : C.linea) + '" stroke-width="' + (hueco ? 1.4 : 2) + '"' + (hueco ? ' stroke-dasharray="5 4"' : '') + '/>');
+    }
+    pts.forEach(function (pt) { out.push('<circle cx="' + n(x(pt[0])) + '" cy="' + n(y(pt[1])) + '" r="2.6" fill="' + C.linea + '"/>'); });
+    // Etiquetas "Antes" y "Mín", como Mín/Máx del expediente de alertas.
+    function etiqueta(tt, vv, txt) {
+      var w = txt.length * 6 + 10, cx = Math.min(Math.max(x(tt), GRAF_EV.ml + w / 2), GRAF_EV.ml + pw - w / 2), cy = Math.max(GRAF_EV.mt + 2, y(vv) - 24);
+      out.push('<circle cx="' + n(x(tt)) + '" cy="' + n(y(vv)) + '" r="4.5" fill="' + C.linea + '" stroke="' + C.fondo + '" stroke-width="1.5"/>');
+      out.push('<rect x="' + n(cx - w / 2) + '" y="' + n(cy) + '" width="' + w + '" height="16" rx="3" fill="' + C.fondo + '" stroke="' + C.linea + '"/>');
+      out.push('<text x="' + n(cx) + '" y="' + n(cy + 11.5) + '" text-anchor="middle" font-size="10" fill="#FFFFFF">' + txt + '</text>');
+    }
+    var antes = null;
+    pts.forEach(function (pt) { if (pt[0] <= s.desde) antes = pt; });
+    if (antes) etiqueta(antes[0], antes[1], 'Antes ' + Math.round(antes[1]) + ' %');
+    if (s.tMin !== null && s.tMin <= t1 && (!antes || Math.round(s.hollinMin) !== Math.round(antes[1]))) etiqueta(s.tMin, s.hollinMin, 'Mín ' + Math.round(s.hollinMin) + ' %');
+    out.push('</svg>');
+    return out.join('');
+  }
+
+  function cajaDato(titulo, valor, sub, colorBorde) {
+    var caja = crear('div', { background: D.bg, border: '1px solid ' + (colorBorde || D.border), borderRadius: '6px', padding: '10px 12px' });
+    caja.appendChild(crear('div', { fontSize: '0.62rem', color: D.muted, textTransform: 'uppercase', fontWeight: '600', letterSpacing: '0.08em', marginBottom: '4px' }, titulo));
+    caja.appendChild(crear('div', { fontSize: '1.15rem', color: '#FFFFFF', fontWeight: '700' }, valor));
+    if (sub) caja.appendChild(crear('div', { fontSize: '0.7rem', color: D.faint, marginTop: '2px' }, sub));
+    return caja;
+  }
+
+  function textoHollin(s) {
+    if (s.hollinAntes === null && s.hollinMin === null) return '—';
+    return (s.hollinAntes === null ? '—' : Math.round(s.hollinAntes) + ' %') + ' → ' + (s.hollinMin === null ? '—' : Math.round(s.hollinMin) + ' %');
+  }
+
+  function pintarHistorialRegen(caja, sesiones, lecturasHollin, sinTestigo) {
+    vaciar(caja);
+    if (sinTestigo) {
+      caja.appendChild(mensajeVacio('Este vehículo no reporta el testigo de regeneración en los últimos ' + DIAS_HISTORIAL_REGEN + ' días: no se pueden listar sus regeneraciones.'));
+      return;
+    }
+    if (!sesiones.length) {
+      caja.appendChild(mensajeVacio('No regeneró en los últimos ' + DIAS_HISTORIAL_REGEN + ' días (el testigo de regeneración no se activó).'));
+      return;
+    }
+    var total = sesiones.reduce(function (a, s) { return a + s.minutos; }, 0);
+    var larga = sesiones.reduce(function (a, s) { return s.minutos > a.minutos ? s : a; });
+    var efectivas = sesiones.filter(function (s) { return s.resultado === 'EFECTIVA'; }).length;
+    var resumen = crear('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '10px', marginBottom: '12px' });
+    resumen.appendChild(cajaDato('Regeneraciones', String(sesiones.length), 'en ' + DIAS_HISTORIAL_REGEN + ' días'));
+    resumen.appendChild(cajaDato('Tiempo regenerando', fmtDuracion(total / 60), 'suma de todas'));
+    resumen.appendChild(cajaDato('La más larga', fmtDuracion(larga.minutos / 60), fmtFecha(larga.desde)));
+    resumen.appendChild(cajaDato('Efectivas', efectivas + ' de ' + sesiones.length, 'bajó ≥ ' + REGEN_CAIDA_MIN_PP + ' pts y llegó a ' + HIST_T_EFECTIVA + ' °C'));
+    caja.appendChild(resumen);
+
+    // Barras de duración, la más reciente arriba.
+    var recientes = sesiones.slice().reverse();
+    var maxMin = Math.max.apply(null, sesiones.map(function (s) { return s.minutos; })) || 1;
+    var barras = crear('div', { background: D.bg, border: '1px solid ' + D.border, borderRadius: '6px', padding: '10px 12px', marginBottom: '14px' });
+    barras.appendChild(crear('div', { fontSize: '0.78rem', fontWeight: '600', color: '#CBD5E1', marginBottom: '8px' }, 'Cuánto duró cada una (la más reciente arriba)'));
+    recientes.forEach(function (s) {
+      var res = RESULTADO_REGEN[s.resultado];
+      var fila = crear('div', { display: 'grid', gridTemplateColumns: '92px 1fr', alignItems: 'center', gap: '8px', margin: '3px 0', fontSize: '0.74rem' });
+      fila.appendChild(crear('span', { color: D.muted, whiteSpace: 'nowrap' }, fmtFecha(s.desde)));
+      var pista = crear('div', { display: 'flex', alignItems: 'center', gap: '8px', minWidth: '0' });
+      pista.appendChild(crear('div', { height: '12px', borderRadius: '0 4px 4px 0', background: res.color, flex: 'none', width: Math.max(0.8, s.minutos / maxMin * 60) + '%' }));
+      pista.appendChild(crear('span', { color: D.textSoft, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+        fmtDuracion(s.minutos / 60) + ' · ' + textoHollin(s) + ' · ' + res.etiqueta));
+      fila.appendChild(pista);
+      barras.appendChild(fila);
+    });
+    caja.appendChild(barras);
+
+    // Una tarjeta por regeneración.
+    recientes.forEach(function (s, i) {
+      var res = RESULTADO_REGEN[s.resultado];
+      var t = crear('div', { background: D.panelAlt, border: '1px solid ' + D.border, borderLeft: '3px solid ' + res.color, borderRadius: '6px', padding: '10px 12px', marginBottom: '12px' });
+      t.appendChild(crear('div', { fontSize: '0.74rem', fontWeight: '700', color: res.color, letterSpacing: '0.04em', marginBottom: '8px' },
+        'REGENERACIÓN ' + (sesiones.length - i) + ' · ' + (s.manuales.length ? 'MANUAL (botón ' + fmtFecha(s.manuales[0]) + ')' : 'AUTOMÁTICA') + ' · ' + res.etiqueta.toUpperCase()));
+      var cajas = crear('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px', marginBottom: '8px' });
+      cajas.appendChild(cajaDato('Duración', fmtDuracion(s.minutos / 60), s.abierta ? 'sigue activa' : null, res.color));
+      cajas.appendChild(cajaDato('Inicio', fmtFechaSeg(s.desde)));
+      cajas.appendChild(cajaDato('Fin', s.abierta ? 'en curso' : fmtFechaSeg(s.hasta)));
+      cajas.appendChild(cajaDato('Hollín', textoHollin(s), s.caida === null ? 'sin lectura antes o después' : s.caida >= 0 ? 'bajó ' + Math.round(s.caida) + ' pts' : 'subió ' + Math.round(-s.caida) + ' pts'));
+      cajas.appendChild(cajaDato('Temp. máx. DPF', s.tempMax === null ? '—' : Math.round(s.tempMax) + ' °C', 'entrada del filtro'));
+      t.appendChild(cajas);
+      var svg = svgRegenEvento(s, lecturasHollin);
+      var g = crear('div', { background: D.bg, border: '1px solid ' + D.border, borderRadius: '6px', padding: '6px 8px 2px 8px' });
+      if (svg) g.innerHTML = svg;
+      else g.appendChild(crear('div', { padding: '18px', textAlign: 'center', color: D.faint, fontStyle: 'italic', fontSize: '0.78rem' }, 'Sin lecturas de hollín alrededor de esta regeneración.'));
+      t.appendChild(g);
+      caja.appendChild(t);
+    });
+    caja.appendChild(crear('div', { fontSize: '0.7rem', color: D.faint, fontStyle: 'italic' },
+      'Franja azul: testigo de regeneración activo. Línea amarilla: botón de regeneración manual. Línea discontinua: más de ' + HUECO_SIN_LECTURAS_MIN +
+      ' min sin lecturas. Hollín "antes → mín": última lectura antes de empezar y la más baja hasta 1 h después de terminar.'));
+  }
+
+  // Regeneraciones de 7 días de un vehículo: promesa de { sesiones, lecturas, sinTestigo }.
+  function cargarHistorialRegen(r) {
+    var ahora = Date.now(), desde = ahora - DIAS_HISTORIAL_REGEN * MS_DIA;
+    var antes = desde - HIST_HOLLIN_ANTES_MAX_H * MS_HORA;   // hollín previo a la primera regeneración
+    return Promise.all([
+      senalDeVehiculo(ID_DIAG_REGEN_ACTIVA, r.id, desde, ahora),
+      senalDeVehiculo(ID_DIAG_HOLLIN, r.id, antes, ahora),
+      senalDeVehiculo(ID_DIAG_TEMP_DPF, r.id, desde, ahora),
+      senalDeVehiculo(ID_DIAG_INTERRUPTOR, r.id, desde, ahora)
+    ]).then(function (s) {
+      return { sesiones: sesionesHistorial(s[0], s[1], s[2], s[3], ahora), lecturas: lecturasParaGrafica(s[1]), sinTestigo: !s[0].length };
+    });
+  }
+
+  function seccionHistorialRegen(r) {
+    var sec = crear('div', { marginTop: '22px' });
+    sec.appendChild(crear('h4', { margin: '0 0 10px 0', fontSize: '1.05rem', fontWeight: '700', color: '#FFFFFF' }, 'Regeneraciones de los últimos ' + DIAS_HISTORIAL_REGEN + ' días'));
+    var caja = crear('div');
+    caja.appendChild(crear('div', { padding: '18px', color: D.muted, fontSize: '0.8rem' }, 'Consultando las regeneraciones de ' + DIAS_HISTORIAL_REGEN + ' días en Geotab…'));
+    sec.appendChild(caja);
+    var promesa = cargarHistorialRegen(r);
+    promesa.then(function (h) {
+      pintarHistorialRegen(caja, h.sesiones, h.lecturas, h.sinTestigo);
+    }, function (err) {
+      vaciar(caja);
+      caja.appendChild(crear('div', { padding: '14px', color: D.rojo, fontSize: '0.8rem' }, 'No se pudieron traer las regeneraciones: ' + describirError(err)));
+    });
+    return sec;
   }
 
   // --- Imagen para compartir (WhatsApp) ---------------------------------------------------------
@@ -2000,57 +2672,85 @@ geotab.addin.seguimientoRegeneracion = function () {
     texto(('Seguimiento de regeneración DPF · ' + r.ciudad).toUpperCase(), M, y + 14, '700 16px ' + F, D.muted);
     y += 38;
 
+    // v1.24 (pedido del usuario 26/11 con un diseño de referencia): banda con borde azul y la marca en pastilla, ícono DPF
+    // junto al título, sin "Qué hacer" (solo la nota del testigo), íconos en los recuadros, "hace X" en pastilla y el
+    // hollín actual con color y barra. La imagen termina en la gráfica.
+    var AZUL = '#3B82F6', AMBAR = '#FAAD14';
+    function pastilla(t, x, yy, fuente, fondo, borde, color) {   // devuelve el ancho
+      var w = ancho(t, fuente) + 24;
+      rectRedondeado(ctx, x, yy, w, 34, 7);
+      ctx.fillStyle = fondo; ctx.fill();
+      if (borde) { ctx.strokeStyle = borde; ctx.stroke(); }
+      texto(t, x + 12, yy + 23, fuente, color);
+      return w;
+    }
+    function icono(tipo, x, yy, color) {   // íconos de línea de 18 px, dibujados a mano (no hay librerías)
+      ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+      if (tipo === 'reloj') {
+        ctx.arc(x + 9, yy + 9, 8, 0, Math.PI * 2); ctx.moveTo(x + 9, yy + 4); ctx.lineTo(x + 9, yy + 9); ctx.lineTo(x + 13, yy + 11);
+      } else if (tipo === 'calendario') {
+        rectRedondeado(ctx, x + 1, yy + 3, 16, 15, 2); ctx.moveTo(x + 1, yy + 8); ctx.lineTo(x + 17, yy + 8);
+        ctx.moveTo(x + 5, yy); ctx.lineTo(x + 5, yy + 5); ctx.moveTo(x + 13, yy); ctx.lineTo(x + 13, yy + 5);
+      }
+      ctx.stroke(); ctx.restore();
+    }
+
     // Banda del móvil: si el nombre, el chip y la marca no caben en una fila, el chip y la marca bajan.
     var textoMovil = 'MÓVIL ' + m.codigo + (m.placa ? ' · ' + m.placa : '');
     var wMovil = ancho(textoMovil, '700 46px ' + F);
     var wChip = ancho(m.chipTexto, '700 17px ' + F) + 40;
-    var wMarca = ancho(r.marca, '600 21px ' + F);
-    var enUnaFila = wMovil + 48 + wChip + 16 + wMarca + 40 <= IW;
+    var wMarca = ancho(r.marca, '600 19px ' + F) + 24;
+    var enUnaFila = wMovil + 48 + wChip + 12 + wMarca + 40 <= IW;
     var altoBanda = enUnaFila ? 104 : 166;
     ctx.save();
     rectRedondeado(ctx, M, y, IW, altoBanda, 10);
     ctx.fillStyle = D.panelSoft; ctx.fill();
-    ctx.strokeStyle = 'rgba(75,85,99,0.6)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.strokeStyle = AZUL; ctx.lineWidth = 2; ctx.stroke();
     ctx.restore();
     texto(textoMovil, M + 24, y + 68, '700 46px ' + F, '#FFFFFF');
-    var gx = enUnaFila ? M + IW - 24 - wMarca - 16 - wChip : M + 24;
+    var gx = enUnaFila ? M + IW - 24 - wMarca - 12 - wChip : M + 24;
     var gy = enUnaFila ? y + 33 : y + 100;
     rectRedondeado(ctx, gx, gy, wChip, 38, 6);
     ctx.fillStyle = chip.fondo; ctx.fill();
     ctx.strokeStyle = chip.borde; ctx.stroke();
     ctx.beginPath(); ctx.arc(gx + 17, gy + 19, 4.5, 0, Math.PI * 2); ctx.fillStyle = chip.texto; ctx.fill();
     texto(m.chipTexto, gx + 30, gy + 26, '700 17px ' + F, chip.texto);
-    texto(r.marca, gx + wChip + 16, gy + 26, '600 21px ' + F, D.muted);
+    rectRedondeado(ctx, gx + wChip + 12, gy + 2, wMarca, 34, 6);
+    ctx.fillStyle = '#374151'; ctx.fill();
+    texto(r.marca, gx + wChip + 24, gy + 25, '600 19px ' + F, '#E2E8F0');
     y += altoBanda + 30;
 
-    // Título
+    // Título, con el ícono de la lámpara DPF cuando está encendida.
+    var xTitulo = M;
+    if (r.abierto) {
+      ctx.save();
+      rectRedondeado(ctx, M, y + 8, 46, 30, 6); ctx.strokeStyle = AMBAR; ctx.lineWidth = 2.5; ctx.stroke();
+      ctx.restore();
+      texto('DPF', M + 23, y + 29, '800 14px ' + F, AMBAR, 'center');
+      xTitulo = M + 60;
+    }
     ctx.font = '700 34px ' + F;
-    partirTexto(ctx, m.titulo, IW, IW).forEach(function (linea) {
-      texto(linea, M, y + 34, '700 34px ' + F, '#FFFFFF');
+    partirTexto(ctx, m.titulo, IW - (xTitulo - M), IW - (xTitulo - M)).forEach(function (linea) {
+      texto(linea, xTitulo, y + 34, '700 34px ' + F, '#FFFFFF');
       y += 44;
     });
     y += 12;
 
-    // Qué hacer
-    var pad = 20, barra = 6, interior = IW - barra - pad * 2;
-    var wEtiqueta = ancho('Qué hacer: ', '700 21px ' + F);
-    ctx.font = '400 21px ' + F;
-    var lineasAccion = partirTexto(ctx, m.accion, interior - wEtiqueta, interior);
-    var lineasNota = m.nota ? partirTexto(ctx, m.nota, interior, interior) : [];
-    var altoCaja = pad * 2 + lineasAccion.length * 30 + (lineasNota.length ? 8 + lineasNota.length * 28 : 0) - 6;
-    ctx.save();
-    rectRedondeado(ctx, M, y, IW, altoCaja, 6);
-    ctx.clip();
-    ctx.fillStyle = D.panelSoft; ctx.fillRect(M, y, IW, altoCaja);
-    ctx.fillStyle = chip.texto; ctx.fillRect(M, y, barra, altoCaja);
-    ctx.restore();
-    var xt = M + barra + pad, yt = y + pad + 22;
-    texto('Qué hacer:', xt, yt, '700 21px ' + F, '#FFFFFF');
-    texto(lineasAccion[0] || '', xt + wEtiqueta, yt, '400 21px ' + F, '#CBD5E1');
-    for (var i = 1; i < lineasAccion.length; i++) texto(lineasAccion[i], xt, yt + i * 30, '400 21px ' + F, '#CBD5E1');
-    yt += (lineasAccion.length - 1) * 30 + 8;
-    lineasNota.forEach(function (linea) { yt += 28; texto(linea, xt, yt, '400 19px ' + F, D.muted); });
-    y += altoCaja + 26;
+    // Nota del testigo o del motor, sobre fondo ámbar (sin "Qué hacer", pedido del usuario).
+    if (m.nota) {
+      var pad = 20, barra = 6, interior = IW - barra - pad * 2;
+      ctx.font = '400 20px ' + F;
+      var lineasNota = partirTexto(ctx, m.nota, interior, interior);
+      var altoCaja = pad * 2 + lineasNota.length * 28 - 6;
+      ctx.save();
+      rectRedondeado(ctx, M, y, IW, altoCaja, 6);
+      ctx.clip();
+      ctx.fillStyle = 'rgba(250,173,20,0.12)'; ctx.fillRect(M, y, IW, altoCaja);
+      ctx.fillStyle = AMBAR; ctx.fillRect(M, y, barra, altoCaja);
+      ctx.restore();
+      lineasNota.forEach(function (linea, k) { texto(linea, M + barra + pad, y + pad + 21 + k * 28, '400 20px ' + F, '#E2E8F0'); });
+      y += altoCaja + 26;
+    }
 
     // Tarjetas de datos: 3 en una fila, o 2x2 cuando son 4
     var columnas = m.tarjetas.length >= 4 ? 2 : m.tarjetas.length, hueco = 16;
@@ -2060,27 +2760,38 @@ geotab.addin.seguimientoRegeneracion = function () {
       var fragmento = m.tarjetas.slice(fila * columnas, (fila + 1) * columnas);
       ctx.font = '400 16px ' + F;
       var altoFila = Math.max.apply(null, fragmento.map(function (c) {
-        return 96 + (c.sub ? partirTexto(ctx, c.sub, wTarjeta - 32, wTarjeta - 32).length * 22 : 0);
+        return 96 + (c.sub && !c.pastilla ? partirTexto(ctx, c.sub, wTarjeta - 32, wTarjeta - 32).length * 22 : 0) + (c.nivel ? 18 : 0);
       }));
       fragmento.forEach(function (c, j) {
         var x = M + j * (wTarjeta + hueco);
         rectRedondeado(ctx, x, y, wTarjeta, altoFila, 8);
         ctx.fillStyle = D.bg; ctx.fill();
         ctx.strokeStyle = D.border; ctx.stroke();
-        texto(c.titulo.toUpperCase(), x + 16, y + 30, '600 14px ' + F, D.muted);
+        var xTit = x + 16;
+        if (c.icono) { icono(c.icono, x + 16, y + 15, D.muted); xTit += 28; }
+        texto(c.titulo.toUpperCase(), xTit, y + 30, '600 14px ' + F, D.muted);
         var tam = 34;
-        while (tam > 22 && ancho(c.valor, '700 ' + tam + 'px ' + F) > wTarjeta - 32) tam -= 2;
-        texto(c.valor, x + 16, y + 72, '700 ' + tam + 'px ' + F, '#FFFFFF');
+        while (tam > 22 && ancho(c.valor, '700 ' + tam + 'px ' + F) > wTarjeta - 32 - (c.pastilla ? ancho(c.pastilla, '600 16px ' + F) + 40 : 0)) tam -= 2;
+        var sobre = c.nivel && c.nivel.valor > c.nivel.umbral;
+        texto(c.valor, x + 16, y + 72, '700 ' + tam + 'px ' + F, sobre ? '#FF6B6D' : '#FFFFFF');
+        if (c.pastilla) pastilla(c.pastilla, x + 28 + ancho(c.valor, '700 ' + tam + 'px ' + F), y + 46, '600 16px ' + F, 'rgba(45,212,191,0.15)', 'rgba(45,212,191,0.45)', '#5EEAD4');
         ctx.font = '400 16px ' + F;
-        if (c.sub) partirTexto(ctx, c.sub, wTarjeta - 32, wTarjeta - 32).forEach(function (linea, k) {
+        if (c.sub && !c.pastilla) partirTexto(ctx, c.sub, wTarjeta - 32, wTarjeta - 32).forEach(function (linea, k) {
           texto(linea, x + 16, y + 98 + k * 22, '400 16px ' + F, '#8B98AB');
         });
+        if (c.nivel) {   // barra del hollín sobre 0-200 %, con la marca del umbral de la marca
+          var bx = x + 16, by = altoFila + y - 26, bw = wTarjeta - 32, frac = Math.max(0, Math.min(1, c.nivel.valor / 200));
+          rectRedondeado(ctx, bx, by, bw, 10, 5); ctx.fillStyle = '#374151'; ctx.fill();
+          if (frac > 0) { rectRedondeado(ctx, bx, by, Math.max(10, bw * frac), 10, 5); ctx.fillStyle = sobre ? '#FF6B6D' : D.verde; ctx.fill(); }
+          ctx.fillStyle = '#FFFFFF'; ctx.fillRect(bx + bw * Math.min(1, c.nivel.umbral / 200) - 1, by - 3, 2, 16);
+        }
       });
       y += altoFila + hueco;
     }
     y += 10;
 
-    // Gráfica de hollín
+    // Gráfica de hollín. En la imagen lleva el % de cada pico y valle y cuánto subió o bajó (v1.23, pedido del usuario
+    // el 26/11 con la imagen del 1151: en el celular no se distinguía cuánto sube y baja).
     var anchoGraf = IW - 24, altoGraf = anchoGraf * GRAF.H / GRAF.W;
     var leyenda = [
       { caja: true, color: C.lampara, borde: C.lamparaTxt, t: 'Lámpara DPF encendida' },
@@ -2104,7 +2815,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     ctx.strokeStyle = D.border; ctx.stroke();
     ctx.fillStyle = D.border; ctx.fillRect(M, y + 58, IW, 1);
     texto(TITULO_GRAFICA, M + 16, y + 36, '600 19px ' + F, '#CBD5E1');
-    texto('Últimas 48 h · hora Bogotá', M + IW - 16, y + 36, '400 15px ' + F, D.faint, 'right');
+    texto(m.grafica ? 'Desde ' + fmtFecha(m.grafica.t0) + ' · hora Bogotá' : 'Últimas 48 h · hora Bogotá', M + IW - 16, y + 36, '400 15px ' + F, D.faint, 'right');
     if (imgGrafica) {
       ctx.drawImage(imgGrafica, M + 12, y + 68, anchoGraf, altoGraf);
       var yLey = y + 68 + altoGraf + 24;
@@ -2127,7 +2838,8 @@ geotab.addin.seguimientoRegeneracion = function () {
     y += altoCajaGraf + 20;
 
     ctx.font = 'italic 400 15px ' + F;
-    partirTexto(ctx, 'Línea discontinua: intervalo sin lecturas (más de ' + HUECO_SIN_LECTURAS_MIN + ' min). La banda ALTA marca donde suele encenderse la lámpara (cerca de ' +
+    partirTexto(ctx, 'Etiquetas: % en cada pico y valle; ▲ rojo cuánto subió, ▼ verde cuánto bajó (cambios de ' + TRAMO_HOLLIN_MIN_PP +
+      ' puntos o más). Línea discontinua: intervalo sin lecturas (más de ' + HUECO_SIN_LECTURAS_MIN + ' min). La banda ALTA marca donde suele encenderse la lámpara (cerca de ' +
       HOLLIN_LAMPARA_APROX + ' %).', IW, IW).forEach(function (linea) {
       texto(linea, M, y + 14, 'italic 400 15px ' + F, D.faint);
       y += 22;
@@ -2155,10 +2867,39 @@ geotab.addin.seguimientoRegeneracion = function () {
     });
   }
 
+  // --- Picos y valles del hollín para las etiquetas de la gráfica de la imagen (v1.23) -------------------------------------------------
+  // Zigzag: un tramo termina en el extremo (pico o valle) cuando el hollín se devuelve TRAMO_HOLLIN_MIN_PP o más desde
+  // ahí; los vaivenes menores quedan dentro del tramo. El último tramo llega hasta la lectura más reciente.
+  var TRAMO_HOLLIN_MIN_PP = 8;
+  function tramosHollin(puntos, umbral) {
+    if (!puntos || puntos.length < 2) return [];
+    var piv = [puntos[0]], ext = null, dir = 0;   // dir: 1 subiendo, -1 bajando, 0 aún sin rumbo
+    for (var i = 1; i < puntos.length; i++) {
+      var p = puntos[i];
+      if (dir === 0) {
+        if (Math.abs(p[1] - piv[0][1]) >= umbral) { dir = p[1] > piv[0][1] ? 1 : -1; ext = p; }
+      } else if ((p[1] - ext[1]) * dir >= 0) {
+        ext = p;                                                   // sigue en el mismo rumbo
+      } else if (Math.abs(ext[1] - p[1]) >= umbral) {
+        piv.push(ext); dir = -dir; ext = p;                        // se devolvió: el extremo cierra el tramo
+      }
+    }
+    var ultimo = puntos[puntos.length - 1];
+    if (ext) piv.push(ext);
+    // Lo que pasó después del último extremo, solo si se movió el umbral o más (un -1 pt al final es ruido) o si no hubo rumbo.
+    if (ultimo[0] > piv[piv.length - 1][0] && (!ext || Math.abs(ultimo[1] - ext[1]) >= umbral)) piv.push(ultimo);
+    var tramos = [];
+    for (var k = 1; k < piv.length; k++) tramos.push({ t0: piv[k - 1][0], v0: piv[k - 1][1], t1: piv[k][0], v1: piv[k][1] });
+    return tramos;
+  }
+
   function generarImagenExpediente(m) {
-    // Se rasteriza al doble de tamaño para que no se vea borrosa al escalarla en el canvas de 2x.
-    var promesaGrafica = m.grafica
-      ? svgAImagen(svgHollin(m.grafica).replace('width="100%"', 'width="' + (GRAF.W * 2) + '" height="' + (GRAF.H * 2) + '"'))
+    // Se rasteriza al doble de tamaño para que no se vea borrosa al escalarla en el canvas de 2x. En la imagen la gráfica
+    // lleva las bandas con más color (conTramos); las etiquetas de picos y valles van en las dos.
+    var gImg = null;
+    if (m.grafica) { gImg = {}; for (var k in m.grafica) if (Object.prototype.hasOwnProperty.call(m.grafica, k)) gImg[k] = m.grafica[k]; gImg.conTramos = true; }
+    var promesaGrafica = gImg
+      ? svgAImagen(svgHollin(gImg).replace('width="100%"', 'width="' + (GRAF.W * 2) + '" height="' + (GRAF.H * 2) + '"'))
       : Promise.resolve(null);
     return promesaGrafica.then(function (img) {
       var medida = document.createElement('canvas');
@@ -2359,7 +3100,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       display: 'flex', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap', padding: '12px', borderBottom: '1px solid ' + D.border
     });
     cabGrafica.appendChild(crear('h5', { margin: '0', fontSize: '0.84rem', fontWeight: '600', color: '#CBD5E1' }, TITULO_GRAFICA));
-    cabGrafica.appendChild(crear('span', { fontSize: '0.72rem', color: D.faint }, 'Últimas 48 h · hora Bogotá'));
+    cabGrafica.appendChild(crear('span', { fontSize: '0.72rem', color: D.faint }, m.grafica ? 'Desde ' + fmtFecha(m.grafica.t0) + ' · hora Bogotá' : 'Últimas 48 h · hora Bogotá'));
     contGrafica.appendChild(cabGrafica);
     var areaGrafica = crear('div', { padding: '8px 10px 0 10px' });
     if (m.grafica) {
@@ -2376,7 +3117,9 @@ geotab.addin.seguimientoRegeneracion = function () {
     }
     cuerpo.appendChild(contGrafica);
     cuerpo.appendChild(crear('div', { marginTop: '8px', fontSize: '0.7rem', color: D.faint, fontStyle: 'italic' },
+      'Etiquetas: % en cada pico y valle; ▲ rojo cuánto subió, ▼ verde cuánto bajó (cambios de ' + TRAMO_HOLLIN_MIN_PP + ' puntos o más). ' +
       'Línea discontinua: intervalo sin lecturas (más de ' + HUECO_SIN_LECTURAS_MIN + ' min). La banda ALTA marca donde suele encenderse la lámpara (cerca de ' + HOLLIN_LAMPARA_APROX + ' %).'));
+    cuerpo.appendChild(seccionHistorialRegen(r));
 
     tarjeta.appendChild(cuerpo);
     superposicion.appendChild(tarjeta);
@@ -2422,6 +3165,8 @@ geotab.addin.seguimientoRegeneracion = function () {
         elementos.textoActualizacion.textContent = 'Actualización: ' + fmtFechaLarga(datos.ahora);
         actualizarFiltros();
         renderizar();
+        revisarSonidoProximos(datos.resultados);
+        revisarSonidoParar(datos.resultados);
       })
       .catch(function (err) {
         console.error('Seguimiento de Regeneraciones:', err);
@@ -2436,6 +3181,28 @@ geotab.addin.seguimientoRegeneracion = function () {
   }
 
   return {
+    // v1.32: entrada para el bot de Telegram (herramientas/imagen_expediente.py), que genera la imagen del expediente con
+    // ESTE mismo código en un navegador sin pantalla. MyGeotab no la llama. e = { ahora: ms, vehiculo: {id, nombre,
+    // ciudad, marca}, filas: {hollin, lampara, interruptor, ignicion, regen} } con las filas de StatusData tal como las da
+    // Geotab ({dateTime, data}). Devuelve una promesa con el PNG en base64.
+    imagenExpediente: function (e) {
+      var sen = {};
+      ['hollin', 'lampara', 'interruptor', 'ignicion', 'regen'].forEach(function (k) { sen[k] = aMuestras((e.filas || {})[k]); });
+      var r = resultadoDe(e.vehiculo, sen, e.ahora);
+      if (!r.abierto && !r.regen && !r.hollinActual) return Promise.reject(new Error('Sin hollín, lámpara ni regeneración para dibujar.'));
+      var porId = {};
+      porId[e.vehiculo.id] = sen;
+      datosCache = { ahora: e.ahora, resultados: [r], senales: porId };   // modeloExpediente lee de aquí
+      return generarImagenExpediente(modeloExpediente(r)).then(function (blob) {
+        return new Promise(function (ok, fallo) {
+          var lector = new FileReader();
+          lector.onload = function () { ok(String(lector.result).split(',')[1]); };
+          lector.onerror = function () { fallo(new Error('No se pudo leer la imagen.')); };
+          lector.readAsDataURL(blob);
+        });
+      });
+    },
+
     initialize: function (freshApi, freshState, initializedCallback) {
       api = freshApi; state = freshState;
       var raiz = document.getElementById('seguimientoRegeneracionRoot');
@@ -2444,6 +3211,10 @@ geotab.addin.seguimientoRegeneracion = function () {
       var cuerpo = crear('div', { padding: '18px 22px 8px 22px' });
       raiz.appendChild(cuerpo);
       construirFiltros(cuerpo);
+      elementos.pestanas = crear('div', { display: 'flex', gap: '4px', borderBottom: '1px solid ' + D.border, margin: '-4px 0 16px 0' });
+      elementos.pestanas.setAttribute('role', 'tablist');
+      cuerpo.appendChild(elementos.pestanas);
+      pintarPestanas();
       contenedorResultados = crear('div');
       cuerpo.appendChild(contenedorResultados);
       ajustarAlturaRaiz();

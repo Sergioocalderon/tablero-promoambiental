@@ -54,7 +54,8 @@
     if (err.message) return err.message;
     if (err.error) return typeof err.error === 'string' ? err.error : describirError(err.error);
     if (err.name) return err.name;
-    try { var t = JSON.stringify(err); if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
+    try { var t = JSON.stringify(err);
+      if (t && t !== '{}') return t; } catch (e) { /* no serializable */ }
     return 'Error al consultar Geotab (sin detalle -- ver consola del navegador, F12).';
   }
 

@@ -28,6 +28,7 @@ Te indicarán la carpeta `_build_<addin>` y, si existe, la ruta del zip (normalm
 6. **Pruebas**: si hay pruebas de Node o Python asociadas al add-in, ejecútalas y reporta el
    resultado. Si no hay, dilo (no es bloqueante).
 7. **Sintaxis JS**: `node --check` sobre cada `.js` del zip.
+8. **Filtro de Copiloto**: `python herramientas/revisar_filtro_copiloto.py <cada .js del zip>` debe salir sin líneas. Una línea con `; if (` (aunque esté en un texto o comentario) hace que el portal Copiloto rechace el guardado con un 403 sin mensaje claro (informe de Connect, 25/11/2026). Si aparece, es ✘: el `if` va en su propia línea, en las piezas y no en el generado.
 
 Formato de respuesta:
 - Primera línea: `LISTO` o `FALTA`.

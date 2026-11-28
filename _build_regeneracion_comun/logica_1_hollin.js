@@ -21,12 +21,11 @@
   // "Estado de regeneración activa" del filtro de partículas: encendido = el motor está regenerando. Lo usa el
   // tablero de Seguimiento (el aviso por Telegram usa el mismo diagnóstico: dd.ID_DIAGNOSTICO_REGEN_ACTIVA).
   var ID_DIAG_REGEN_ACTIVA = 'a2MenjAEB90iHUfy6X1oc2A';
-  // Regla cuyo alcance de grupos define "la flota con DPF" (la misma que usan
-  // vigilancia_cumplimiento_regeneracion.py y reporte_regeneracion_ciudades.py:
-  // 83 vehículos el 2026-10-27). El ID no cambia si alguien renombra la regla;
-  // el nombre queda de respaldo.
-  var ID_REGLA_ALCANCE = 'aQ06wSzKCu0iGNW-dBoI9kQ';
-  var NOMBRE_REGLA_ALCANCE = 'Regeneración Manual Inactiva y Lámpara DPF Encendida - C';
+  // Alcance (2026-11-27, pedido del usuario): TODOS los vehículos activos del grupo raíz, sin depender de los grupos
+  // de una regla (antes: regla 'Regeneración Manual Inactiva y Lámpara DPF Encendida - C', 83 vehículos): un grupo
+  // nuevo que nadie agregó a la regla dejaba vehículos sin vigilar. Los que no reportan hollín ni lámpara (sin DPF o
+  // sin señal) quedan en el aviso "sin señal". La base de Geotab se comparte con otras cuentas: por eso el grupo raíz.
+  var NOMBRE_GRUPO_RAIZ = '*Promoambiental';
 
   // --- Detector de regeneraciones por caída de hollín -------------------------
   // Valores validados el 2026-10-03 contra 40 regeneraciones de referencia.
