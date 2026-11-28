@@ -274,7 +274,28 @@ HISTERESIS_HOLLIN = 15            # el hollin debe bajar de (umbral - 15) para q
 VENTANA_CRUCES_HORAS = 3          # el hollin llega cada ~30 min por vehiculo: 3 h de lecturas alcanzan de sobra
 
 
-def revisar_cruces(api, ahora, umbral_base, enviar):
+MAX_IMAGENES_POR_CORRIDA = 6      # cada imagen abre un navegador sin pantalla (~5 s): tope para que la corrida no se alargue
+
+
+def enviar_imagenes_expediente(api, nuevos, nombre_de, ciudad_marca, umbral, ahora, enviar_imagen):
+    """Pedido del usuario (2026-11-28): con el aviso de cruce, la imagen del expediente de cada vehículo (la misma del
+    add-in Seguimiento de Regeneraciones). Va DESPUÉS del texto y no cambia el estado: si una imagen falla, el aviso de
+    texto ya salió y no se reintenta (no se duplica el aviso)."""
+    import imagen_expediente as ie
+    for v, val in sorted(nuevos, key=lambda x: -x[1])[:MAX_IMAGENES_POR_CORRIDA]:
+        ciudad, marca = ciudad_marca[v]
+        try:
+            png = ie.png_expediente_desde_geotab(api, {'id': v, 'nombre': nombre_de[v], 'ciudad': ciudad, 'marca': marca},
+                                                 ahora.to_pydatetime())
+            if png and enviar_imagen(png, f'🟡 {nombre_de[v]} · {ciudad} · hollín {val:.0f} % (umbral de la marca {umbral[v]:g} %)'):
+                print(f'Imagen del expediente enviada: {nombre_de[v]}')
+        except Exception as e:  # noqa: BLE001 -- Geotab o Telegram caídos: se sigue con el siguiente; solo el tipo (la URL de Telegram lleva el token)
+            print(f'(imagen del expediente de {nombre_de[v]}: falló, {type(e).__name__})')
+    if len(nuevos) > MAX_IMAGENES_POR_CORRIDA:
+        print(f'({len(nuevos) - MAX_IMAGENES_POR_CORRIDA} vehículos sin imagen en esta corrida: tope de {MAX_IMAGENES_POR_CORRIDA})')
+
+
+def revisar_cruces(api, ahora, umbral_base, enviar, enviar_imagen=None):
     """Avisa en cuanto un vehiculo CRUZA el umbral de hollin de SU marca (International 80 %, Foton 95 %,
     Kenworth 100 %), sin esperar al mensaje diario. Un solo aviso por cruce: el vehiculo queda
     "notificado" hasta que su hollin baje de (umbral - HISTERESIS_HOLLIN), por ejemplo tras regenerar,
@@ -351,6 +372,9 @@ def revisar_cruces(api, ahora, umbral_base, enviar):
                 ultimo_aviso[nombre_de[v]] = ahora.isoformat()
             cambio = True
             print(f'Avisados {len(nuevos)} vehículos que cruzaron el umbral de su marca: ' + ', '.join(nombre_de[v] for v, _ in nuevos))
+            if enviar_imagen:
+                guardar()   # el texto ya salió: se guarda ANTES de las imágenes, así un fallo en ellas no repite el aviso
+                enviar_imagenes_expediente(api, nuevos, nombre_de, ciudad_marca, umbral, ahora, enviar_imagen)
         else:
             print('*** No se pudo enviar el aviso de cruce; se reintenta en la siguiente corrida ***')
     else:
@@ -621,7 +645,8 @@ def main():
     if args.cruces:
         ahora = pd.Timestamp(datetime.now(timezone.utc))
         api = gc.conectar_geotab()
-        cambio = revisar_cruces(api, ahora, args.hollin_proximo, vg.enviar_telegram)
+        from telegram_alertas import enviar_foto_telegram
+        cambio = revisar_cruces(api, ahora, args.hollin_proximo, vg.enviar_telegram, enviar_foto_telegram)
         avisar_github(cambio)
         return
 

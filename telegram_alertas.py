@@ -137,7 +137,7 @@ def cargar_estado():
         "vehiculos_seguimiento": [], "seguimiento_fallas_notificadas": [],
         "seguimiento_revolucion_notificados": [], "seguimiento_dpf_notificados": [],
         "chip_nfc_notificados": [], "regen_seguidas_notificados": [],
-        "fallas_ultimo_aviso": {},
+        "fallas_ultimo_aviso": {}, "hollin_parar_activos": [],
     }
     if not os.path.exists(ESTADO_PATH):
         return default
@@ -153,6 +153,7 @@ def cargar_estado():
             "temperatura_motor_notificados",
             "vehiculos_seguimiento", "seguimiento_fallas_notificadas",
             "seguimiento_revolucion_notificados", "seguimiento_dpf_notificados", "chip_nfc_notificados", "regen_seguidas_notificados",
+            "hollin_parar_activos",
         ):
             valor = datos.get(clave)
             if isinstance(valor, list):
@@ -189,6 +190,7 @@ def guardar_estado(estado):
         "chip_nfc_notificados": estado.get("chip_nfc_notificados", [])[-MAX_CLAVES_GUARDADAS:],
         "regen_seguidas_notificados": estado.get("regen_seguidas_notificados", [])[-MAX_CLAVES_GUARDADAS:],
         "fallas_ultimo_aviso": estado.get("fallas_ultimo_aviso", {}),
+        "hollin_parar_activos": estado.get("hollin_parar_activos", []),
     }
     with open(ESTADO_PATH, "w", encoding="utf-8") as f:
         json.dump(estado_a_guardar, f)
@@ -238,6 +240,24 @@ def enviar_telegram(texto):
             ok_alguno = True
         else:
             print(f"*** Error enviando a Telegram (chat_id={chat_id}): {resp.status_code} {resp.text} ***")
+    return ok_alguno
+
+
+def enviar_foto_telegram(png_bytes, caption=''):
+    """Como enviar_telegram, pero con una imagen PNG (sendPhoto). True si le llegó a al menos un chat."""
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    ok_alguno = False
+    for chat_id in _chat_ids_destino():
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendPhoto",
+            data={"chat_id": chat_id, "caption": caption[:1024]},
+            files={"photo": ("expediente.png", png_bytes, "image/png")},
+            timeout=60,
+        )
+        if resp.ok:
+            ok_alguno = True
+        else:
+            print(f"*** Error enviando foto a Telegram (chat_id={chat_id}): {resp.status_code} {resp.text} ***")
     return ok_alguno
 
 
@@ -1381,6 +1401,80 @@ def revisar_regeneraciones_seguidas(api, claves_ya_notificadas):
             claves_nuevas.append(f"{id_veh}|{fecha}")
     print(f"Regeneraciones seguidas notificadas en esta corrida: {len(claves_nuevas)}")
     return claves_nuevas
+
+
+# Hollín muy alto: PARAR el vehículo (pedido del usuario 2026-11-28, casos 1148 233 %, 1158 200 %, 3804 200 %,
+# 3096 184 %). Mismo umbral que la sección "Parar el vehículo" del add-in Seguimiento de Regeneraciones v1.31
+# (HOLLIN_PARAR). Toda la flota (no solo Bogotá ni CIUDAD_FILTRO): 2 de los 4 casos eran de Valle.
+# Exige 2 lecturas seguidas >= umbral, igual que el add-in (una lectura >= 150 aislada se toma como ruido).
+# Dedup tipo "foto de lo activo" (como revisar_seguimiento, NO append-only): se avisa al entrar; si el hollín baja de
+# UMBRAL - HISTERESIS (regeneró) se rearma y una nueva subida se vuelve a avisar.
+ALERTA_HOLLIN_PARAR = True
+UMBRAL_HOLLIN_PARAR = 150
+HISTERESIS_HOLLIN_PARAR = 10
+HORAS_LECTURA_HOLLIN_PARAR = 6      # ventana leída en cada corrida (el diagnóstico llega cada ~30 min)
+ID_HOLLIN_DPF = 'aYtF4cSGobUSRCKo8yfjyIg'   # "Filtro de partículas diésel 1 porcentaje de carga de hollín"
+
+
+def decidir_hollin_parar(series, activos_previos, umbral=UMBRAL_HOLLIN_PARAR, histeresis=HISTERESIS_HOLLIN_PARAR):
+    """series {id: [(t, valor)] ordenadas}; activos_previos: ids ya avisados que siguen altos.
+    Devuelve (avisar [(id, t, valor, valor_anterior)], rearmar {ids}). Sin lecturas en la ventana: no cambia nada
+    (un carro parqueado sigue 'activo' hasta que reporte un hollín bajo)."""
+    avisar, rearmar = [], set()
+    for id_veh, puntos in series.items():
+        if not puntos:
+            continue
+        t, v = puntos[-1]
+        if id_veh in activos_previos:
+            if v < umbral - histeresis:
+                rearmar.add(id_veh)
+        elif len(puntos) >= 2 and v >= umbral and puntos[-2][1] >= umbral:
+            avisar.append((id_veh, t, v, puntos[-2][1]))
+    return avisar, rearmar
+
+
+def revisar_hollin_parar(api, activos_previos):
+    """Devuelve el nuevo conjunto de ids 'activos' (avisados y aún altos). Un id entra solo si Telegram confirmó el envío."""
+    devices = {d['id']: d for d in api_get_con_reintentos(api, 'Device')}
+    mapa_grupos = obtener_mapa_grupos(api)
+    f_fin = datetime.now(timezone.utc)
+    f_ini = f_fin - timedelta(hours=HORAS_LECTURA_HOLLIN_PARAR)
+    filas = api_get_con_reintentos(api, 'StatusData', {
+        'diagnosticSearch': {'id': ID_HOLLIN_DPF},
+        'fromDate': f_ini.strftime('%Y-%m-%dT%H:%M:%S.%fZ'), 'toDate': f_fin.strftime('%Y-%m-%dT%H:%M:%S.%fZ')})
+    series = {}
+    for f in filas or []:
+        id_veh = (f.get('device') or {}).get('id')
+        d = devices.get(id_veh)
+        # Solo vehículos de la flota propia (algún grupo bajo la raíz '*'): la base de Geotab se comparte con otras cuentas.
+        if not d or not any((g['id'] if isinstance(g, dict) else g) in mapa_grupos for g in (d.get('groups') or [])):
+            continue
+        try:
+            series.setdefault(id_veh, []).append((pd.to_datetime(f['dateTime']), float(f['data'])))
+        except (TypeError, ValueError, KeyError):
+            continue
+    for puntos in series.values():
+        puntos.sort()
+
+    avisar, rearmar = decidir_hollin_parar(series, activos_previos)
+    activos = set(activos_previos) - rearmar
+    for id_veh, t, v, v_prev in avisar:
+        d = devices[id_veh]
+        ciudad, _ = resolver_ciudad_tipologia(d.get('groups'), mapa_grupos)
+        marca = resolver_marca(d.get('groups'), mapa_grupos) or 'sin marca'
+        minutos = (f_fin - t.to_pydatetime()).total_seconds() / 60
+        texto = (f"🛑 PARAR EL VEHÍCULO — HOLLÍN {v:.0f} %\n"
+                 f"Vehículo: {d.get('name', id_veh)} ({ciudad}, {marca})\n"
+                 f"Lectura: {t.tz_convert(ZONA_BOGOTA).strftime('%d/%m %H:%M')} (hace {minutos:.0f} min); la anterior era {v_prev:.0f} %.\n"
+                 f"Pasó el {UMBRAL_HOLLIN_PARAR} %: el filtro de partículas está muy cargado. Hay que detener el carro.\n"
+                 f"Ver el expediente en el panel de Seguimiento de Regeneraciones.")
+        if enviar_telegram(texto):
+            activos.add(id_veh)
+            print(f"Notificado (hollín para parar): {d.get('name', id_veh)} {v:.0f} %")
+    if rearmar:
+        print(f"Hollín para parar: rearmados (bajaron de {UMBRAL_HOLLIN_PARAR - HISTERESIS_HOLLIN_PARAR} %): {len(rearmar)}")
+    print(f"Hollín para parar: {len(avisar)} candidatos nuevos, {len(activos)} activos.")
+    return activos
 
 
 # ---------------------------------------------------------------------------
@@ -2729,6 +2823,12 @@ def main():
                 estado['regen_seguidas_notificados'] = list(claves_seg_previas | set(revisar_regeneraciones_seguidas(api, claves_seg_previas)))
             except Exception as e:
                 print(f"*** Aviso de regeneraciones seguidas fallo en esta corrida: {e} ***")
+
+        if ALERTA_HOLLIN_PARAR:
+            try:
+                estado['hollin_parar_activos'] = sorted(revisar_hollin_parar(api, set(estado.get('hollin_parar_activos', []))))
+            except Exception as e:
+                print(f"*** Aviso de hollín para parar fallo en esta corrida: {e} ***")
 
         if ALERTA_TEMPERATURA_MOTOR:
             claves_temp_previas = set(estado.get('temperatura_motor_notificados', []))

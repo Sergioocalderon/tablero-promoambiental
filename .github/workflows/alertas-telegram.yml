@@ -23,7 +23,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install mygeotab pandas requests reportlab python-dotenv
+      # playwright (2026-11-28): la imagen del expediente que acompaña el aviso de cruce de hollín se dibuja con el js del
+      # add-in en el Google Chrome que ya trae ubuntu-latest (herramientas/imagen_expediente.py); no se descarga navegador.
+      - run: pip install mygeotab pandas requests reportlab python-dotenv playwright
 
       - name: Restaurar estado de notificaciones ya enviadas
         uses: actions/cache/restore@v4
