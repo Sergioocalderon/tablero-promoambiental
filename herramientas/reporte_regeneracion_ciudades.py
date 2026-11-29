@@ -295,6 +295,32 @@ def enviar_imagenes_expediente(api, nuevos, nombre_de, ciudad_marca, umbral, aho
         print(f'({len(nuevos) - MAX_IMAGENES_POR_CORRIDA} vehículos sin imagen en esta corrida: tope de {MAX_IMAGENES_POR_CORRIDA})')
 
 
+def ultimo_testigo_regen(api, ahora, ids):
+    """Último valor del testigo de regeneración (SPN 3700: 0 no, 1 regenerando, 2 la pide y no la hace) en la
+    ventana de cruces, por vehículo. Sin lectura en la ventana = sin dato (None)."""
+    r = api.get('StatusData', search={'diagnosticSearch': {'id': dd.ID_DIAGNOSTICO_REGEN_ACTIVA},
+                                      'fromDate': fm(ahora - timedelta(hours=VENTANA_CRUCES_HORAS)), 'toDate': fm(ahora)},
+                resultsLimit=50000) or []
+    ultimo = {}
+    for x in r:
+        v, t = gc.obtener_id(x['device']), pd.Timestamp(x['dateTime'])
+        if v in ids and (v not in ultimo or t > ultimo[v][1]):
+            ultimo[v] = (x.get('data'), t)
+    return {v: val for v, (val, _) in ultimo.items()}
+
+
+def texto_cruce(nombre, ciudad, hollin, testigo):
+    """Pedido del usuario (2026-11-28): una línea por móvil que diga si ya regenera solo o hay que pedir la manual."""
+    base = f'• Móvil {nombre} ({ciudad}) en seguimiento: carga de hollín en {hollin:.0f} % aprox. '
+    if testigo == 1:
+        return base + 'En regeneración activa. Confirmar con el operador la ejecución de la regeneración; si no es positiva, que la ejecute manual.'
+    if testigo == 2:
+        return base + 'El motor pide regeneración pero no la está haciendo. Pedir al operador que ejecute la regeneración manual.'
+    if testigo == 0:
+        return base + 'Sin regeneración en curso. Coordinar con el operador la regeneración manual.'
+    return base + 'Sin dato del testigo de regeneración. Confirmar con el operador si está regenerando; si no, que ejecute la manual.'
+
+
 def revisar_cruces(api, ahora, umbral_base, enviar, enviar_imagen=None):
     """Avisa en cuanto un vehiculo CRUZA el umbral de hollin de SU marca (International 80 %, Foton 95 %,
     Kenworth 100 %), sin esperar al mensaje diario. Un solo aviso por cruce: el vehiculo queda
@@ -359,13 +385,11 @@ def revisar_cruces(api, ahora, umbral_base, enviar, enviar_imagen=None):
     nuevos = [(v, val) for v, (val, _) in ultimo.items()
               if val >= umbral[v] and nombre_de[v] not in notificados and not en_cooldown(nombre_de[v])]
     if nuevos:
-        por_ciudad = {}
-        for v, val in nuevos:
-            por_ciudad.setdefault(ciudad_marca[v][0], []).append((nombre_de[v], round(val), umbral[v]))
+        regen = ultimo_testigo_regen(api, ahora, {v for v, _ in nuevos})
         lineas = ['🟡 DPF PRÓXIMO A REGENERAR — hollín sobre el umbral de su marca']
-        for ciudad in sorted(por_ciudad):
-            lineas.append(f'• {ciudad}: ' + ', '.join(f'{n} ({val} %)' for n, val, _ in sorted(por_ciudad[ciudad], key=lambda x: -x[1])))
-        lineas.append(f'Umbral: International {umbral_base:g} %, Foton 95 %, Kenworth 100 %. La lámpara se enciende hacia 125 % o más; conviene planear la regeneración.')
+        for v, val in sorted(nuevos, key=lambda x: (ciudad_marca[x[0]][0], -x[1])):
+            lineas.append(texto_cruce(nombre_de[v], ciudad_marca[v][0], val, regen.get(v)))
+        lineas.append(f'Umbral: International {umbral_base:g} %, Foton 95 %, Kenworth 100 %. La lámpara se enciende hacia 125 % o más.')
         if enviar('\n'.join(lineas)):
             for v, _ in nuevos:
                 notificados[nombre_de[v]] = ahora.isoformat()
