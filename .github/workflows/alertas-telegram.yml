@@ -396,3 +396,20 @@ jobs:
               gh cache delete "$id" || echo "  -> ya no existia: $id (probablemente borrada por otra corrida en paralelo)"
             done
           fi
+
+      # --- Cadena: cada corrida dispara la siguiente (2026-11-28) -------------------
+      # El disparo externo cada 5 min se cortó el 19-11 05:10 y el cron de GitHub solo corría
+      # cada 4-11 h: los avisos llegaban con horas de retraso. Ahora, al terminar (después de
+      # guardar todos los estados), la corrida lanza la siguiente con el GITHUB_TOKEN
+      # (workflow_dispatch sí se permite con ese token) => un ciclo cada ~2 min. El cron de
+      # arriba queda de respaldo para reanudar la cadena si se corta; la concurrency deja
+      # solo una corrida activa y una en cola, así que dos cadenas se funden en una.
+      # Para pararla: deshabilitar el workflow en la pestaña Actions.
+      - name: Lanzar la siguiente corrida
+        if: always() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # si esta corrida falló, esperar 2 min para no girar en vacío contra un error fijo
+          if [ "${{ job.status }}" != "success" ]; then sleep 120; fi
+          gh workflow run alertas-telegram.yml --ref main --repo "${{ github.repository }}"
