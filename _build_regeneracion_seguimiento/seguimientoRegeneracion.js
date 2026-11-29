@@ -1026,8 +1026,11 @@ geotab.addin.seguimientoRegeneracion = function () {
     var actual = limpias.length ? limpias[limpias.length - 1] : null;
     // Techo del sensor sostenido (>= 2 lecturas seguidas de 199 % o más): es la lectura actual aunque la limpieza la descarte.
     var techo = hollinPegadoEnTecho(hollin, ahoraMs);
-    if (techo && (ahoraMs - techo.t) / MS_MIN > REGEN_HOLLIN_RECIENTE_MIN) techo = null;
+    // v1.33 (caso 1148-NWW623, 28/11: 95 -> 233 % en 3 min y 2,5 h pegado en 233): la serie en el techo, si es más nueva que la
+    // última lectura limpia, ES la lectura actual aunque ya sea vieja. Antes se descartaba al pasar 90 min y el tablero volvía a
+    // mostrar el 95 % de 5 h antes. Lo viejo sigue sin evaluarse (hollinAhora pide lectura reciente).
     if (techo && (!actual || techo.t > actual[0])) actual = [techo.t, techo.valor];
+    var techoReciente = techo && (ahoraMs - techo.t) / MS_MIN <= REGEN_HOLLIN_RECIENTE_MIN;
     // Valor del testigo: 1 = regenerando; 2 = "regeneración necesaria" (J1939 SPN 3700): el ECU la pide pero no la ejecuta.
     // Medido en 4 días de la flota: con 1 el hollín baja >= 5 pts en el 34 % de las lecturas; con 2 casi no baja (12 % baja, 11 % sube).
     var testigo = regen[regen.length - 1][1];
@@ -1051,7 +1054,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     // Hollín que se evalúa: la última lectura, si es reciente. `tono` es el color de la pastilla (0 gris, 1 ámbar,
     // 2 naranja); `nivel` solo ordena (lo más importante primero).
     var hollinAhora = actual && (ahoraMs - actual[0]) / MS_MIN <= REGEN_HOLLIN_RECIENTE_MIN ? actual[1] : null;
-    if (techo) hollinAhora = techo.valor;
+    if (techoReciente) hollinAhora = techo.valor;
     var bajoDesdeInicio = antes !== null && hollinAhora !== null ? antes - hollinAhora : null;
 
     var estado;
@@ -1060,7 +1063,7 @@ geotab.addin.seguimientoRegeneracion = function () {
         texto: 'El testigo quedó en activo pero no llegan lecturas nuevas hace ' + fmtMinutos(edad) + ': motor apagado o testigo pegado.' };
     } else if (hollinAhora !== null && hollinAhora >= REGEN_HOLLIN_VALIDAR) {
       estado = { codigo: 'VALIDAR', nivel: 4, tono: 2, etiqueta: 'Validar el sistema',
-        texto: techo
+        texto: techoReciente
           ? 'El hollín marca ' + Math.round(hollinAhora) + ' %, el tope del sensor, desde ' + fmtFecha(techo.desde) + ': el filtro está saturado o el sensor pegado.'
           : 'El hollín está en ' + Math.round(hollinAhora) + ' %, ' + (hollinAhora >= HOLLIN_MUY_ALTO ? 'muy por encima de' : 'cerca de') + ' donde suele encenderse la lámpara (' + HOLLIN_LAMPARA_APROX + ' %).' };
     } else if (minutos >= REGEN_ATENCION_MIN && hollinAhora !== null && hollinAhora >= REGEN_HOLLIN_ATENCION &&
