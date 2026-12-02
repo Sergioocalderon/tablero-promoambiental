@@ -21,3 +21,6 @@ herramientas/respaldo_vigilancia_*/
 herramientas/historico_cumplimiento_regeneracion.csv
 herramientas/_usaquen_poligonos.json
 _build_reportes/salida.html
+
+# Voz Dora grabada (MP3 en base64, ~6 MB c/u): se regenera con herramientas/grabar_voz_dora.py
+_build_*/vozDora.js

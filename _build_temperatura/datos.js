@@ -135,6 +135,50 @@
       });
   }
 
+  // Lugar de cada episodio (pedido 2026-12-02): la posición GPS más cercana al inicio del evento y su dirección.
+  // Los LogRecord llegan cada 15 s a 3 min según el movimiento: se busca de 15 min antes a 2 min después del inicio.
+  // Se guarda en cache por episodio (el inicio no cambia); si la consulta falla se reintenta en el próximo refresco.
+  var LUGAR_ANTES_MIN = 15, LUGAR_DESPUES_MIN = 2;
+  // Dentro del relleno Geotab da "Vía Sin Nombre, Bogotá": se usa el nombre del mapa (pedido 2026-12-02).
+  // shortcut: id fijo de la zona "BOGOTÁ-PARQUE DE INNOVACION DOÑA JUANA"; si la borran o la rehacen, cambiar el id aquí.
+  var ZONAS_CON_NOMBRE = { b28CA: 'Relleno Sanitario Doña Juana' };
+  function cargarLugaresEpisodios(episodios, cache) {
+    var pendientes = episodios.filter(function (ep) { return !cache[ep.clave]; });
+    var nuevos = [], i = 0;
+    function siguiente() {
+      if (i >= pendientes.length) return Promise.resolve();
+      var ep = pendientes[i++];
+      return apiCall('Get', { typeName: 'LogRecord', resultsLimit: 500, search: {
+        deviceSearch: { id: ep.device }, fromDate: iso(ep.ini - LUGAR_ANTES_MIN * MS_MIN), toDate: iso(ep.ini + LUGAR_DESPUES_MIN * MS_MIN) } })
+        .then(function (logs) {
+          var mejor = null;
+          (logs || []).forEach(function (l) {
+            if (typeof l.latitude !== 'number' || typeof l.longitude !== 'number' || (l.latitude === 0 && l.longitude === 0)) return;
+            var d = Math.abs(Date.parse(l.dateTime) - ep.ini);
+            if (!mejor || d < mejor.d) mejor = { d: d, lat: l.latitude, lon: l.longitude };
+          });
+          cache[ep.clave] = mejor ? { lat: mejor.lat, lon: mejor.lon, dir: null } : { sinGps: true };
+          if (mejor) nuevos.push(cache[ep.clave]);
+        }, function () { /* sin posición por ahora */ })
+        .then(siguiente);
+    }
+    var hilos = [];
+    for (var k = 0; k < CONSULTAS_A_LA_VEZ; k++) hilos.push(siguiente());
+    return Promise.all(hilos).then(function () {
+      if (!nuevos.length) return;
+      // la dirección es un adorno: si GetAddresses falla, queda el punto (el enlace al mapa sigue sirviendo)
+      return apiCall('GetAddresses', { coordinates: nuevos.map(function (p) { return { x: p.lon, y: p.lat }; }), movingAddresses: false })
+        .then(function (dirs) {
+          (dirs || []).forEach(function (d, j) {
+            if (!nuevos[j] || !d) return;
+            var zona = (d.zones || []).map(function (z) { return ZONAS_CON_NOMBRE[idDe(z)]; }).filter(Boolean)[0];
+            if (zona) nuevos[j].dir = zona;
+            else if (d.formattedAddress) nuevos[j].dir = d.formattedAddress.replace(/,\s*Colombia\s*$/i, '');
+          });
+        }, function () { /* sin direcciones */ });
+    });
+  }
+
   // Lecturas de la ventana de cada episodio. Las de episodios cerrados se guardan en cache (no cambian).
   function cargarLecturasEpisodios(episodios, cache, ahora, alAvanzar) {
     var pendientes = episodios.filter(function (ep) { return !cache[ep.clave] || ep.fin > ahora - 15 * MS_MIN; });

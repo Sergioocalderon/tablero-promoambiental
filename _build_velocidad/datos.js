@@ -85,16 +85,17 @@
         if (!(dev.groups || []).some(function (g) { return dentroDeRaiz(idDe(g)); })) return;
         var hasta = dev.activeTo ? Date.parse(dev.activeTo) : NaN;
         if (!isNaN(hasta) && hasta < ahora) return;                       // dado de baja
-        var ciudad = null;
+        var ciudad = null, ancestros = {};   // ancestros: para el filtro "Grupos" de MyGeotab (enFiltroGrupos en ui.js)
         (dev.groups || []).forEach(function (g) {
           var gid = idDe(g);
           for (var d = 0; gid && d < 30; d++) {
+            ancestros[gid] = true;
             var nombre = ((porId[gid] && porId[gid].name) || '').trim();
             if (!ciudad && raizHijos[gid] && GRUPOS_RAIZ_NO_CIUDAD.indexOf(nombre.toLowerCase()) === -1) ciudad = nombre;
             gid = padre[gid];
           }
         });
-        vehiculos.push({ id: dev.id, nombre: dev.name || dev.id, ciudad: NOMBRE_CIUDAD[ciudad] || ciudad || 'Sin ciudad' });
+        vehiculos.push({ id: dev.id, nombre: dev.name || dev.id, ciudad: NOMBRE_CIUDAD[ciudad] || ciudad || 'Sin ciudad', ancestros: ancestros });
       });
       vehiculos.sort(function (a, b) { return a.nombre < b.nombre ? -1 : a.nombre > b.nombre ? 1 : 0; });
       return vehiculos;

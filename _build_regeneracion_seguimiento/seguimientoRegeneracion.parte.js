@@ -85,6 +85,7 @@
     r.regen = analizarRegeneracionActiva(sen.regen, sen.hollin, sen.interruptor, ahora, sen.ignicion);
     r.lamparaUltima = sen.lampara.length ? sen.lampara[sen.lampara.length - 1] : null;
     r.boton = resultadoBoton(sen.interruptor, sen.hollin, ahora);
+    r.ancestros = v.ancestros;   // filtro "Grupos" de MyGeotab
     return r;
   }
 
@@ -290,7 +291,7 @@
     try {
       [0, 0.28, 0.56].forEach(function (d) {
         var o = audioCtx.createOscillator(), g = audioCtx.createGain();
-        o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.15;
+        o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.05;   // pitido a un tercio (2026-12-02): que la voz de Dora se oiga por encima
         o.connect(g); g.connect(audioCtx.destination);
         o.start(audioCtx.currentTime + d); o.stop(audioCtx.currentTime + d + 0.18);
       });
@@ -313,6 +314,7 @@
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
         if (audioCtx.state === 'suspended') audioCtx.resume();
         sonidoActivo = true;
+        prepararVoz();   // este clic también habilita la voz del navegador
         pitar();   // prueba: si no se oye, el navegador o el equipo lo están bloqueando
       } catch (e) { sonidoActivo = false; }
     }
@@ -322,14 +324,17 @@
   // Suena solo cuando un vehículo ENTRA en "próximos" (de la base elegida), no en cada refresco.
   // La primera carga es la base: lo que ya estaba al abrir no suena.
   function revisarSonidoProximos(resultados) {
-    var ahora = {}, nuevos = [];
+    var ahora = {}, nuevos = [], dichos = [];
     listaProximos(resultados).forEach(function (r) {
-      if (ciudadElegida && r.ciudad !== ciudadElegida) return;
+      if ((ciudadElegida && r.ciudad !== ciudadElegida) || !enFiltroGrupos(r.ancestros)) return;
       ahora[r.id] = true;
-      if (proximosAvisados && !proximosAvisados[r.id]) nuevos.push(r.nombre + ' (' + Math.round(r.hollinActual.valor) + ' %)');
+      if (proximosAvisados && !proximosAvisados[r.id]) {
+        nuevos.push(r.nombre + ' (' + Math.round(r.hollinActual.valor) + ' %)');
+        dichos.push(frasesDpf(r, 'PROXIMO', ', próximo a regenerar.', r.hollinActual.valor));
+      }
     });
     proximosAvisados = ahora;
-    if (!nuevos.length) return;
+    if (!nuevos.length) return dichos;
     pitar();
     // Sin auto-borrado (a diferencia de mostrarAviso): si nadie estaba mirando, el aviso sigue ahí con su hora.
     clearTimeout(temporizadorAviso);
@@ -337,6 +342,7 @@
       elementos.aviso.textContent = '🔔 ' + fmtFecha(Date.now()) + ' · Próximo a regenerar: ' + nuevos.join(', ');
       elementos.aviso.style.color = D.verde;
     }
+    return dichos;
   }
   // Pitido más grave y largo que el de "próximos", para distinguirlo sin mirar.
   function pitarParar() {
@@ -344,35 +350,46 @@
     try {
       [0, 0.35, 0.7, 1.05, 1.4].forEach(function (d) {
         var o = audioCtx.createOscillator(), g = audioCtx.createGain();
-        o.type = 'sawtooth'; o.frequency.value = 520; g.gain.value = 0.18;
+        o.type = 'sawtooth'; o.frequency.value = 520; g.gain.value = 0.06;   // pitido a un tercio (2026-12-02): que la voz de Dora se oiga por encima
         o.connect(g); g.connect(audioCtx.destination);
         o.start(audioCtx.currentTime + d); o.stop(audioCtx.currentTime + d + 0.25);
       });
     } catch (e) { /* sin audio: la sección roja sigue en pantalla */ }
   }
-  // Suena cuando un vehículo ENTRA en "Parar el vehículo" (toda la flota, sin importar la base elegida: es la alerta más
+  // Suena cuando un vehículo ENTRA en "Parar el vehículo" (solo la base elegida desde 2026-12-01; antes toda la flota, la alerta más
   // grave). Lo que ya estaba al abrir no suena: se ve en la sección roja.
   function revisarSonidoParar(resultados) {
-    var ahora = {}, nuevos = [];
+    var ahora = {}, nuevos = [], dichos = [];
     listaParar(resultados).forEach(function (r) {
       ahora[r.id] = true;
-      if (pararAvisados && !pararAvisados[r.id]) nuevos.push(r.nombre + ' (' + Math.round(hollinDe(r).valor) + ' %)');
+      // se vigila toda la flota, pero solo suena la ciudad elegida (2026-12-01, pedido del usuario; antes sonaba toda)
+      if (pararAvisados && !pararAvisados[r.id] && (!ciudadElegida || r.ciudad === ciudadElegida) && enFiltroGrupos(r.ancestros)) {
+        nuevos.push(r.nombre + ' (' + Math.round(hollinDe(r).valor) + ' %)');
+        dichos.push(frasesDpf(r, 'PARAR', ', parar el vehículo.', hollinDe(r).valor));
+      }
     });
     pararAvisados = ahora;
-    if (!nuevos.length) return;
+    if (!nuevos.length) return dichos;
     pitarParar();
     clearTimeout(temporizadorAviso);
     if (elementos.aviso) {
       elementos.aviso.textContent = '🛑 ' + fmtFecha(Date.now()) + ' · PARAR EL VEHÍCULO: ' + nuevos.join(', ');
       elementos.aviso.style.color = D.rojo;
     }
+    return dichos;
+  }
+  // Voz Dora (2026-12-01): dos oraciones grabadas completas, igual que herramientas/grabar_voz_dora.py (frases_dpf).
+  function frasesDpf(r, tipo, resto, hollin) {
+    var n = Math.round(hollin);
+    return [{ texto: (tipo === 'PARAR' ? 'Atención. ' : '') + movilHablado(r.nombre) + resto, clave: claveMovil(r.nombre) + '|' + tipo },
+      { texto: 'Hollín en ' + n + ' por ciento.', clave: 'hollin|' + n }];
   }
   function listaParar(resultados) {
     return resultados.filter(function (r) { var h = hollinDe(r); return h && h.valor >= HOLLIN_PARAR; })
       .sort(function (a, b) { return hollinDe(b).valor - hollinDe(a).valor; });
   }
   function delaCiudad(resultados) {
-    return resultados.filter(function (r) { return !ciudadElegida || r.ciudad === ciudadElegida; });
+    return resultados.filter(function (r) { return (!ciudadElegida || r.ciudad === ciudadElegida) && enFiltroGrupos(r.ancestros); });
   }
 
   // --- Mensaje por ciudad (mismo formato que reporte_regeneracion_ciudades.py) ----------
@@ -1080,6 +1097,7 @@
     elementos.botonSonido.addEventListener('click', alternarSonido);
     pintarBotonSonido();
     botones.appendChild(elementos.botonSonido);
+    botones.appendChild(crearBotonVoz({ background: 'transparent', color: D.text, border: '1px solid ' + D.border, borderRadius: '8px', padding: '6px 12px', cursor: 'pointer', fontSize: '1.1rem' }));
     elementos.botonCopiar = botonCabecera('Copiar reporte general', 'chat', D.whatsapp);
     aplicarEstilo(elementos.botonCopiar, { color: D.whatsapp, background: 'transparent', border: '1px solid rgba(37,211,102,0.55)' });
     elementos.botonCopiar.addEventListener('mouseenter', function () { elementos.botonCopiar.style.background = 'rgba(37,211,102,0.12)'; });
@@ -2338,8 +2356,9 @@
         elementos.textoActualizacion.textContent = 'Actualización: ' + fmtFechaLarga(datos.ahora);
         actualizarFiltros();
         renderizar();
-        revisarSonidoProximos(datos.resultados);
-        revisarSonidoParar(datos.resultados);
+        var dProximos = revisarSonidoProximos(datos.resultados), dParar = revisarSonidoParar(datos.resultados);
+        // la voz dice primero los de parar (lo más grave), después del pitido largo de parar (~1,7 s)
+        if (sonidoActivo) hablar(frasesParaDecir(dParar.concat(dProximos)), 2000);
       })
       .catch(function (err) {
         console.error('Seguimiento de Regeneraciones:', err);
@@ -2395,6 +2414,7 @@
     },
 
     focus: function (freshApi, freshState) {
+      mantenerPantallaEncendida(true);
       api = freshApi; state = freshState;
       if (idIntervalo) clearInterval(idIntervalo);
       idIntervalo = setInterval(function () { cargarYRenderizar(true); }, INTERVALO_AUTO_REFRESCO_MS);
@@ -2404,6 +2424,7 @@
     },
 
     blur: function () {
+      mantenerPantallaEncendida(false);
       cerrarExpediente();
       window.removeEventListener('resize', ajustarAlturaRaiz);
       if (idIntervalo) { clearInterval(idIntervalo); idIntervalo = null; }

@@ -10,30 +10,44 @@
    Análisis de Fallas" (histórico) en este ecosistema -- decisión tomada con
    el usuario 2026-09-17: conviven aparte, este no reemplaza al operativo.
 
-   Reutiliza verbatim la lógica ya validada en sobreRevolucionPTO.js: cruce de
-   PTO por cercanía (±3 min, el bit Engaged es un pulso de ~1.1s, no se puede
-   exigir sostenido), pico real de RPM (±30s), y el umbral propio de 1500 RPM
-   para Mercedes (motor OM926) aplicado en código después de que la regla ya
-   disparó el candidato a 1300 -- la regla de Geotab no puede ramificar por
-   marca dentro de una sola condición.
+   Misma lógica que sobreRevolucionPTO.js (v2.0, 2026-11-30, medida con 4.700
+   eventos reales de 30 días):
+     - DOS reglas en Geotab desde el 16-10-2026: la general (>1500 RPM de alta
+       resolución, sin Mercedes) y la exclusiva de Mercedes (>1600 RPM estándar).
+     - PTO en dos niveles: "Confirmado" = pulso de PTO DENTRO del evento (10 %
+       de los candidatos) y "Probable" = pulso solo en los ±3 min (20 %). Geotab
+       guarda ~1 registro de PTO por ciclo de compactación, no uno por segundo.
+     - Se descartan los eventos con el testigo de regeneración DPF en 1.
+     - Vehículos con la última lectura de PTO de hace más de 24 h (p. ej.
+       1308-LSX408): sus eventos no se pueden confirmar y se avisan aparte.
    ============================================================================ */
 
 geotab.addin.dashboardAnalisisPTO = function () {
   'use strict';
 
   // --- Constantes ----------------------------------------------------------
-  var NOMBRE_REGLA_PTO = 'SOBRE REVOLUCIÓN CON PTO (L9-X12-OM 926-ISF 3.8)';
   // CAMBIO (2026-10-03, auditoría): la regla se busca primero por ID -- el ID
   // no cambia si alguien renombra la regla en Geotab (así se perdió en
   // silencio la regla de ralentí L9 en el add-in de Operaciones). El nombre
   // queda solo como respaldo, por si la regla se borra y se recrea con ID nuevo.
-  var ID_REGLA_PTO = 'aRowVAqEyfkWlRNW0D_1czA';
+  // CAMBIO (2026-11-30): son DOS reglas (creadas el 16-10-2026 por API con el usuario Promoambiental, fuera de este
+  // proyecto). Cada una trae el diagnóstico de RPM de su propia condición para el pico. El viejo filtro "Mercedes >=
+  // 1500 RPM" sobra: la regla de Mercedes ya exige > 1600 sostenido 30 s.
+  var REGLAS_PTO = [
+    { id: 'aRowVAqEyfkWlRNW0D_1czA', nombre: 'SOBRE REVOLUCIÓN CON PTO (L9-X12-OM 926-ISF 3.8)', idDiagRpm: 'aW3Nmy-ktfEuvrdkya4z0yg', obligatoria: true },
+    { id: 'afTjQn-DG_EqYY1oEKDoq5A', nombre: 'SOBRE REVOLUCIÓN CON PTO — MERCEDES (>1600 RPM)', idDiagRpm: 'DiagnosticEngineSpeedId', obligatoria: false }
+  ];
   var DURACION_MINIMA_SEG = 30;
   var ID_DIAGNOSTICO_PTO = 'DiagnosticPowerTakeoffEngagedId';
-  var ID_DIAGNOSTICO_RPM = 'aW3Nmy-ktfEuvrdkya4z0yg'; // Velocidad del motor de alta resolución
+  var ID_DIAGNOSTICO_REGEN = 'a2MenjAEB90iHUfy6X1oc2A'; // testigo de regeneración DPF: 1 = regenerando (2 = inhibida, no cuenta)
   var VENTANA_PTO_MIN = 3;      // +/- minutos para confirmar pulso de PTO cercano
   var VENTANA_RPM_SEG = 30;     // +/- segundos para capturar el pico real de RPM
-  var UMBRAL_RPM_MERCEDES = 1500; // motor OM926 -- ver comentario de cabecera
+  var VENTANA_REGEN_PREVIA_MS = 2 * 60 * 60 * 1000; // se lee 2 h antes para saber en qué estado estaba el testigo al empezar
+  // Geotab devuelve también la última lectura ANTERIOR a la ventana pedida: al 1308 (PTO sin señal) le devuelve
+  // siempre la misma lectura del 18-11. Si la lectura más nueva es de más de 24 h antes del último evento, el PTO
+  // de ese vehículo no está reportando.
+  var HORAS_SIN_SENAL_PTO = 24;
+  var NIVEL_PTO = { CONFIRMADO: 'Confirmado', PROBABLE: 'Probable' };
   // CAMBIO (2026-09-22): se elimina la persistencia del rango en localStorage
   // -- el usuario reportó una anomalía de carga lenta por "tantos datos
   // iniciales": si la última consulta manual había sido un rango grande
@@ -116,6 +130,21 @@ geotab.addin.dashboardAnalisisPTO = function () {
   }
 
   var ICONO_POR_CRITICIDAD = { 'Crítico': '🔴', 'Alto': '🟠', 'Medio': '🟡', 'Bajo': '🟢' };
+  var COLOR_NIVEL_PTO = { 'Confirmado': '#BA3B3B', 'Probable': '#B45309' };
+  var AYUDA_NIVEL_PTO = {
+    'Confirmado': 'El pulso de PTO cae dentro del evento: compactando con RPM alta.',
+    'Probable': 'Solo hay un pulso de PTO en los ±3 min alrededor del evento.'
+  };
+
+  function crearPildoraNivelPto(nivel) {
+    var color = COLOR_NIVEL_PTO[nivel] || T.color.muted;
+    var p = crear('span', {
+      display: 'inline-flex', alignItems: 'center', padding: '2px 8px', borderRadius: T.radius.pill,
+      fontSize: '0.72rem', fontWeight: '700', background: color + '22', color: color
+    }, nivel || 'N/D');
+    p.title = AYUDA_NIVEL_PTO[nivel] || '';
+    return p;
+  }
 
   var api = null;
   var state = null;
@@ -352,45 +381,46 @@ geotab.addin.dashboardAnalisisPTO = function () {
     return { marca: marca || 'Sin marca', ciudad: ciudad, tipologia: tipologia || 'Sin tipología asignada' };
   }
 
-  // --- Obtiene el id de la regla por nombre exacto --------------------------
-  var idReglaCache = null;
-  function obtenerIdRegla() {
-    if (idReglaCache) return Promise.resolve(idReglaCache);
+  // --- Busca las dos reglas (por ID y, de respaldo, por nombre exacto) --------
+  // La general es obligatoria; si falta la de Mercedes se sigue sin ella (se avisa en consola).
+  var reglasCache = null;
+  function obtenerReglas() {
+    if (reglasCache) return Promise.resolve(reglasCache);
     return apiCall('Get', { typeName: 'Rule' }).then(function (reglas) {
-      var objetivo = NOMBRE_REGLA_PTO.trim().toUpperCase();
-      var encontrada = null;
-      for (var i = 0; i < reglas.length; i++) {
-        if (reglas[i].id === ID_REGLA_PTO) { encontrada = reglas[i]; break; }
-      }
-      for (var j = 0; !encontrada && j < reglas.length; j++) {
-        var nombre = (reglas[j].name || '').trim().toUpperCase();
-        if (nombre === objetivo) { encontrada = reglas[j]; break; }
-      }
-      if (!encontrada) throw new Error("No se encontró la regla '" + NOMBRE_REGLA_PTO + "' (id " + ID_REGLA_PTO + ") en Geotab.");
-      idReglaCache = encontrada.id;
-      return idReglaCache;
+      var encontradas = [];
+      REGLAS_PTO.forEach(function (def) {
+        var r = reglas.filter(function (x) { return x.id === def.id; })[0] ||
+          reglas.filter(function (x) { return (x.name || '').trim().toUpperCase() === def.nombre.toUpperCase(); })[0];
+        if (r) encontradas.push({ id: r.id, idDiagRpm: def.idDiagRpm });
+        else if (def.obligatoria) throw new Error("No se encontró la regla '" + def.nombre + "' (id " + def.id + ") en Geotab.");
+        else console.warn("Análisis PTO: no se encontró la regla '" + def.nombre + "'; se sigue sin ella.");
+      });
+      reglasCache = encontradas;
+      return encontradas;
     });
   }
 
-  // --- Trae ExceptionEvent de la regla en el rango, filtra por duración mínima ---
-  function obtenerEventosCandidatos(idRegla, desdeUtc, hastaUtc) {
-    return apiCall('Get', {
-      typeName: 'ExceptionEvent',
-      search: { ruleSearch: { id: idRegla }, fromDate: desdeUtc.toISOString(), toDate: hastaUtc.toISOString() }
-    }).then(function (eventos) {
-      var candidatos = [];
-      (eventos || []).forEach(function (ev) {
-        if (!ev.activeFrom || !ev.activeTo) return;
-        var desde = new Date(ev.activeFrom);
-        var hasta = new Date(ev.activeTo);
-        var duracionSeg = (hasta - desde) / 1000;
-        if (duracionSeg < DURACION_MINIMA_SEG) return;
-        var dev = ev.device;
-        var idVeh = (dev && dev.id) ? dev.id : dev;
-        candidatos.push({ idVehiculo: idVeh, activeFrom: desde, activeTo: hasta, duracionSeg: duracionSeg });
+  // --- Trae ExceptionEvent de las reglas en el rango, filtra por duración mínima ---
+  function obtenerEventosCandidatos(reglas, desdeUtc, hastaUtc) {
+    return Promise.all(reglas.map(function (regla) {
+      return apiCall('Get', {
+        typeName: 'ExceptionEvent',
+        search: { ruleSearch: { id: regla.id }, fromDate: desdeUtc.toISOString(), toDate: hastaUtc.toISOString() }
+      }).then(function (eventos) {
+        var candidatos = [];
+        (eventos || []).forEach(function (ev) {
+          if (!ev.activeFrom || !ev.activeTo) return;
+          var desde = new Date(ev.activeFrom);
+          var hasta = new Date(ev.activeTo);
+          var duracionSeg = (hasta - desde) / 1000;
+          if (duracionSeg < DURACION_MINIMA_SEG) return;
+          var dev = ev.device;
+          var idVeh = (dev && dev.id) ? dev.id : dev;
+          candidatos.push({ idVehiculo: idVeh, activeFrom: desde, activeTo: hasta, duracionSeg: duracionSeg, idDiagRpm: regla.idDiagRpm });
+        });
+        return candidatos;
       });
-      return candidatos;
-    });
+    })).then(function (listas) { return [].concat.apply([], listas); });
   }
 
   // Ventanas de chunk seguras para el fallback anti-truncamiento de ÚLTIMO
@@ -538,9 +568,10 @@ geotab.addin.dashboardAnalisisPTO = function () {
   }
 
   // --- Confirma PTO cercano (±VENTANA_PTO_MIN) para cada candidato ----------
-  // Mismo criterio que sobreRevolucionPTO.js / telegram_alertas.py: el PTO es
-  // un pulso, no se puede exigir sostenido, solo que haya aparecido cerca.
-  function confirmarPtoCercano(candidatos) {
+  // El PTO es un pulso, no se puede exigir sostenido. Cada candidato que queda lleva nivelPto:
+  // 'Confirmado' (pulso dentro del evento) o 'Probable' (pulso solo en los ±3 min).
+  // 'diag' (opcional) recibe en diag.sinSenalPto los vehículos cuyo PTO no reporta (ver HORAS_SIN_SENAL_PTO).
+  function confirmarPtoCercano(candidatos, diag) {
     if (candidatos.length === 0) return Promise.resolve([]);
 
     var candidatosPorVehiculo = {};
@@ -560,11 +591,54 @@ geotab.addin.dashboardAnalisisPTO = function () {
           .filter(function (l) { return parseFloat(l.data) > 0; })
           .map(function (l) { return new Date(l.dateTime); });
       });
+      if (diag) {
+        Object.keys(candidatosPorVehiculo).forEach(function (idVeh) {
+          var propios = candidatosPorVehiculo[idVeh];
+          var ultimoEvento = propios.reduce(function (m, c) { return Math.max(m, c.activeFrom.getTime()); }, 0);
+          var ultimaLectura = (lecturasPorVehiculo[idVeh] || []).reduce(function (m, l) {
+            var t = new Date(l.dateTime).getTime();
+            return m === null || t > m ? t : m;
+          }, null);
+          if (ultimaLectura === null || ultimoEvento - ultimaLectura > HORAS_SIN_SENAL_PTO * 3600000) {
+            diag.sinSenalPto[idVeh] = { ultimaLectura: ultimaLectura === null ? null : new Date(ultimaLectura), eventos: propios.length };
+          }
+        });
+      }
       return candidatos.filter(function (c) {
         var desde = new Date(c.activeFrom.getTime() - VENTANA_PTO_MIN * 60000);
         var hasta = new Date(c.activeTo.getTime() + VENTANA_PTO_MIN * 60000);
         var pulsos = (pulsosPorVehiculo[c.idVehiculo] || []).filter(function (p) { return p >= desde && p <= hasta; });
-        return pulsos.length > 0;
+        if (!pulsos.length) return false;
+        var dentro = pulsos.some(function (p) { return p >= c.activeFrom && p <= c.activeTo; });
+        c.nivelPto = dentro ? NIVEL_PTO.CONFIRMADO : NIVEL_PTO.PROBABLE;
+        return true;
+      });
+    });
+  }
+
+  // --- Descarta los eventos con el testigo de regeneración DPF en 1 ----------
+  // Una regeneración sube las RPM con el vehículo quieto y no es culpa del operador. Cuenta si el testigo estaba en 1
+  // al empezar el evento (última lectura <= inicio) o si pasa a 1 durante el evento. Sin lecturas = no se descarta.
+  function descartarRegeneracion(eventos, diag) {
+    if (eventos.length === 0) return Promise.resolve([]);
+    var porVehiculo = {};
+    eventos.forEach(function (c) { (porVehiculo[c.idVehiculo] = porVehiculo[c.idVehiculo] || []).push(c); });
+    var ventanas = construirVentanasPorVehiculo(porVehiculo, VENTANA_REGEN_PREVIA_MS, Infinity, Infinity);
+    return consultarStatusDataAgrupado(ventanas, ID_DIAGNOSTICO_REGEN, VENTANA_CHUNK_PTO_MS).then(function (lecturasPorVehiculo) {
+      var serie = {};
+      Object.keys(lecturasPorVehiculo).forEach(function (idVeh) {
+        serie[idVeh] = lecturasPorVehiculo[idVeh]
+          .map(function (l) { return { t: new Date(l.dateTime).getTime(), v: parseFloat(l.data) }; })
+          .sort(function (a, b) { return a.t - b.t; });
+      });
+      return eventos.filter(function (c) {
+        var s = serie[c.idVehiculo] || [];
+        var ini = c.activeFrom.getTime(), fin = c.activeTo.getTime();
+        var previas = s.filter(function (x) { return x.t <= ini; });
+        var regenerando = (previas.length && previas[previas.length - 1].v === 1) ||
+          s.some(function (x) { return x.t > ini && x.t <= fin && x.v === 1; });
+        if (regenerando && diag) diag.descartadosRegen += 1;
+        return !regenerando;
       });
     });
   }
@@ -577,7 +651,17 @@ geotab.addin.dashboardAnalisisPTO = function () {
   // historial completo de este bug (N/D en RPM pico -> ventana truncada
   // -> fallback por evento -> cuota de API excedida -> agrupación por
   // cercanía temporal).
+  // CAMBIO (2026-11-30): cada regla usa su propio diagnóstico de RPM (alta resolución la general, estándar la de
+  // Mercedes); se consulta un diagnóstico a la vez, en serie, igual que el resto del pipeline (cuota de la API).
   function agregarPicoRpm(eventosConfirmados) {
+    var porDiag = {};
+    eventosConfirmados.forEach(function (c) { (porDiag[c.idDiagRpm] = porDiag[c.idDiagRpm] || []).push(c); });
+    return Object.keys(porDiag).reduce(function (promesa, idDiag) {
+      return promesa.then(function () { return agregarPicoRpmDeDiagnostico(porDiag[idDiag], idDiag); });
+    }, Promise.resolve()).then(function () { return eventosConfirmados; });
+  }
+
+  function agregarPicoRpmDeDiagnostico(eventosConfirmados, idDiagRpm) {
     if (eventosConfirmados.length === 0) return Promise.resolve(eventosConfirmados);
 
     var eventosPorVehiculo = {};
@@ -587,7 +671,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
     });
     var ventanasPorVehiculo = construirVentanasPorVehiculo(eventosPorVehiculo, VENTANA_RPM_SEG * 1000, VENTANA_AGRUPACION_RPM_MS, VENTANA_TOPE_RACHA_RPM_MS);
 
-    return consultarStatusDataAgrupado(ventanasPorVehiculo, ID_DIAGNOSTICO_RPM, VENTANA_CHUNK_RPM_MS).then(function (lecturasCrudasPorVehiculo) {
+    return consultarStatusDataAgrupado(ventanasPorVehiculo, idDiagRpm, VENTANA_CHUNK_RPM_MS).then(function (lecturasCrudasPorVehiculo) {
       var lecturasPorVehiculo = {};
       Object.keys(lecturasCrudasPorVehiculo).forEach(function (idVeh) {
         lecturasPorVehiculo[idVeh] = lecturasCrudasPorVehiculo[idVeh].map(function (l) {
@@ -654,16 +738,6 @@ geotab.addin.dashboardAnalisisPTO = function () {
     });
   }
 
-  // --- Filtro de marca: Mercedes (OM926) exige 1500 RPM real, ver cabecera ---
-  function filtrarPorUmbralMercedes(resultado) {
-    var filtrados = resultado.eventos.filter(function (e) {
-      var marca = (e.marca || '').toLowerCase();
-      if (marca.indexOf('mercedes') !== -1 && e.rpmPico !== null && e.rpmPico < UMBRAL_RPM_MERCEDES) return false;
-      return true;
-    });
-    return { eventos: filtrados, infoVehiculos: resultado.infoVehiculos };
-  }
-
   // --- Agregaciones ----------------------------------------------------------
   function agregarPorVehiculo(eventos) {
     var porVehiculo = {};
@@ -672,11 +746,12 @@ geotab.addin.dashboardAnalisisPTO = function () {
         porVehiculo[e.idVehiculo] = {
           idVehiculo: e.idVehiculo, claveVehiculo: e.claveVehiculo, ciudad: e.ciudad, tipologia: e.tipologia,
           marca: e.marca, referenciaMotor: e.referenciaMotor,
-          eventos: 0, duracionTotalSeg: 0, rpmPicoMax: null, ultimaFecha: e.activeFrom
+          eventos: 0, confirmados: 0, duracionTotalSeg: 0, rpmPicoMax: null, ultimaFecha: e.activeFrom
         };
       }
       var acc = porVehiculo[e.idVehiculo];
       acc.eventos += 1;
+      if (e.nivelPto === NIVEL_PTO.CONFIRMADO) acc.confirmados += 1;
       acc.duracionTotalSeg += e.duracionSeg;
       if (e.rpmPico !== null && (acc.rpmPicoMax === null || e.rpmPico > acc.rpmPicoMax)) acc.rpmPicoMax = e.rpmPico;
       if (e.activeFrom > acc.ultimaFecha) acc.ultimaFecha = e.activeFrom;
@@ -759,10 +834,13 @@ geotab.addin.dashboardAnalisisPTO = function () {
   // la flecha de tendencia ▲▼ de los KPIs) -- de todas formas la ligera
   // sobreestimación afecta igual a ambos periodos comparados, así que la
   // dirección de la tendencia sigue siendo confiable.
+  // CAMBIO (2026-11-30): el periodo anterior pasa por los mismos filtros que el actual (las dos reglas, PTO y
+  // regeneración) para que la comparación sea de igual a igual; solo se sigue omitiendo el pico de RPM.
   function obtenerTotalesPeriodo(desde, hasta) {
-    return obtenerIdRegla()
-      .then(function (idRegla) { return obtenerEventosCandidatos(idRegla, desde, hasta); })
-      .then(confirmarPtoCercano)
+    return obtenerReglas()
+      .then(function (reglas) { return obtenerEventosCandidatos(reglas, desde, hasta); })
+      .then(function (c) { return confirmarPtoCercano(c, null); })
+      .then(function (c) { return descartarRegeneracion(c, null); })
       .then(function (eventos) {
         return {
           totalEventos: eventos.length,
@@ -874,7 +952,11 @@ geotab.addin.dashboardAnalisisPTO = function () {
     var rpmPicoMax = null;
     eventos.forEach(function (e) { if (e.rpmPico !== null && (rpmPicoMax === null || e.rpmPico > rpmPicoMax)) rpmPicoMax = e.rpmPico; });
 
-    fila.appendChild(crearTarjetaKpi('📋', eventos.length, 'Eventos con PTO confirmado', periodoAnterior && crearIndicadorTendencia(eventos.length, periodoAnterior.totalEventos, true)));
+    var confirmados = eventos.filter(function (e) { return e.nivelPto === NIVEL_PTO.CONFIRMADO; }).length;
+    fila.appendChild(crearTarjetaKpi('📋', eventos.length, 'Eventos con PTO', periodoAnterior && crearIndicadorTendencia(eventos.length, periodoAnterior.totalEventos, true)));
+    var kpiConfirmados = crearTarjetaKpi('🎯', confirmados + ' / ' + (eventos.length - confirmados), 'Confirmados / probables');
+    kpiConfirmados.title = AYUDA_NIVEL_PTO.Confirmado + ' Probable: ' + AYUDA_NIVEL_PTO.Probable.toLowerCase();
+    fila.appendChild(kpiConfirmados);
     fila.appendChild(crearTarjetaKpi('🚚', vehiculosOrdenados.length, 'Vehículos afectados', periodoAnterior && crearIndicadorTendencia(vehiculosOrdenados.length, periodoAnterior.vehiculosAfectados, true)));
     fila.appendChild(crearTarjetaKpi('⚡', rpmPicoMax !== null ? rpmPicoMax.toFixed(0) : 'N/D', 'RPM pico máximo'));
     fila.appendChild(crearTarjetaKpi('⏱️', formatearDuracionTotal(duracionTotalSeg), 'Tiempo total en sobre-revolución'));
@@ -899,6 +981,24 @@ geotab.addin.dashboardAnalisisPTO = function () {
         fontSize: '0.72rem', color: T.color.muted, marginBottom: '16px'
       }, '⏳ Calculando comparación con el periodo anterior…'));
     }
+  }
+
+  // --- Render: avisos de calidad del dato (2026-11-30) ----------------------
+  // Lo que el tablero NO puede medir se dice, en vez de mostrar al vehículo como "sin eventos".
+  function construirAvisosDato(contenedor) {
+    var d = datosCache.diagnosticoPto;
+    if (!d || (!d.sinSenal.length && !d.descartadosRegen)) return;
+    var panel = crearPanel({ padding: '12px 16px', marginBottom: '16px', borderLeft: '4px solid ' + T.color.medioTexto, display: 'flex', flexDirection: 'column', gap: '6px' });
+    d.sinSenal.forEach(function (s) {
+      var cuando = s.ultimaLectura ? 'última lectura de PTO el ' + s.ultimaLectura.toLocaleString('es-CO', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'sin ninguna lectura de PTO';
+      panel.appendChild(crear('div', { fontSize: '0.84rem', color: T.color.medioTexto, fontWeight: '600' },
+        '⚠️ ' + s.claveVehiculo + ': ' + cuando + '. Sus ' + s.eventos + ' evento(s) de RPM alta no se pueden confirmar ni descartar.'));
+    });
+    if (d.descartadosRegen) {
+      panel.appendChild(crear('div', { fontSize: '0.84rem', color: T.color.body },
+        '♻️ ' + d.descartadosRegen + ' evento(s) con PTO descartado(s) porque el DPF estaba regenerando (RPM alta que no es del operador).'));
+    }
+    contenedor.appendChild(panel);
   }
 
   // --- Render: leyenda de criticidad y estado vacío -------------------------
@@ -1114,7 +1214,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
     }
 
     var tabla = crear('table', { width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' });
-    var encabezados = ['#', 'Vehículo', 'Ciudad', 'Marca', 'Criticidad', 'Eventos', 'RPM pico máx', 'Tiempo total', 'Última fecha'];
+    var encabezados = ['#', 'Vehículo', 'Ciudad', 'Marca', 'Criticidad', 'Eventos', 'Confirmados', 'RPM pico máx', 'Tiempo total', 'Última fecha'];
     var filaEnc = crear('tr');
     encabezados.forEach(function (h) {
       filaEnc.appendChild(crear('th', { textAlign: 'left', padding: '6px 8px', borderBottom: '2px solid ' + T.color.border, color: T.color.textoGris, fontSize: '0.72rem', textTransform: 'uppercase' }, h));
@@ -1143,6 +1243,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
       celdaCrit.appendChild(crearPildoraCriticidad(v));
       fila.appendChild(celdaCrit);
       fila.appendChild(crear('td', { padding: '6px 8px', color: T.color.ink, fontWeight: '700' }, String(v.eventos)));
+      fila.appendChild(crear('td', { padding: '6px 8px', color: COLOR_NIVEL_PTO.Confirmado, fontWeight: '700' }, String(v.confirmados)));
       fila.appendChild(crear('td', { padding: '6px 8px', color: T.color.body }, v.rpmPicoMax !== null ? v.rpmPicoMax.toFixed(0) : 'N/D'));
       fila.appendChild(crear('td', { padding: '6px 8px', color: T.color.body }, formatearDuracionTotal(v.duracionTotalSeg)));
       fila.appendChild(crear('td', { padding: '6px 8px', color: T.color.muted }, v.ultimaFecha.toLocaleString('es-CO', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })));
@@ -1195,11 +1296,11 @@ geotab.addin.dashboardAnalisisPTO = function () {
     var top = propios.slice(0, TOP_HISTORIAL);
     panel.appendChild(crear('div', {
       color: T.color.textoGris, fontSize: '0.76rem', marginBottom: '10px'
-    }, propios.length + ' evento(s) con PTO confirmado' + (propios.length > TOP_HISTORIAL ? ' (mostrando los ' + TOP_HISTORIAL + ' más recientes)' : '') + '.'));
+    }, propios.length + ' evento(s) con PTO' + (propios.length > TOP_HISTORIAL ? ' (mostrando los ' + TOP_HISTORIAL + ' más recientes)' : '') + '.'));
 
     var tabla = crear('table', { width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' });
     var filaEnc = crear('tr');
-    ['#', 'Fecha y hora', 'Duración', 'RPM pico'].forEach(function (h) {
+    ['#', 'Fecha y hora', 'Duración', 'RPM pico', 'PTO'].forEach(function (h) {
       filaEnc.appendChild(crear('th', { textAlign: 'left', padding: '6px 8px', borderBottom: '2px solid ' + T.color.border, color: T.color.textoGris, fontSize: '0.72rem', textTransform: 'uppercase' }, h));
     });
     tabla.appendChild(filaEnc);
@@ -1211,14 +1312,14 @@ geotab.addin.dashboardAnalisisPTO = function () {
       fila.appendChild(crear('td', { padding: '6px 8px', color: T.color.body }, formatearDuracionTotal(e.duracionSeg)));
       var celdaRpm = crear('td', { padding: '6px 8px' });
       if (e.rpmPico !== null) {
-        var esAlto = e.rpmPico >= UMBRAL_RPM_MERCEDES;
-        celdaRpm.appendChild(crear('span', {
-          fontWeight: '700', color: esAlto ? CRITICIDAD.CRITICO.color : T.color.body
-        }, e.rpmPico.toFixed(0)));
+        celdaRpm.appendChild(crear('span', { fontWeight: '700', color: T.color.ink }, e.rpmPico.toFixed(0)));
       } else {
         celdaRpm.appendChild(crear('span', { color: T.color.muted }, 'N/D'));
       }
       fila.appendChild(celdaRpm);
+      var celdaNivel = crear('td', { padding: '6px 8px' });
+      celdaNivel.appendChild(crearPildoraNivelPto(e.nivelPto));
+      fila.appendChild(celdaNivel);
       tabla.appendChild(fila);
     });
 
@@ -1350,10 +1451,38 @@ geotab.addin.dashboardAnalisisPTO = function () {
         chipsPorNivel[clave].style.background = activo ? c.color : '#FFFFFF';
         chipsPorNivel[clave].style.color = activo ? '#FFFFFF' : c.color;
       });
+      var nivelesActivos = CF.nivel || [];
+      Object.keys(chipsPorNivelPto).forEach(function (nivel) {
+        var activo = !nivelesActivos.length || nivelesActivos.indexOf(nivel) !== -1;
+        chipsPorNivelPto[nivel].style.background = activo ? COLOR_NIVEL_PTO[nivel] : '#FFFFFF';
+        chipsPorNivelPto[nivel].style.color = activo ? '#FFFFFF' : COLOR_NIVEL_PTO[nivel];
+      });
     }
-    actualizarEstiloChips();
     envCriticidad.appendChild(filaChips);
     panel.appendChild(envCriticidad);
+
+    // Nivel de PTO (2026-11-30): Confirmado / Probable, mismo cfToggle que la criticidad.
+    var envNivel = crear('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
+    envNivel.appendChild(crear('label', { fontSize: '0.72rem', color: T.color.textoGris, fontWeight: '700', textTransform: 'uppercase' }, 'PTO'));
+    var filaChipsNivel = crear('div', { display: 'flex', gap: '6px', flexWrap: 'wrap' });
+    var chipsPorNivelPto = {};
+    [NIVEL_PTO.CONFIRMADO, NIVEL_PTO.PROBABLE].forEach(function (nivel) {
+      var color = COLOR_NIVEL_PTO[nivel];
+      var chip = crear('button', {
+        padding: '6px 12px', borderRadius: T.radius.pill, border: '1px solid ' + color,
+        background: color, color: '#FFFFFF', fontSize: '0.76rem', fontWeight: '700', cursor: 'pointer'
+      }, nivel);
+      chip.title = AYUDA_NIVEL_PTO[nivel];
+      chip.addEventListener('click', function () {
+        cfToggle('nivel', nivel);
+        actualizarEstiloChips();
+      });
+      chipsPorNivelPto[nivel] = chip;
+      filaChipsNivel.appendChild(chip);
+    });
+    envNivel.appendChild(filaChipsNivel);
+    panel.appendChild(envNivel);
+    actualizarEstiloChips();
 
     var botonLimpiar = crear('button', {
       padding: '8px 14px', borderRadius: T.radius.sm, border: '1px solid ' + T.color.borderStrong,
@@ -1555,6 +1684,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
     construirBannerCf(contenedor);
     construirResumenNarrativo(contenedor, eventos, vehiculosOrdenados, periodoAnterior);
     construirKpis(contenedor, eventos, vehiculosOrdenados, periodoAnterior);
+    construirAvisosDato(contenedor);
     construirSeccionGraficos(contenedor, vehiculosParaGraficoTop, serieTemporal);
     // CAMBIO (2026-09-23): panel de historial evento-por-evento, solo
     // visible cuando hay EXACTAMENTE un vehículo en CF.vehiculo (fila de la
@@ -1588,8 +1718,8 @@ geotab.addin.dashboardAnalisisPTO = function () {
   // datos, para seguir mostrando su panorama completo con la selección
   // resaltada -- ver eventosParaDimension más abajo.
   var CF = {};
-  var CF_LABELS = { ciudad: 'Ciudad', vehiculo: 'Vehículo', criticidad: 'Criticidad', dia: 'Fecha' };
-  var CF_ORDEN = ['ciudad', 'vehiculo', 'criticidad', 'dia'];
+  var CF_LABELS = { ciudad: 'Ciudad', vehiculo: 'Vehículo', criticidad: 'Criticidad', dia: 'Fecha', nivel: 'PTO' };
+  var CF_ORDEN = ['ciudad', 'vehiculo', 'criticidad', 'nivel', 'dia'];
 
   function cfToggle(clave, valor) {
     var arr = CF[clave] || [];
@@ -1624,6 +1754,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
     if (!valores || !valores.length) return true;
     if (clave === 'ciudad') return valores.indexOf(e.ciudad) !== -1;
     if (clave === 'vehiculo') return valores.indexOf(e.idVehiculo) !== -1;
+    if (clave === 'nivel') return valores.indexOf(e.nivelPto) !== -1;
     if (clave === 'dia') {
       var porSemana = resolverPorSemana(datosCache.desde, datosCache.hasta);
       return valores.indexOf(resolverClaveBalde(e.activeFrom, porSemana)) !== -1;
@@ -1668,6 +1799,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
       return eventosCiudad.filter(function (e) {
         if (idsCriticidadOk && !idsCriticidadOk[e.idVehiculo]) return false;
         if (excluirClave !== 'vehiculo' && !eventoPasaClave(e, 'vehiculo')) return false;
+        if (!eventoPasaClave(e, 'nivel')) return false;
         if (excluirClave !== 'dia' && !eventoPasaClave(e, 'dia')) return false;
         return true;
       });
@@ -1717,16 +1849,30 @@ geotab.addin.dashboardAnalisisPTO = function () {
     var desdeAnterior = new Date(desde.getTime() - duracionMs);
     var hastaAnterior = new Date(desde.getTime());
 
-    obtenerIdRegla()
-      .then(function (idRegla) { return obtenerEventosCandidatos(idRegla, desde, hasta); })
-      .then(confirmarPtoCercano)
+    var diag = { sinSenalPto: {}, descartadosRegen: 0 };
+    var resultadoPrincipal = null;
+    obtenerReglas()
+      .then(function (reglas) { return obtenerEventosCandidatos(reglas, desde, hasta); })
+      .then(function (c) { return confirmarPtoCercano(c, diag); })
+      .then(function (c) { return descartarRegeneracion(c, diag); })
       .then(agregarPicoRpm)
       .then(resolverVehiculos)
-      .then(filtrarPorUmbralMercedes)
       .then(function (resultado) {
+        resultadoPrincipal = resultado;
+        return obtenerInfoVehiculos(Object.keys(diag.sinSenalPto));
+      })
+      .then(function (infoSinSenal) {
+        var resultado = resultadoPrincipal;
         datosCache = {
           eventos: resultado.eventos, infoVehiculos: resultado.infoVehiculos, desde: desde, hasta: hasta,
-          periodoAnterior: null, periodoAnteriorCargando: true
+          periodoAnterior: null, periodoAnteriorCargando: true,
+          diagnosticoPto: {
+            descartadosRegen: diag.descartadosRegen,
+            sinSenal: Object.keys(diag.sinSenalPto).map(function (idVeh) {
+              var s = diag.sinSenalPto[idVeh];
+              return { claveVehiculo: infoSinSenal[idVeh] ? infoSinSenal[idVeh].claveVehiculo : idVeh, ultimaLectura: s.ultimaLectura, eventos: s.eventos };
+            }).sort(function (a, b) { return b.eventos - a.eventos; })
+          }
         };
         ciudadesDisponiblesCache = Array.from(new Set(resultado.eventos.map(function (e) { return e.ciudad; }))).sort();
         if (barraFiltrosRefs) {

@@ -140,16 +140,17 @@ geotab.addin.seguimientoVelocidad = function () {
         if (!(dev.groups || []).some(function (g) { return dentroDeRaiz(idDe(g)); })) return;
         var hasta = dev.activeTo ? Date.parse(dev.activeTo) : NaN;
         if (!isNaN(hasta) && hasta < ahora) return;                       // dado de baja
-        var ciudad = null;
+        var ciudad = null, ancestros = {};   // ancestros: para el filtro "Grupos" de MyGeotab (enFiltroGrupos en ui.js)
         (dev.groups || []).forEach(function (g) {
           var gid = idDe(g);
           for (var d = 0; gid && d < 30; d++) {
+            ancestros[gid] = true;
             var nombre = ((porId[gid] && porId[gid].name) || '').trim();
             if (!ciudad && raizHijos[gid] && GRUPOS_RAIZ_NO_CIUDAD.indexOf(nombre.toLowerCase()) === -1) ciudad = nombre;
             gid = padre[gid];
           }
         });
-        vehiculos.push({ id: dev.id, nombre: dev.name || dev.id, ciudad: NOMBRE_CIUDAD[ciudad] || ciudad || 'Sin ciudad' });
+        vehiculos.push({ id: dev.id, nombre: dev.name || dev.id, ciudad: NOMBRE_CIUDAD[ciudad] || ciudad || 'Sin ciudad', ancestros: ancestros });
       });
       vehiculos.sort(function (a, b) { return a.nombre < b.nombre ? -1 : a.nombre > b.nombre ? 1 : 0; });
       return vehiculos;
@@ -435,6 +436,176 @@ geotab.addin.seguimientoVelocidad = function () {
     return ok;
   }
 
+  // --- Filtro "Grupos" de MyGeotab (barra negra de arriba) --------------------------------
+  // 2026-12-01: el usuario pidió que los add-ins lo respeten. Un vehículo entra si alguno de sus grupos, o un ancestro,
+  // está entre los elegidos; "todos los grupos" (GroupCompanyId) = sin filtro. Se lee en cada uso, así que el siguiente
+  // refresco ya toma un cambio de filtro. ancestros = { idGrupo: true } con los grupos del vehículo y sus padres.
+  function gruposFiltroGeotab() {
+    var f = null;
+    try { f = state && typeof state.getGroupFilter === 'function' ? state.getGroupFilter() : null; } catch (e) { f = null; }
+    var ids = (f || []).map(function (g) { return (g && g.id) ? g.id : g; });
+    return !ids.length || ids.indexOf('GroupCompanyId') !== -1 ? null : ids;
+  }
+  function enFiltroGrupos(ancestros) {
+    var ids = gruposFiltroGeotab();
+    if (!ids || !ancestros) return true;
+    return ids.some(function (id) { return ancestros[id]; });
+  }
+
+  // --- Voz de las alarmas (2026-11-30: el usuario eligió Salomé, Colombia) -------------------
+  // Voz del navegador: en Edge existe "Microsoft Salomé Online (Natural)"; si no está, otra voz en español; sin voces,
+  // queda solo el pitido. Se puede silenciar con el botón 🔊 (se recuerda por navegador, igual para todos los add-ins).
+  // --- Pantalla encendida (2026-12-02, pedido del usuario: "que la pantalla no se apague en 5 minutos") -----------
+  // Screen Wake Lock del navegador: con el add-in abierto y visible el equipo no apaga ni bloquea la pantalla por
+  // inactividad. El navegador lo suelta solo al ocultar la pestaña o minimizar: se vuelve a pedir al volver.
+  // Sin soporte o sin permiso no hace nada (queda el aviso en la consola).
+  var bloqueoPantalla = null, pidiendoBloqueo = false, quiereBloqueo = false;
+  function pedirBloqueoPantalla() {
+    if (!quiereBloqueo || bloqueoPantalla || pidiendoBloqueo || document.visibilityState !== 'visible' || !navigator.wakeLock) return;
+    pidiendoBloqueo = true;
+    navigator.wakeLock.request('screen').then(function (b) {
+      pidiendoBloqueo = false;
+      bloqueoPantalla = b;
+      b.addEventListener('release', function () { bloqueoPantalla = null; });
+      if (!quiereBloqueo) b.release();   // salieron del add-in mientras se pedía
+    }, function (e) {
+      pidiendoBloqueo = false;
+      console.warn('No se pudo mantener la pantalla encendida:', e && e.message);
+    });
+  }
+  function mantenerPantallaEncendida(activo) {
+    quiereBloqueo = activo;
+    if (activo) {
+      pedirBloqueoPantalla();
+      return;
+    }
+    if (bloqueoPantalla) bloqueoPantalla.release();
+  }
+  document.addEventListener('visibilitychange', pedirBloqueoPantalla);
+
+  var CLAVE_VOZ = 'addinsPromo.vozActiva';
+  var vozActiva = true;
+  try { vozActiva = localStorage.getItem(CLAVE_VOZ) !== '0'; } catch (e) { /* sin localStorage: activa */ }
+
+  // El navegador carga las voces tarde: el primer getVoices() suele venir vacío y la primera alerta salía con la voz
+  // robótica por defecto de Windows. Pedirlas al cargar el add-in las deja listas.
+  try { if (window.speechSynthesis) speechSynthesis.getVoices(); } catch (e) { /* sin voz */ }
+
+  // Salomé; si no, otra voz natural/en línea (Edge "Natural", Chrome "Google"); las de escritorio (Sabina, Helena) al final.
+  function elegirVoz() {
+    var es = speechSynthesis.getVoices().filter(function (v) { return /^es/i.test(v.lang); });
+    function primera(re, campo) { return es.filter(function (v) { return re.test(v[campo]); })[0]; }
+    return primera(/Salom/i, 'name') || primera(/Natural|Online/i, 'name') || primera(/Google/i, 'name') ||
+      primera(/es-CO/i, 'lang') || es[0] || null;
+  }
+
+  // Voz Dora del muro (2026-12-01): frases completas grabadas en vozDora.js (herramientas/grabar_voz_dora.py), que
+  // viaja en el zip del add-in. Lo que no esté grabado (p. ej. un móvil nuevo) lo dice la voz del navegador.
+  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar corta la cola en curso
+
+  function decirConNavegador(texto, seguir) {
+    try {
+      if (!window.speechSynthesis) return seguir();
+      var voz = elegirVoz(), u = new SpeechSynthesisUtterance(texto);
+      u.lang = voz ? voz.lang : 'es-CO';
+      if (voz) u.voice = voz;
+      u.onend = seguir; u.onerror = seguir;
+      speechSynthesis.speak(u);
+    } catch (e) { seguir(); }
+  }
+
+  function decirUna(item, seguir) {
+    var mp3 = window.VOZ_DORA && window.VOZ_DORA[item.clave];
+    if (!mp3) return decirConNavegador(item.texto, seguir);
+    var listo = false;
+    function fin() { if (!listo) { listo = true; seguir(); } }
+    function respaldo() { if (!listo) { listo = true; decirConNavegador(item.texto, seguir); } }
+    try {
+      audioDora = new Audio('data:audio/mpeg;base64,' + mp3);
+      audioDora.onended = fin; audioDora.onerror = respaldo;
+      var p = audioDora.play();
+      if (p && p.catch) p.catch(respaldo);
+    } catch (e) { respaldo(); }
+  }
+
+  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido).
+  function hablar(items, retrasoMs) {
+    if (!vozActiva || !items || !items.length) return;
+    var turno = ++turnoVoz;
+    setTimeout(function () {
+      (function siguiente(i) {
+        if (i >= items.length || turno !== turnoVoz || !vozActiva) return;
+        decirUna(items[i], function () { setTimeout(function () { siguiente(i + 1); }, 150); });
+      })(0);
+    }, retrasoMs || 0);
+  }
+
+  function callarVoz() {
+    turnoVoz++;
+    try { if (audioDora) audioDora.pause(); } catch (e) { /* nada que parar */ }
+    try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* sin voz */ }
+  }
+
+  // El navegador no deja hablar hasta que hay un clic dentro del add-in: llamar esto desde ese clic.
+  function prepararVoz() {
+    try {
+      if (!window.speechSynthesis) return;
+      var u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      speechSynthesis.speak(u);
+    } catch (e) { /* sin voz */ }
+  }
+
+  // "1149-LSX408" -> "Móvil once cuarenta y nueve": sin la placa y por pares, como por radio (2026-12-01, pedido del
+  // usuario: "mil ciento cuarenta y nueve" sonaba feo). Va en palabras para que la voz no lo lea como un número.
+  var UNIDADES = ['cero', 'uno', 'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez', 'once', 'doce', 'trece',
+    'catorce', 'quince', 'dieciséis', 'diecisiete', 'dieciocho', 'diecinueve', 'veinte', 'veintiuno', 'veintidós', 'veintitrés',
+    'veinticuatro', 'veinticinco', 'veintiséis', 'veintisiete', 'veintiocho', 'veintinueve'];
+  var DECENAS = { 3: 'treinta', 4: 'cuarenta', 5: 'cincuenta', 6: 'sesenta', 7: 'setenta', 8: 'ochenta', 9: 'noventa' };
+  function parHablado(p) {   // "08" -> "cero ocho", "49" -> "cuarenta y nueve"
+    if (p.charAt(0) === '0') return 'cero ' + UNIDADES[Number(p.charAt(1))];
+    var x = Number(p);
+    return x < 30 ? UNIDADES[x] : DECENAS[Math.floor(x / 10)] + (x % 10 ? ' y ' + UNIDADES[x % 10] : '');
+  }
+  function movilHablado(nombre) {
+    var m = String(nombre).split(/[-\s]/)[0];
+    return 'Móvil ' + (/^\d{4}$/.test(m) ? parHablado(m.slice(0, 2)) + ' ' + parHablado(m.slice(2)) : m);   // otros largos: tal cual
+  }
+
+  // Clave del móvil en el banco de Dora: igual que clave_movil en grabar_voz_dora.py ("1094-LSX408" -> "1094").
+  function claveMovil(nombre) { return String(nombre).trim().split(/[-\s]/)[0].toUpperCase(); }
+
+  // Frases a decir: hasta 3 alertas y un resumen del resto. Cada alerta es { texto, clave } o una lista de ellas
+  // (varias oraciones, p. ej. móvil + velocidad), que cuenta como una sola.
+  function frasesParaDecir(items) {
+    var r = [].concat.apply([], items.slice(0, 3));
+    var resto = items.length - 3;
+    if (resto > 0) r.push({ texto: resto === 1 ? 'Y una alerta más.' : 'Y ' + resto + ' alertas más.', clave: 'mas|' + resto });
+    return r;
+  }
+
+  function crearBotonVoz(estilos) {
+    var b = crear('button', estilos);
+    b.type = 'button';
+    function pintarBoton() {
+      b.textContent = vozActiva ? '🔊' : '🔇';
+      var voz = null, grabadas = window.VOZ_DORA ? Object.keys(window.VOZ_DORA).length : 0;
+      try { voz = window.speechSynthesis && elegirVoz(); } catch (e) { /* sin voz */ }
+      b.title = (vozActiva ? 'Voz activada: clic para silenciarla' : 'Voz silenciada: clic para activarla') +
+        (grabadas ? '\nVoz: Dora (' + grabadas + ' frases grabadas)' : '') +
+        '\nRespaldo: ' + (voz ? voz.name : 'ninguna voz en español');
+    }
+    b.addEventListener('mouseenter', pintarBoton);   // al pasar el mouse se ve qué voz está usando este navegador
+    b.addEventListener('click', function () {
+      vozActiva = !vozActiva;
+      try { localStorage.setItem(CLAVE_VOZ, vozActiva ? '1' : '0'); } catch (e) { /* sigue en memoria */ }
+      if (!vozActiva) callarVoz();
+      pintarBoton();
+    });
+    pintarBoton();
+    return b;
+  }
+
   // ============================================================================
   // PANTALLA: Seguimiento de Velocidad (en vivo, con alarma en pantalla), tema oscuro
   //
@@ -456,12 +627,15 @@ geotab.addin.seguimientoVelocidad = function () {
   var REDUCIR_MOVIMIENTO = false;
   try { REDUCIR_MOVIMIENTO = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { /* sin matchMedia */ }
 
-  // Tema oscuro (el mismo de Seguimiento de Regeneraciones y Alertas por Severidad)
+  // Azul marino del diseño de Seguimiento de Temperatura v1.9 (el usuario lo eligió como estándar el 2026-12-02)
   var D = {
-    bg: '#131722', panel: '#1E222D', panelSoft: '#262B36', plegable: '#2A3448', border: '#374151', borde2: '#2A2E39',
+    bg: '#0D1526', panel: '#152036', panelSoft: '#1C2A44', plegable: '#1C2A44', border: '#2A3A57', borde2: '#22304A',
     text: '#F1F5F9', textSoft: '#CBD5E1', muted: '#94A3B8', faint: '#64748B',
-    verde: '#00D084', rojo: '#FF4D4F', naranja: '#FB923C', amarillo: '#FACC15'
+    verde: '#00D084', rojo: '#FF4D4F', rojoTxt: '#FF8587', naranja: '#FB923C', amarillo: '#FACC15', azul: '#4EA8FF'
   };
+  // Tono de cada tarjeta KPI: [r,g,b] para el degradado, el borde y el brillo
+  var TONO = { verde: [0, 208, 132], gris: [148, 163, 184], azul: [78, 168, 255], rojo: [255, 77, 79], amarillo: [250, 204, 21] };
+  function rgba(t, a) { return 'rgba(' + TONO[t].join(',') + ',' + a + ')'; }
   var ORDEN_ESTADO = { ALARMA: 0, SOBRE: 1, NORMAL: 2, DETENIDO: 3, SIN_SENAL: 4 };
   var COLOR_SEV = { 1: D.amarillo, 2: D.naranja, 3: D.rojo };          // borde, velocidad y zona del medidor
   var RELLENO_SEV = { 1: '#A16207', 2: '#C2570C', 3: '#B3262B' };      // píldora rellena (texto blanco, contraste suficiente)
@@ -469,6 +643,7 @@ geotab.addin.seguimientoVelocidad = function () {
 
   var ICONOS = {
     reloj: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    actualizar: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
     campana: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
     campanaOff: '<path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/>',
     pin: '<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>',
@@ -521,18 +696,21 @@ geotab.addin.seguimientoVelocidad = function () {
     try {
       [0, 0.28, 0.56].forEach(function (d) {
         var o = audioCtx.createOscillator(), g = audioCtx.createGain();
-        o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.15;
+        o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.05;   // pitido a un tercio (2026-12-02): que la voz de Dora se oiga por encima
         o.connect(g); g.connect(audioCtx.destination);
         o.start(audioCtx.currentTime + d); o.stop(audioCtx.currentTime + d + 0.18);
       });
     } catch (e) { /* sin audio: la alarma sigue visible */ }
   }
 
+  // Cuadro con icono (como la campana de Temperatura); el texto va en el título y en aria-label
   function pintarBotonSonido() {
     var b = vaciar(elementos.botonSonido);
-    b.appendChild(crear('span', {}, sonidoActivo ? 'Sonido activado (clic para silenciar)' : 'Sonido apagado (clic para activar)'));
-    b.appendChild(crearIcono(sonidoActivo ? 'campana' : 'campanaOff', '17px', sonidoActivo ? D.verde : D.amarillo));
-    b.style.background = sonidoActivo ? 'rgba(0,208,132,0.14)' : 'transparent';
+    b.title = sonidoActivo ? 'Sonido activado (clic para silenciar)' : 'Sonido apagado (clic para activar)';
+    b.setAttribute('aria-label', b.title);
+    b.appendChild(crearIcono(sonidoActivo ? 'campana' : 'campanaOff', '22px', sonidoActivo ? D.verde : D.amarillo));
+    b.style.background = sonidoActivo ? 'rgba(0,208,132,0.14)' : D.panel;
+    b.style.borderColor = sonidoActivo ? 'rgba(0,208,132,0.55)' : 'rgba(250,204,21,0.55)';
   }
 
   function alternarSonido() {
@@ -542,6 +720,8 @@ geotab.addin.seguimientoVelocidad = function () {
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
         if (audioCtx.state === 'suspended') audioCtx.resume();
         sonidoActivo = true;
+        alarmados = {};                   // al activar, el próximo refresco anuncia lo que YA está en alarma (antes callaba)
+        prepararVoz();                  // este clic también habilita la voz del navegador
         pitar();                          // prueba: si no se oye, el navegador o el equipo lo están bloqueando
       } catch (e) { sonidoActivo = false; }
     }
@@ -550,15 +730,21 @@ geotab.addin.seguimientoVelocidad = function () {
 
   // Suena solo cuando un vehículo ENTRA en alarma (o sube de severidad), no en cada refresco.
   function revisarSonido(filas) {
-    var ahora = {}, nuevo = false;
+    var ahora = {}, dichos = [];
     filas.forEach(function (f) {
       if (f.ev.estado !== 'ALARMA') return;
       var nivel = f.ev.severidad.nivel;
       ahora[f.v.id] = nivel;
-      if ((alarmados[f.v.id] || 0) < nivel && nivel >= nivelSonar) nuevo = true;
+      // se vigila toda la flota, pero solo suena la ciudad elegida (2026-12-01, pedido del usuario)
+      if ((alarmados[f.v.id] || 0) < nivel && nivel >= nivelSonar && (!filtros.ciudad || f.v.ciudad === filtros.ciudad) && enFiltroGrupos(f.v.ancestros))
+        // misma frase que graba herramientas/grabar_voz_dora.py (frases_velocidad): la clave elige el audio de Dora
+        // y una segunda oración con la velocidad de ahora (el número grande de la tarjeta)
+        dichos.push([{ texto: movilHablado(f.v.nombre) + ', exceso de velocidad, severidad ' + NOMBRE_SEVERIDAD[nivel].toLowerCase() + '.',
+          clave: claveMovil(f.v.nombre) + '|' + nivel },
+          { texto: 'Va a ' + Math.round(f.ev.velocidad) + ' kilómetros por hora.', clave: 'kmh|' + Math.round(f.ev.velocidad) }]);
     });
     alarmados = ahora;
-    if (nuevo) pitar();
+    if (dichos.length && sonidoActivo) { pitar(); hablar(frasesParaDecir(dichos), 1000); }   // la voz después de los 3 pitidos (~0,75 s)
   }
 
   // --- Medidor: la escala dibuja los criterios de la regla ------------------------------
@@ -776,7 +962,7 @@ geotab.addin.seguimientoVelocidad = function () {
     var cab = crear('tr');
     ['Vehículo', 'Ciudad o grupo', 'Velocidad', 'Última lectura', 'Acciones'].forEach(function (t, i) {
       cab.appendChild(crear('th', { padding: '12px 18px', textAlign: i === 4 ? 'right' : 'left', fontSize: '0.75rem', fontWeight: '700', color: D.muted,
-        textTransform: 'uppercase', letterSpacing: '0.04em', background: 'rgba(0,0,0,0.18)', whiteSpace: 'nowrap' }, t));
+        textTransform: 'uppercase', letterSpacing: '0.04em', background: D.panelSoft, borderBottom: '1px solid ' + D.border, whiteSpace: 'nowrap' }, t));
     });
     var thead = crear('thead'); thead.appendChild(cab); tabla.appendChild(thead);
     var cuerpo = crear('tbody');
@@ -786,7 +972,7 @@ geotab.addin.seguimientoVelocidad = function () {
       tr.addEventListener('mouseleave', function () { tr.style.background = 'transparent'; });
       var enMovimiento = f.ev.estado === 'NORMAL';
       var celdas = [
-        crear('span', { color: D.text, fontWeight: '600', whiteSpace: 'nowrap' }, f.v.nombre), f.v.ciudad,
+        crear('span', { color: D.azul, fontWeight: '700', whiteSpace: 'nowrap' }, f.v.nombre), f.v.ciudad,
         numeroTabular(crear('span', { color: enMovimiento ? D.verde : D.textSoft, fontWeight: enMovimiento ? '700' : '400', whiteSpace: 'nowrap' },
           f.ev.velocidad === null ? '—' : fmtKmh(f.ev.velocidad) + ' km/h')),
         crear('span', { color: D.muted, whiteSpace: 'nowrap' }, haceTexto(f.ev.t)),
@@ -800,14 +986,14 @@ geotab.addin.seguimientoVelocidad = function () {
       cuerpo.appendChild(tr);
     });
     tabla.appendChild(cuerpo);
-    var marco = crear('div', { margin: '0 16px 16px', border: '1px solid ' + D.border, borderRadius: '10px', overflowX: 'auto', background: D.panel });
+    var marco = crear('div', { margin: '0 16px 16px', border: '1px solid ' + D.border, borderRadius: '10px', overflowX: 'auto', background: D.panel, boxShadow: '0 4px 18px rgba(0,0,0,0.25)' });
     marco.appendChild(tabla);
     return marco;
   }
 
   function plegable(clave, titulo, filas, icono) {
     var d = document.createElement('details');
-    aplicarEstilo(d, { background: D.plegable, borderRadius: '10px', overflow: 'hidden' });
+    aplicarEstilo(d, { background: D.plegable, border: '1px solid ' + D.border, borderRadius: '10px', overflow: 'hidden', boxShadow: '0 2px 10px rgba(0,0,0,0.25)' });
     var resumen = crear('summary', { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 18px', cursor: 'pointer', fontWeight: '700', fontSize: '1rem', color: D.text, listStyle: 'none' });
     var izq = crear('span', { display: 'inline-flex', alignItems: 'center', gap: '12px' });
     izq.appendChild(crearIcono(icono, '22px', D.muted));
@@ -832,12 +1018,48 @@ geotab.addin.seguimientoVelocidad = function () {
     cont.appendChild(plegable('quietos', 'Sin movimiento o sin señal', filas.filter(function (f) { return f.ev.estado === 'DETENIDO' || f.ev.estado === 'SIN_SENAL'; }), 'sinSenal'));
   }
 
+  function kpi(valor, etiqueta, tono, icono, colorValor) {
+    var c = crear('div', {
+      flex: '1 1 190px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+      background: 'linear-gradient(135deg, ' + rgba(tono, 0.24) + ' 0%, ' + rgba(tono, 0.05) + ' 100%), ' + D.panel,
+      border: '1px solid ' + rgba(tono, 0.55), borderRadius: '10px', padding: '14px 16px',
+      boxShadow: '0 0 16px ' + rgba(tono, 0.12) + ', inset 0 1px 0 rgba(255,255,255,0.04)'
+    });
+    var izq = crear('div', { minWidth: '0' });
+    izq.appendChild(crear('div', { fontSize: '0.72rem', fontWeight: '600', color: D.textSoft, textTransform: 'uppercase', letterSpacing: '0.04em' }, etiqueta));
+    izq.appendChild(numeroTabular(crear('div', { fontSize: '1.7rem', fontWeight: '800', color: colorValor || '#FFFFFF', marginTop: '4px', whiteSpace: 'nowrap' }, valor)));
+    c.appendChild(izq);
+    var caja = crear('div', {
+      flex: 'none', width: '44px', height: '44px', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center',
+      background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', boxShadow: '0 2px 8px rgba(0,0,0,0.3)'
+    });
+    caja.appendChild(crearIcono(icono, '24px', tono === 'gris' ? '#E2E8F0' : 'rgb(' + TONO[tono].join(',') + ')'));
+    c.appendChild(caja);
+    return c;
+  }
+
+  function pintarKpis(filas) {
+    var cont = vaciar(elementos.kpis);
+    function cuantos(estados) { return filas.filter(function (f) { return estados.indexOf(f.ev.estado) !== -1; }).length; }
+    var nAlarma = cuantos(['ALARMA']), nSobre = cuantos(['SOBRE']);
+    var moviendo = filas.filter(function (f) { return f.ev.velocidad !== null && f.ev.estado !== 'DETENIDO' && f.ev.estado !== 'SIN_SENAL'; });
+    var rapido = moviendo.reduce(function (m, f) { return !m || f.ev.velocidad > m.ev.velocidad ? f : m; }, null);
+    cont.appendChild(kpi(String(nAlarma), 'En alarma ahora', nAlarma ? 'rojo' : 'verde', 'triangulo', nAlarma ? D.rojoTxt : D.verde));
+    cont.appendChild(kpi(String(nSobre), 'Acaban de pasar el límite', nSobre ? 'amarillo' : 'gris', 'velocimetro', nSobre ? D.amarillo : '#FFFFFF'));
+    cont.appendChild(kpi(String(cuantos(['NORMAL'])), 'En movimiento', 'azul', 'camion', D.azul));
+    cont.appendChild(kpi(String(cuantos(['DETENIDO', 'SIN_SENAL'])), 'Sin movimiento o sin señal', 'gris', 'sinSenal'));
+    var k = kpi(rapido ? fmtKmh(rapido.ev.velocidad) + ' km/h' : '—', 'Más rápido ahora', 'gris', 'reloj');
+    if (rapido) k.title = rapido.v.nombre;
+    cont.appendChild(k);
+  }
+
   function pintar() {
     if (!datos || !alcance) return;
     var todas = construirFilas();
     elementos.cargandoCiudades();
-    revisarSonido(todas);                // el sonido vigila toda la flota, aunque la pantalla esté filtrada por ciudad
-    var filas = todas.filter(function (f) { return !filtros.ciudad || f.v.ciudad === filtros.ciudad; });
+    revisarSonido(todas);                // vigila toda la flota; suena solo la ciudad elegida (ver revisarSonido)
+    var filas = todas.filter(function (f) { return (!filtros.ciudad || f.v.ciudad === filtros.ciudad) && enFiltroGrupos(f.v.ancestros); });
+    pintarKpis(filas);
     pintarAlarmas(filas);
     pintarVigilancia(filas);
     pintarResto(filas);
@@ -872,7 +1094,7 @@ geotab.addin.seguimientoVelocidad = function () {
   // --- Armado de la pantalla -----------------------------------------------------------
   // Caja con la etiqueta pequeña arriba y el valor debajo, como en el diseño.
   function selectOscuro(etiqueta, opciones, ancho) {
-    var caja = crear('label', { display: 'flex', flexDirection: 'column', gap: '1px', padding: '6px 12px', minWidth: ancho || '190px', border: '1px solid ' + D.border, borderRadius: '8px', background: D.panel, cursor: 'pointer' });
+    var caja = crear('label', { display: 'flex', flexDirection: 'column', gap: '1px', padding: '6px 12px', minWidth: ancho || '190px', border: '1px solid ' + D.border, borderRadius: '8px', background: D.panel, cursor: 'pointer', boxShadow: '0 2px 10px rgba(0,0,0,0.25)' });
     caja.appendChild(crear('span', { fontSize: '0.72rem', color: D.muted }, etiqueta));
     var select = crear('select', { background: 'transparent', border: 'none', color: D.text, fontSize: '0.98rem', fontFamily: T.font, outline: 'none', cursor: 'pointer', colorScheme: 'dark', padding: '2px 0' });
     function cargarOpciones(lista, elegido) {
@@ -885,12 +1107,6 @@ geotab.addin.seguimientoVelocidad = function () {
     return { envoltorio: caja, select: select, cargar: cargarOpciones };
   }
 
-  function botonOscuro(relleno) {
-    return crear('button', {
-      display: 'inline-flex', alignItems: 'center', gap: '10px', padding: '12px 20px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.95rem', fontWeight: '600',
-      border: relleno ? 'none' : '1px solid ' + D.verde, background: relleno ? D.verde : 'transparent', color: relleno ? '#04281C' : D.verde
-    });
-  }
 
   // MyGeotab deja el resto de la página en blanco: el fondo oscuro tiene que llegar hasta el borde inferior de la ventana.
   function ajustarAlturaRaiz() {
@@ -906,7 +1122,14 @@ geotab.addin.seguimientoVelocidad = function () {
     var titulo = crear('div');
     var fila = crear('div', { display: 'flex', alignItems: 'center', gap: '12px' });
     fila.appendChild(crear('h1', { margin: '0', fontSize: '1.9rem', fontWeight: '800', color: '#FFFFFF', letterSpacing: '0.005em', textTransform: 'uppercase' }, 'Seguimiento de Velocidad'));
-    fila.appendChild(crearIcono('reloj', '26px', D.verde));
+    fila.appendChild(crearIcono('velocimetro', '26px', D.verde));
+    // Sonido y voz en cuadros a la derecha, como la campana de Seguimiento de Temperatura
+    elementos.botonSonido = crear('button', { marginLeft: 'auto', background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px', padding: '8px', cursor: 'pointer', display: 'inline-flex', boxShadow: '0 2px 10px rgba(0,0,0,0.3)' });
+    elementos.botonSonido.type = 'button';
+    elementos.botonSonido.addEventListener('click', alternarSonido);
+    pintarBotonSonido();
+    fila.appendChild(elementos.botonSonido);
+    fila.appendChild(crearBotonVoz({ background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px', padding: '6px 10px', cursor: 'pointer', fontSize: '1.1rem', boxShadow: '0 2px 10px rgba(0,0,0,0.3)' }));
     titulo.appendChild(fila);
     titulo.appendChild(crear('p', { margin: '4px 0 0', fontSize: '1rem', color: D.muted }, 'Monitoreo en tiempo real de la flota'));
     raiz.appendChild(titulo);
@@ -921,13 +1144,15 @@ geotab.addin.seguimientoVelocidad = function () {
     selSonar.select.addEventListener('change', function () { nivelSonar = Number(selSonar.select.value); });
     barra.appendChild(selCiudad.envoltorio); barra.appendChild(selSonar.envoltorio);
 
-    elementos.botonSonido = botonOscuro(false);
-    elementos.botonSonido.addEventListener('click', alternarSonido);
-    pintarBotonSonido();
-    elementos.botonActualizar = botonOscuro(true);
+    elementos.botonActualizar = crear('button', {
+      display: 'inline-flex', alignItems: 'center', gap: '10px', padding: '12px 22px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font,
+      fontSize: '0.95rem', fontWeight: '600', border: '1px solid rgba(94,234,176,0.6)', color: '#04281C',
+      background: 'linear-gradient(180deg, #19E39A 0%, #00B873 100%)', boxShadow: '0 0 18px rgba(0,208,132,0.45)'
+    });
+    elementos.botonActualizar.appendChild(crearIcono('actualizar', '18px'));
     elementos.botonActualizar.appendChild(crear('span', {}, 'Actualizar ahora'));
     elementos.botonActualizar.addEventListener('click', function () { cargar(false); });
-    barra.appendChild(elementos.botonSonido); barra.appendChild(elementos.botonActualizar);
+    barra.appendChild(elementos.botonActualizar);
     raiz.appendChild(barra);
 
     // las ciudades salen de los vehículos del alcance
@@ -940,10 +1165,11 @@ geotab.addin.seguimientoVelocidad = function () {
 
     elementos.actualizado = crear('div', { fontSize: '0.8rem', color: D.muted, marginTop: '-6px' });
     elementos.aviso = crear('div', { fontSize: '0.85rem', color: D.rojo, fontWeight: '600' });
+    elementos.kpis = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '12px' });
     elementos.alarmas = crear('div', { marginTop: '6px' });
     elementos.vigilancia = crear('div', { marginTop: '10px' });
     elementos.resto = crear('div', { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '10px' });
-    [elementos.actualizado, elementos.aviso, elementos.alarmas, elementos.vigilancia, elementos.resto].forEach(function (e) { raiz.appendChild(e); });
+    [elementos.actualizado, elementos.aviso, elementos.kpis, elementos.alarmas, elementos.vigilancia, elementos.resto].forEach(function (e) { raiz.appendChild(e); });
 
     var nota = document.createElement('details');
     aplicarEstilo(nota, { fontSize: '0.78rem', color: D.muted, lineHeight: '1.5', marginTop: '6px' });
@@ -952,6 +1178,7 @@ geotab.addin.seguimientoVelocidad = function () {
       'Usa la velocidad del motor en carretera, la misma señal de la regla V_VELOCIDAD MAYOR A 50 KM/H, con los últimos ' + VENTANA_MIN + ' minutos de cada vehículo. ' +
       'La severidad sale del pico de la racha: baja de 50 a menos de 60 km/h, media de 60 a menos de 70 y alta desde 70. ' +
       'El tiempo sobre el límite se mide entre lecturas. El botón Ver Mapa abre la última posición que reportó el equipo. ' +
+      'Al entrar un vehículo en alarma (o al activar el sonido), después del pitido una voz dice el móvil, la severidad y la velocidad (hasta 3 vehículos); 🔊 silencia la voz. ' +
       'La alarma suena y se ve solo con esta pantalla abierta y visible; los excesos con la pantalla cerrada quedan en las reglas de Geotab.'));
     raiz.appendChild(nota);
     ajustarAlturaRaiz();
@@ -964,6 +1191,7 @@ geotab.addin.seguimientoVelocidad = function () {
       initializedCallback();
     },
     focus: function (freshApi, freshState) {
+      mantenerPantallaEncendida(true);
       api = freshApi; state = freshState;
       if (temporizador) clearInterval(temporizador);
       temporizador = setInterval(function () { cargar(false); }, REFRESCO_MS);
@@ -972,6 +1200,7 @@ geotab.addin.seguimientoVelocidad = function () {
       cargar(!datos);
     },
     blur: function () {
+      mantenerPantallaEncendida(false);
       if (temporizador) { clearInterval(temporizador); temporizador = null; }
       window.removeEventListener('resize', ajustarAlturaRaiz);
     }

@@ -17,11 +17,13 @@
   var elementos = {};
   var alcance = null, reglas = null, datos = null;
   var cacheLecturas = {};
+  var cacheLugares = {};                // clave del episodio -> { lat, lon, dir } (ver cargarLugaresEpisodios)
   var filtros = { dias: 7, ciudad: '', busqueda: '' };
   var cargando = false, temporizador = null;
 
   var D = {
-    bg: '#131722', panel: '#1E222D', panelAlt: '#1A1D24', panelSoft: '#262B36', border: '#374151', borde2: '#2A2E39',
+    // azul marino del diseño de referencia que mandó el usuario (2026-12-01)
+    bg: '#0D1526', panel: '#152036', panelAlt: '#121B2E', panelSoft: '#1C2A44', border: '#2A3A57', borde2: '#22304A',
     text: '#F1F5F9', textSoft: '#CBD5E1', muted: '#94A3B8', faint: '#64748B',
     verde: '#00D084', rojo: '#FF4D4F', rojoTxt: '#FF8587', naranja: '#FB923C', azul: '#4EA8FF', linea: '#4EA8FF'
   };
@@ -36,8 +38,16 @@
     descargar: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
     cerrar: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
     campana: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
-    buscar: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>'
+    buscar: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    camion: '<rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/>',
+    triangulo: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    llama: '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.07-2.14-.22-4.05 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.15.43-2.29 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
+    reloj: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    actualizar: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>'
   };
+  // Tono de cada tarjeta KPI: [r,g,b] para el degradado, el borde y el brillo
+  var TONO = { verde: [0, 208, 132], gris: [148, 163, 184], azul: [78, 168, 255], rojo: [255, 77, 79] };
+  function rgba(t, a) { return 'rgba(' + TONO[t].join(',') + ',' + a + ')'; }
   function crearIcono(nombre, lado, color) {
     var el = crear('span', { display: 'inline-flex', width: lado, height: lado, flex: 'none' });
     if (color) el.style.color = color;
@@ -121,6 +131,9 @@
         var episodios = armarEpisodios(r[0]);
         return cargarLecturasEpisodios(episodios, cacheLecturas, ahora, function (h, t) {
           if (!datos) mensajeOscuro(elementos.tabla, 'Leyendo la temperatura de cada evento… ' + h + ' de ' + t);
+        }).then(function () {
+          if (!datos) mensajeOscuro(elementos.tabla, 'Buscando el lugar de cada evento…');
+          return cargarLugaresEpisodios(episodios, cacheLugares);
         }).then(function () { return { ahora: ahora, dias: dias, episodios: episodios, actual: r[1] }; });
       })
       .then(function (d) { datos = d; elementos.aviso.textContent = ''; pintar(); })
@@ -169,7 +182,7 @@
       var t0 = audioCtx.currentTime, osc = audioCtx.createOscillator(), gan = audioCtx.createGain();
       osc.type = t.tipo;
       for (var i = 0; i < t.veces; i++) osc.frequency.setValueAtTime(i % 2 ? t.baja : t.alta, t0 + i * t.pulso);
-      gan.gain.setValueAtTime(0.3, t0);
+      gan.gain.setValueAtTime(0.1, t0);   // pitido a un tercio (2026-12-02): que la voz de Dora se oiga por encima
       gan.gain.setValueAtTime(0.0001, t0 + t.veces * t.pulso);
       osc.connect(gan); gan.connect(audioCtx.destination);
       osc.start(t0); osc.stop(t0 + t.veces * t.pulso + 0.05);
@@ -186,7 +199,7 @@
     detenerRepeticion();
   }
 
-  function mostrarAlarma(nuevos, nivel) {
+  function mostrarAlarma(nuevos, nivel, dichos) {
     var franja = vaciar(elementos.franja), NV = NIVEL[nivel];
     aplicarEstilo(franja, { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', background: NV.fondo,
       border: '1px solid ' + NV.borde, borderLeft: '5px solid ' + NV.color, borderRadius: '10px', padding: '12px 16px' });
@@ -205,6 +218,7 @@
     elementos.puntoCampana.style.display = 'block';
     elementos.campana.title = 'Hay alertas nuevas. Clic para marcarlas como vistas.';
     sonar(nivel);
+    hablar(frasesParaDecir(dichos), TONOS[nivel].veces * TONOS[nivel].pulso * 1000 + 300);   // la voz solo la primera vez; las repeticiones pitan
     detenerRepeticion();
     var quedan = TOPE_REPETICIONES;
     repeticion = setInterval(function () {
@@ -213,25 +227,38 @@
     }, REPETIR_ALARMA_MS);
   }
 
-  // Revisa TODA la flota (no lo filtrado en pantalla).
+  // Vigila TODA la flota (así, al volver a "Todas", no suena de golpe lo ya visto), pero solo suena y se muestra lo de
+  // la ciudad elegida (2026-12-01, pedido del usuario).
   function revisarAlarma(todas) {
     if (alertados === null) alertados = leerAlertados();
-    var activas = {}, nuevos = [], nivelMax = 'MEDIA';
-    function anotar(clave, texto, nivel) {
+    var activas = {}, nuevos = [], dichos = [], nivelMax = 'MEDIA', enCiudad = true;
+    function anotar(clave, texto, nivel, dicho) {
       activas[clave] = true;
       if (alertados[clave]) return;
       alertados[clave] = true;
+      if (!enCiudad) return;
       nuevos.push(texto);
+      dichos.push(dicho);
       if (nivel === 'ALTA') nivelMax = 'ALTA';
     }
+    function conLugar(texto, ep) { var l = lugarDe(ep); return l ? texto + ' · 📍 ' + l.texto : texto; }
     todas.forEach(function (f) {
+      enCiudad = (!filtros.ciudad || f.v.ciudad === filtros.ciudad) && enFiltroGrupos(f.v.ancestros);   // y el filtro "Grupos" de MyGeotab
       if (f.enCurso) {
         var alta = f.rg.umbralAlta !== null && f.actual[1] > f.rg.umbralAlta;
-        anotar('cal|' + f.v.id + '|' + (alta ? 'ALTA' : 'MEDIA'), f.v.nombre + ' — caliente ahora: ' + fmtC(f.actual[1]) + ' (' + (alta ? 'ALTA' : 'MEDIA') + ')', alta ? 'ALTA' : 'MEDIA');
+        var epCurso = f.episodios.length && datos.ahora - f.episodios[0].fin <= EN_CURSO_MAX_MIN * MS_MIN ? f.episodios[0] : null;
+        anotar('cal|' + f.v.id + '|' + (alta ? 'ALTA' : 'MEDIA'), conLugar(f.v.nombre + ' — caliente ahora: ' + fmtC(f.actual[1]) + ' (' + (alta ? 'ALTA' : 'MEDIA') + ')', epCurso), alta ? 'ALTA' : 'MEDIA',
+          // misma frase que graba herramientas/grabar_voz_dora.py (frases_temperatura): la clave elige el audio de Dora
+          [{ texto: movilHablado(f.v.nombre) + ', temperatura del motor en nivel ' + (alta ? 'alto.' : 'medio.'), clave: claveMovil(f.v.nombre) + '|' + (alta ? 'ALTA' : 'MEDIA') },
+           { texto: 'Está en ' + Math.round(f.actual[1]) + ' grados.', clave: 'esta|' + Math.round(f.actual[1]) }]   // segunda oración con el número
+            .concat(lugarHablado(epCurso) || []));
       }
       f.episodios.forEach(function (ep) {
         // solo eventos de las últimas 24 h: al pasar de 7 a 30 días no deben sonar los viejos
-        if (ep.nivel === 'ALTA' && ep.fin >= datos.ahora - MS_DIA) anotar('ev|' + ep.clave, f.v.nombre + ' — evento ALTA ' + fmtFechaCorta(ep.ini) + (ep.max ? ', máx ' + fmtC(ep.max[1]) : ''), 'ALTA');
+        if (ep.nivel === 'ALTA' && ep.fin >= datos.ahora - MS_DIA) anotar('ev|' + ep.clave, conLugar(f.v.nombre + ' — evento ALTA ' + fmtFechaCorta(ep.ini) + (ep.max ? ', máx ' + fmtC(ep.max[1]) : ''), ep), 'ALTA',
+          [{ texto: movilHablado(f.v.nombre) + ', evento de temperatura alta.', clave: claveMovil(f.v.nombre) + '|EVENTO' }]
+            .concat(ep.max ? [{ texto: 'Llegó a ' + Math.round(ep.max[1]) + ' grados.', clave: 'llego|' + Math.round(ep.max[1]) }] : [])
+            .concat(lugarHablado(ep) || []));
       });
     });
     Object.keys(alertados).forEach(function (k) {
@@ -239,7 +266,7 @@
     });
     guardarAlertados();
     if (primeraVez) { primeraVez = false; return; }   // lo que ya estaba antes de abrir el add-in por primera vez no suena
-    if (nuevos.length) mostrarAlarma(nuevos, nivelMax);
+    if (nuevos.length) mostrarAlarma(nuevos, nivelMax, dichos);
   }
 
   // --- Pantalla ----------------------------------------------------------------------------
@@ -252,7 +279,7 @@
     revisarAlarma(todas);
     var b = normalizar(filtros.busqueda);
     var filas = todas.filter(function (f) {
-      return (!filtros.ciudad || f.v.ciudad === filtros.ciudad) && (!b || normalizar(f.v.nombre).indexOf(b) !== -1);
+      return (!filtros.ciudad || f.v.ciudad === filtros.ciudad) && enFiltroGrupos(f.v.ancestros) && (!b || normalizar(f.v.nombre).indexOf(b) !== -1);
     });
     pintarKpis(filas);
     pintarCalientes(filas.filter(function (f) { return f.enCurso; }));
@@ -262,10 +289,23 @@
       PERIODOS.filter(function (p) { return Number(p.valor) === datos.dias; })[0].etiqueta.toLowerCase() + ' · se refresca solo cada minuto.';
   }
 
-  function kpi(valor, etiqueta, color) {
-    var c = crear('div', { flex: '1 1 160px', background: D.panel, border: '1px solid ' + D.border, borderRadius: '10px', padding: '14px 18px' });
-    c.appendChild(crear('div', { fontSize: '0.72rem', fontWeight: '700', color: D.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, etiqueta));
-    c.appendChild(numeroTabular(crear('div', { fontSize: '1.7rem', fontWeight: '800', color: color || D.text, marginTop: '4px' }, valor)));
+  function kpi(valor, etiqueta, tono, icono, colorValor) {
+    var c = crear('div', {
+      flex: '1 1 190px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+      background: 'linear-gradient(135deg, ' + rgba(tono, 0.24) + ' 0%, ' + rgba(tono, 0.05) + ' 100%), ' + D.panel,
+      border: '1px solid ' + rgba(tono, 0.55), borderRadius: '10px', padding: '14px 16px',
+      boxShadow: '0 0 16px ' + rgba(tono, 0.12) + ', inset 0 1px 0 rgba(255,255,255,0.04)'
+    });
+    var izq = crear('div', { minWidth: '0' });
+    izq.appendChild(crear('div', { fontSize: '0.72rem', fontWeight: '600', color: D.textSoft, textTransform: 'uppercase', letterSpacing: '0.04em' }, etiqueta));
+    izq.appendChild(numeroTabular(crear('div', { fontSize: '1.7rem', fontWeight: '800', color: colorValor || '#FFFFFF', marginTop: '4px', whiteSpace: 'nowrap' }, valor)));
+    c.appendChild(izq);
+    var caja = crear('div', {
+      flex: 'none', width: '44px', height: '44px', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center',
+      background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', boxShadow: '0 2px 8px rgba(0,0,0,0.3)'
+    });
+    caja.appendChild(crearIcono(icono, '24px', tono === 'gris' ? '#E2E8F0' : 'rgb(' + TONO[tono].join(',') + ')'));
+    c.appendChild(caja);
     return c;
   }
 
@@ -274,11 +314,11 @@
     var eps = [].concat.apply([], filas.map(function (f) { return f.episodios; }));
     var nAlta = eps.filter(function (e) { return e.nivel === 'ALTA'; }).length;
     var calientes = filas.filter(function (f) { return f.enCurso; }).length;
-    cont.appendChild(kpi(String(calientes), 'Calientes ahora', calientes ? D.rojo : D.verde));
-    cont.appendChild(kpi(String(filas.filter(function (f) { return f.episodios.length; }).length), 'Vehículos con eventos'));
-    cont.appendChild(kpi(String(eps.length), 'Eventos'));
-    cont.appendChild(kpi(String(nAlta), 'En nivel ALTA', nAlta ? D.rojoTxt : D.text));
-    cont.appendChild(kpi(eps.length ? fmtDur(eps.reduce(function (s, e) { return s + e.seg; }, 0)) : '0 s', 'Tiempo total sobre el umbral'));
+    cont.appendChild(kpi(String(calientes), 'Calientes ahora', calientes ? 'rojo' : 'verde', 'termometro', calientes ? D.rojoTxt : D.verde));
+    cont.appendChild(kpi(String(filas.filter(function (f) { return f.episodios.length; }).length), 'Vehículos con eventos', 'gris', 'camion'));
+    cont.appendChild(kpi(String(eps.length), 'Eventos', 'azul', 'triangulo', D.azul));
+    cont.appendChild(kpi(String(nAlta), 'En nivel ALTA', nAlta ? 'rojo' : 'gris', 'llama', nAlta ? D.rojoTxt : '#FFFFFF'));
+    cont.appendChild(kpi(eps.length ? fmtDur(eps.reduce(function (s, e) { return s + e.seg; }, 0)) : '0 s', 'Tiempo total sobre el umbral', 'gris', 'reloj'));
   }
 
   function tituloSeccion(texto, color, detalle) {
@@ -303,10 +343,57 @@
       c.appendChild(crear('div', { fontWeight: '700', fontSize: '1rem' }, f.v.nombre));
       c.appendChild(numeroTabular(crear('div', { fontSize: '1.8rem', fontWeight: '800', color: n.txt, margin: '2px 0' }, fmtC(f.actual[1]))));
       c.appendChild(crear('div', { fontSize: '0.8rem', color: D.muted }, (alta ? 'ALTA · ' : 'MEDIA · ') + 'lectura ' + hace(f.actual[0]) + ' · ' + f.v.ciudad));
+      var lugarCaliente = f.episodios.length && datos.ahora - f.episodios[0].fin <= EN_CURSO_MAX_MIN * MS_MIN ? f.episodios[0] : null;
+      if (lugarCaliente && lugarDe(lugarCaliente)) {
+        // texto, no enlace: la tarjeta entera es un botón (abre el expediente) y un <a> adentro no es válido
+        c.appendChild(crear('div', { fontSize: '0.8rem', color: D.textSoft, marginTop: '4px', maxWidth: '268px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+          '📍 ' + lugarDe(lugarCaliente).texto));
+        c.lastChild.title = lugarDe(lugarCaliente).texto;
+      }
       c.addEventListener('click', function () { abrirExpediente(f); });
       rejilla.appendChild(c);
     });
     cont.appendChild(rejilla);
+  }
+
+  // Lugar de un episodio: texto (dirección, o coordenadas si no hay) y enlace a Google Maps
+  function lugarDe(ep) {
+    var l = ep && cacheLugares[ep.clave];
+    if (!l || l.sinGps) return null;
+    return { texto: l.dir || (l.lat.toFixed(5) + ', ' + l.lon.toFixed(5)), url: 'https://www.google.com/maps/search/?api=1&query=' + l.lat + ',' + l.lon };
+  }
+  function enlaceLugar(ep, anchoMax) {
+    var l = lugarDe(ep);
+    if (!l) return crear('span', { color: D.faint }, ep && cacheLugares[ep.clave] ? 'Sin GPS' : '—');
+    var a = crear('a', { color: D.textSoft, textDecoration: 'none', display: 'inline-block', maxWidth: anchoMax || '280px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', verticalAlign: 'bottom' }, '📍 ' + l.texto);
+    a.href = l.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    a.title = l.texto + ' (al iniciar el evento) · abrir en el mapa';
+    a.addEventListener('click', function (e) { e.stopPropagation(); });   // la fila abre el expediente: el enlace no
+    return a;
+  }
+
+  // Lugar para la voz: la localidad de Bogotá o el municipio que aparezca en la dirección (un trozo entre comas igual al
+  // nombre). Misma lista y orden que LUGARES_HABLADOS en herramientas/grabar_voz_dora.py, que graba "En <lugar>." con Dora.
+  // Una dirección completa no se dice: si no hay coincidencia, la voz calla el lugar (se ve en pantalla).
+  var LUGARES_HABLADOS = ['Relleno Sanitario Doña Juana', 'Usaquén', 'Chapinero', 'Santa Fe', 'San Cristóbal', 'Usme', 'Tunjuelito', 'Bosa', 'Kennedy', 'Fontibón', 'Engativá', 'Suba', 'Barrios Unidos', 'Teusaquillo', 'Los Mártires', 'Antonio Nariño', 'Puente Aranda', 'La Candelaria', 'Rafael Uribe Uribe', 'Ciudad Bolívar', 'Sumapaz', 'Bogotá', 'Soacha', 'Mosquera', 'Funza', 'Madrid', 'Facatativá', 'Chía', 'Cota', 'Cajicá', 'Zipaquirá', 'Tocancipá', 'Sopó', 'La Calera', 'Sibaté', 'Fusagasugá', 'Girardot', 'Ricaurte', 'Agua de Dios', 'Tocaima', 'Nilo', 'Flandes', 'Guamo', 'Espinal', 'Melgar', 'Ibagué', 'Chiquinquirá', 'Cali', 'Jamundí', 'Yumbo', 'Palmira', 'Candelaria', 'Cartagena', 'Turbaco'];
+  function sinTildes(t) { return String(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().replace(/^cdad\.?\s+/, 'ciudad ').replace(/ de indias$/, ''); }
+  function lugarHablado(ep) {
+    var l = lugarDe(ep);
+    if (!l) return null;
+    var trozos = l.texto.split(',').map(sinTildes);
+    for (var i = 0; i < LUGARES_HABLADOS.length; i++) {
+      if (trozos.indexOf(sinTildes(LUGARES_HABLADOS[i])) !== -1) return { texto: 'En ' + LUGARES_HABLADOS[i] + '.', clave: 'en|' + LUGARES_HABLADOS[i] };
+    }
+    return null;
+  }
+
+  // Temperatura máxima como píldora: roja si pasó el umbral ALTA del motor, naranja si solo el general
+  function pildoraMaxima(valor, alta) {
+    return crear('span', {
+      display: 'inline-block', padding: '3px 10px', borderRadius: '6px', fontWeight: '700', color: '#FFFFFF', whiteSpace: 'nowrap',
+      background: alta ? 'linear-gradient(90deg, #E5484D, #FF6B4A)' : 'linear-gradient(90deg, #D9741C, #F59E0B)',
+      boxShadow: alta ? '0 0 10px rgba(255,77,79,0.35)' : '0 0 10px rgba(245,158,11,0.25)'
+    }, fmtC(valor));
   }
 
   function pintarTabla(filas) {
@@ -319,10 +406,10 @@
     }
     var tabla = crear('table', { width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem', fontFamily: T.font });
     var cab = crear('tr');
-    var COL = ['Vehículo', 'Ciudad o grupo', 'Motor', 'Eventos', 'ALTA', 'Tiempo total', 'Más largo', 'Máxima', 'Último evento'];
+    var COL = ['Vehículo', 'Ciudad o grupo', 'Motor', 'Eventos', 'ALTA', 'Tiempo total', 'Más largo', 'Máxima', 'Último evento', 'Lugar del último evento'];
     COL.forEach(function (t, i) {
       cab.appendChild(crear('th', { padding: '11px 14px', textAlign: i >= 3 && i <= 7 ? 'right' : 'left', fontSize: '0.72rem', fontWeight: '700', color: D.muted,
-        textTransform: 'uppercase', letterSpacing: '0.04em', background: 'rgba(0,0,0,0.18)', whiteSpace: 'nowrap' }, t));
+        textTransform: 'uppercase', letterSpacing: '0.04em', background: D.panelSoft, borderBottom: '1px solid ' + D.border, whiteSpace: 'nowrap' }, t));
     });
     var thead = crear('thead'); thead.appendChild(cab); tabla.appendChild(thead);
     var cuerpo = crear('tbody');
@@ -337,13 +424,14 @@
       });
       var maxAlta = f.max && f.rg.umbralAlta !== null && f.max[1] > f.rg.umbralAlta;
       var celdas = [
-        crear('span', { color: D.text, fontWeight: '600', whiteSpace: 'nowrap' }, f.v.nombre),
+        crear('span', { color: D.azul, fontWeight: '700', whiteSpace: 'nowrap' }, f.v.nombre),
         f.v.ciudad, f.rg.motor || '—',
         String(f.episodios.length),
         crear('span', { color: f.nAlta ? D.rojoTxt : D.muted, fontWeight: f.nAlta ? '700' : '400' }, String(f.nAlta)),
         fmtDur(f.seg), fmtDur(f.largo.seg),
-        crear('span', { color: maxAlta ? D.rojoTxt : D.textSoft, fontWeight: '700' }, f.max ? fmtC(f.max[1]) : '—'),
-        crear('span', { color: D.muted, whiteSpace: 'nowrap' }, fmtFechaCorta(f.ultimo))
+        f.max ? pildoraMaxima(f.max[1], maxAlta) : '—',
+        crear('span', { color: D.muted, whiteSpace: 'nowrap' }, fmtFechaCorta(f.ultimo)),
+        enlaceLugar(f.episodios[0])
       ];
       celdas.forEach(function (c, i) {
         var td = numeroTabular(crear('td', { padding: '9px 14px', color: D.textSoft, textAlign: i >= 3 && i <= 7 ? 'right' : 'left', whiteSpace: 'nowrap' }));
@@ -353,7 +441,7 @@
       cuerpo.appendChild(tr);
     });
     tabla.appendChild(cuerpo);
-    var marco = crear('div', { border: '1px solid ' + D.border, borderRadius: '10px', overflowX: 'auto', background: D.panel });
+    var marco = crear('div', { border: '1px solid ' + D.border, borderRadius: '10px', overflowX: 'auto', background: D.panel, boxShadow: '0 4px 18px rgba(0,0,0,0.25)' });
     marco.appendChild(tabla);
     cont.appendChild(marco);
   }
@@ -497,7 +585,7 @@
 
   // Tarjeta de un evento: chip, nivel, regla, recuadros y la curva del refrigerante. Devuelve la y final.
   function tarjetaEvento(s, e, x0, y0, w, ahora, txt, caja, recuadros, anchoTxt, n) {
-    var ep = e.ep, NV = NIVEL[ep.nivel], alto = 490;
+    var ep = e.ep, NV = NIVEL[ep.nivel], alto = 516;
     caja(x0, y0, w, alto, D.panelAlt, D.borde2, 8);
     s.push('<rect x="' + x0 + '" y="' + y0 + '" width="5" height="' + alto + '" fill="' + NV.color + '"/>');
     var x = x0 + 22, iw = w - 40, y = y0 + 22;
@@ -510,7 +598,10 @@
     y += 54;
     var regla = ep.reglaAlta ? ep.reglaAlta.nombre : ep.eventos[0].regla.nombre;
     txt(regla.toUpperCase(), x, y, 22, '#FFFFFF', 700);
-    y += 18;
+    var lugar = lugarDe(ep), textoLugar = lugar ? lugar.texto : (cacheLugares[ep.clave] ? 'sin posición GPS cerca del inicio' : 'sin dato');
+    if (anchoTxt(textoLugar, 15) > iw - 70) textoLugar = textoLugar.slice(0, Math.floor((iw - 70) / (15 * 0.56))) + '…';
+    txt('Lugar al iniciar: ' + textoLugar, x, y + 26, 15, lugar ? D.textSoft : D.faint, 400);
+    y += 44;
 
     recuadros(x, y, iw, [
       { t: 'Duración observada', v: fmtDur(ep.seg), sub: ep.segAlta ? fmtDur(ep.segAlta) + ' en ALTA' : '', borde: NV.color },
@@ -745,7 +836,7 @@
 
   // --- Armado de la pantalla -----------------------------------------------------------
   function selectOscuro(etiqueta, opciones, ancho) {
-    var caja = crear('label', { display: 'flex', flexDirection: 'column', gap: '1px', padding: '6px 12px', minWidth: ancho || '190px', border: '1px solid ' + D.border, borderRadius: '8px', background: D.panel, cursor: 'pointer' });
+    var caja = crear('label', { display: 'flex', flexDirection: 'column', gap: '1px', padding: '6px 12px', minWidth: ancho || '190px', border: '1px solid ' + D.border, borderRadius: '8px', background: D.panel, cursor: 'pointer', boxShadow: '0 2px 10px rgba(0,0,0,0.25)' });
     caja.appendChild(crear('span', { fontSize: '0.72rem', color: D.muted }, etiqueta));
     var select = crear('select', { background: 'transparent', border: 'none', color: D.text, fontSize: '0.98rem', fontFamily: T.font, outline: 'none', cursor: 'pointer', colorScheme: 'dark', padding: '2px 0' });
     function cargarOpciones(lista, elegido) {
@@ -772,7 +863,7 @@
     fila.appendChild(crear('h1', { margin: '0', fontSize: '1.9rem', fontWeight: '800', color: '#FFFFFF', textTransform: 'uppercase' }, 'Seguimiento de Temperatura'));
     fila.appendChild(crearIcono('termometro', '26px', D.rojo));
     // Campana: punto rojo mientras haya alertas sin marcar como vistas; un clic las marca.
-    elementos.campana = crear('button', { position: 'relative', marginLeft: 'auto', background: 'transparent', border: '1px solid ' + D.border, borderRadius: '8px', padding: '8px', cursor: 'pointer', color: D.textSoft, display: 'inline-flex' });
+    elementos.campana = crear('button', { position: 'relative', marginLeft: 'auto', background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px', padding: '8px', cursor: 'pointer', color: D.textSoft, display: 'inline-flex', boxShadow: '0 2px 10px rgba(0,0,0,0.3)' });
     elementos.campana.type = 'button';
     elementos.campana.title = 'Sin alertas nuevas';
     elementos.campana.appendChild(crearIcono('campana', '22px'));
@@ -780,6 +871,7 @@
     elementos.campana.appendChild(elementos.puntoCampana);
     elementos.campana.addEventListener('click', cerrarAlarma);
     fila.appendChild(elementos.campana);
+    fila.appendChild(crearBotonVoz({ background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px', padding: '6px 10px', cursor: 'pointer', fontSize: '1.1rem', boxShadow: '0 2px 10px rgba(0,0,0,0.3)' }));
     titulo.appendChild(fila);
     titulo.appendChild(crear('p', { margin: '4px 0 0', fontSize: '1rem', color: D.muted }, 'Eventos de temperatura del motor según las reglas de Geotab'));
     raiz.appendChild(titulo);
@@ -790,14 +882,24 @@
     selPeriodo.select.addEventListener('change', function () { filtros.dias = Number(selPeriodo.select.value); cargar(false); });
     var selCiudad = selectOscuro('Ciudad o empresa', [{ valor: '', etiqueta: 'Todas' }]);
     selCiudad.select.addEventListener('change', function () { filtros.ciudad = selCiudad.select.value; pintar(); });
-    var cajaBuscar = crear('label', { display: 'flex', flexDirection: 'column', gap: '1px', padding: '6px 12px', minWidth: '200px', border: '1px solid ' + D.border, borderRadius: '8px', background: D.panel });
+    var cajaBuscar = crear('label', { display: 'flex', flexDirection: 'column', gap: '1px', padding: '6px 12px', minWidth: '200px', border: '1px solid ' + D.border, borderRadius: '8px', background: D.panel, boxShadow: '0 2px 10px rgba(0,0,0,0.25)' });
     cajaBuscar.appendChild(crear('span', { fontSize: '0.72rem', color: D.muted }, 'Buscar placa o móvil'));
     var buscador = crear('input', { background: 'transparent', border: 'none', color: D.text, fontSize: '0.98rem', fontFamily: T.font, outline: 'none', padding: '2px 0' });
     buscador.type = 'search';
     buscador.placeholder = 'Ej. 1153 o NWX416';
     buscador.addEventListener('input', function () { filtros.busqueda = buscador.value; pintar(); });
-    cajaBuscar.appendChild(buscador);
-    elementos.botonActualizar = crear('button', { display: 'inline-flex', alignItems: 'center', padding: '12px 20px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.95rem', fontWeight: '600', border: 'none', background: D.verde, color: '#04281C' }, 'Actualizar ahora');
+    var filaBuscar = crear('div', { display: 'flex', alignItems: 'center', gap: '8px' });
+    aplicarEstilo(buscador, { flex: '1', minWidth: '0' });
+    filaBuscar.appendChild(buscador);
+    filaBuscar.appendChild(crearIcono('buscar', '18px', D.muted));
+    cajaBuscar.appendChild(filaBuscar);
+    elementos.botonActualizar = crear('button', {
+      display: 'inline-flex', alignItems: 'center', gap: '10px', padding: '12px 22px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font,
+      fontSize: '0.95rem', fontWeight: '600', border: '1px solid rgba(94,234,176,0.6)', color: '#04281C',
+      background: 'linear-gradient(180deg, #19E39A 0%, #00B873 100%)', boxShadow: '0 0 18px rgba(0,208,132,0.45)'
+    });
+    elementos.botonActualizar.appendChild(crearIcono('actualizar', '18px'));
+    elementos.botonActualizar.appendChild(crear('span', {}, 'Actualizar ahora'));
     elementos.botonActualizar.addEventListener('click', function () { cargar(false); });
     [selPeriodo.envoltorio, selCiudad.envoltorio, cajaBuscar, elementos.botonActualizar].forEach(function (e) { barra.appendChild(e); });
     raiz.appendChild(barra);
@@ -824,9 +926,10 @@
       'Los eventos son los de las reglas de Geotab sobre la temperatura del refrigerante: la regla general (nivel MEDIA) y la del motor de cada vehículo (nivel ALTA); ' +
       'los umbrales se leen de las reglas. Eventos del mismo vehículo a menos de ' + UNIR_EVENTOS_MIN + ' min se cuentan como uno. ' +
       'La temperatura máxima sale de las lecturas del refrigerante dentro del evento. "Calientes ahora" usa la última lectura de los últimos ' + EN_CURSO_MAX_MIN +
-      ' min: si es más vieja no se muestra como actual. Solo vehículos activos del grupo ' + NOMBRE_GRUPO_RAIZ + '. ' +
+      ' min: si es más vieja no se muestra como actual. El lugar es la posición GPS más cercana al inicio del evento (hasta ' + LUGAR_ANTES_MIN +
+      ' min antes), con la dirección que da Geotab; un clic en él abre el mapa. Solo vehículos activos del grupo ' + NOMBRE_GRUPO_RAIZ + '. ' +
       'Alarma (con esta pantalla abierta): suena cuando un vehículo entra en "Calientes ahora" o hay un evento ALTA nuevo de las últimas 24 h; ' +
-      'se repite cada 5 min hasta marcarla como vista. Para que suene, haga un clic en cualquier parte de la pantalla después de abrirla.'));
+      'una voz dice los vehículos (hasta 3) y el pitido se repite cada 5 min hasta marcarla como vista; 🔊 silencia la voz. Para que suene, haga un clic en cualquier parte de la pantalla después de abrirla.'));
     raiz.appendChild(nota);
     // El navegador solo deja sonar tras un clic dentro del add-in: el primer clic deja el audio listo.
     raiz.addEventListener('click', function () {
@@ -834,6 +937,7 @@
         if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         if (audioCtx.state === 'suspended') audioCtx.resume();
       } catch (e) { /* sin audio */ }
+      prepararVoz();
     });
     ajustarAlturaRaiz();
   }
@@ -845,6 +949,7 @@
       initializedCallback();
     },
     focus: function (freshApi, freshState) {
+      mantenerPantallaEncendida(true);
       api = freshApi; state = freshState;
       if (temporizador) clearInterval(temporizador);
       temporizador = setInterval(function () { cargar(false); }, REFRESCO_MS);
@@ -853,6 +958,7 @@
       cargar(!datos);
     },
     blur: function () {
+      mantenerPantallaEncendida(false);
       if (temporizador) { clearInterval(temporizador); temporizador = null; }
       window.removeEventListener('resize', ajustarAlturaRaiz);
       detenerRepeticion();   // con la pantalla oculta no sigue sonando

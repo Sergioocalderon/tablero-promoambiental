@@ -4,11 +4,18 @@
      - app.py            -> tab_revolucion (extraer_datos_manejo_pto, cruzar_con_pto)
      - telegram_alertas.py -> _revisar_regla_revolucion / _filtrar_por_pto_cercano
 
-   Regla en Geotab: RPM > 1300 sostenido 30s con velocidad < 1 km/h (vehiculo
-   detenido, compactando). El nombre de la regla en Geotab sigue diciendo
-   "CON PTO" pero la condicion de la regla YA NO exige PTO (es un pulso,
-   ~1.1s de mediana entre cambios) -- por eso el PTO se confirma aparte,
-   cruzando contra pulsos de StatusData en una ventana de +/-3 min.
+   v2.0 (2026-11-30, medido con 4.700 eventos reales de 30 dias):
+     - DOS reglas en Geotab desde el 16-10-2026: la general (>1500 RPM de alta
+       resolucion, sin Mercedes) y la exclusiva de Mercedes (>1600 RPM estandar),
+       ambas con velocidad < 1 km/h sostenido 30 s. Ninguna exige PTO en su
+       condicion: el PTO se confirma aparte contra StatusData.
+     - PTO en dos niveles: "Confirmado" = pulso DENTRO del evento (10 % de los
+       candidatos) y "Probable" = pulso solo en los +/-3 min (20 %). Geotab
+       guarda ~1 registro de PTO por ciclo de compactacion.
+     - Se descartan los eventos con el testigo de regeneracion DPF en 1.
+     - Vehiculos con la ultima lectura de PTO de hace mas de 24 h (p. ej.
+       1308-LSX408) se avisan aparte: sus eventos no se pueden confirmar.
+   Misma logica que dashboardAnalisisPTO.js v1.18.
 
    Estilo: Geotab elimina los <style> tags del HTML, asi que todo el CSS se
    aplica programaticamente via element.style.* (CSSOM). Ningun elemento usa
@@ -19,10 +26,24 @@ geotab.addin.sobreRevolucionPTO = function () {
   'use strict';
 
   // --- Constantes, iguales a las de telegram_alertas.py / app.py ------------
-  var NOMBRE_REGLA_PTO = 'SOBRE REVOLUCIÓN CON PTO (L9-X12-OM 926-ISF 3.8)';
+  // Se buscan por ID (no cambia si renombran la regla) y, de respaldo, por nombre exacto. Cada regla trae el
+  // diagnostico de RPM de su propia condicion para el pico. La de Mercedes es opcional: si falta se sigue sin ella.
+  var REGLAS_PTO = [
+    { id: 'aRowVAqEyfkWlRNW0D_1czA', nombre: 'SOBRE REVOLUCIÓN CON PTO (L9-X12-OM 926-ISF 3.8)', idDiagRpm: 'aW3Nmy-ktfEuvrdkya4z0yg', obligatoria: true },
+    { id: 'afTjQn-DG_EqYY1oEKDoq5A', nombre: 'SOBRE REVOLUCIÓN CON PTO — MERCEDES (>1600 RPM)', idDiagRpm: 'DiagnosticEngineSpeedId', obligatoria: false }
+  ];
   var DURACION_MINIMA_SEG = 30;
   var ID_DIAGNOSTICO_PTO = 'DiagnosticPowerTakeoffEngagedId';
-  var ID_DIAGNOSTICO_RPM = 'aW3Nmy-ktfEuvrdkya4z0yg'; // Engine Speed (RPM)
+  var ID_DIAGNOSTICO_REGEN = 'a2MenjAEB90iHUfy6X1oc2A'; // testigo de regeneracion DPF: 1 = regenerando (2 = inhibida, no cuenta)
+  var VENTANA_REGEN_PREVIA_MS = 2 * 60 * 60 * 1000;   // se lee 2 h antes para saber el estado del testigo al empezar
+  // Geotab devuelve tambien la ultima lectura ANTERIOR a la ventana pedida (al 1308 siempre la del 18-11): si la mas
+  // nueva es de mas de 24 h antes del ultimo evento, el PTO de ese vehiculo no esta reportando.
+  var HORAS_SIN_SENAL_PTO = 24;
+  var NIVEL_PTO = { CONFIRMADO: 'Confirmado', PROBABLE: 'Probable' };
+  var AYUDA_NIVEL_PTO = {
+    'Confirmado': 'Confirmado: el pulso de PTO cae dentro del evento (compactando con RPM alta).',
+    'Probable': 'Probable: solo hay un pulso de PTO en los ±3 min alrededor del evento.'
+  };
   var VENTANA_PTO_MIN = 3;      // +/- minutos para confirmar pulso de PTO cercano
   var VENTANA_RPM_SEG = 30;     // +/- segundos para capturar el pico real de RPM
   var VENTANA_LIVE_HORAS = 5;   // tamaño del rango "en vivo" (rodante, termina en "ahora")
@@ -42,40 +63,36 @@ geotab.addin.sobreRevolucionPTO = function () {
   // Verde de marca tomado de app.py (COSTO_MINUTO_RALENTI / estilo del tablero).
   var T = {
     color: {
-      primary: '#62A830',
-      primaryDark: '#4C8323',
-      primarySoft: '#EAF4E1',
-      ink: '#0F172A',      // titulos
-      body: '#475569',     // texto secundario
+      // Tema oscuro (v2.1), mismo de Velocidad/Temperatura/Seguimiento DPF
+      primary: '#00D084',
+      primaryDark: '#5EEAB0',  // verde claro: texto/realce sobre fondo oscuro
+      primarySoft: 'rgba(0,208,132,0.12)',
+      onPrimary: '#0B1220',    // texto sobre botón verde
+      ink: '#F1F5F9',      // titulos
+      body: '#CBD5E1',     // texto secundario
       muted: '#94A3B8',    // texto terciario / placeholders
-      surface: '#FFFFFF',  // tarjetas
-      canvas: '#F1F5F9',   // fondo general
-      border: '#E5E9F0',
-      borderStrong: '#CBD5E1',
-      danger: '#B91C1C',
-      dangerSoft: '#FEF2F2',
-      dangerBorder: '#FCA5A5',
-      rowHover: '#F8FAFC'
+      surface: '#152036',  // tarjetas
+      canvas: '#0D1526',   // fondo general
+      border: '#2A3A57',
+      borderStrong: '#374151',
+      danger: '#FF4D4F',
+      dangerSoft: 'rgba(255,77,79,0.10)',
+      dangerBorder: '#7F1D1D',
+      warning: '#FB923C',
+      rowHover: 'rgba(0,208,132,0.06)'
     },
     radius: { sm: '8px', md: '12px', lg: '16px', pill: '999px' },
     shadow: {
-      card: '0 1px 2px rgba(15,23,42,0.04), 0 1px 10px rgba(15,23,42,0.05)',
-      hover: '0 6px 20px rgba(15,23,42,0.10)'
+      card: '0 1px 3px rgba(0,0,0,0.35)',
+      hover: '0 6px 20px rgba(0,0,0,0.45)'
     },
     font: "'Inter', -apple-system, 'Segoe UI', Roboto, Arial, sans-serif"
   };
 
-  // Alias retro-compatibles con el resto del archivo (evita reescribir cada referencia)
-  var COLOR_VERDE = T.color.primary;
-  var COLOR_TEXTO = T.color.ink;
-  var COLOR_GRIS = T.color.body;
-  var COLOR_FONDO_TARJETA = T.color.surface;
-  var COLOR_BORDE = T.color.border;
 
   var api = null;
   var state = null;
   var elementos = {};
-  var chartTopVehiculos = null;
 
   // --- Utilidades de estilo (CSSOM, ya que <style> se elimina) --------------
   function aplicarEstilo(el, estilos) {
@@ -92,42 +109,6 @@ geotab.addin.sobreRevolucionPTO = function () {
     if (estilos) aplicarEstilo(el, estilos);
     if (texto !== undefined && texto !== null) el.textContent = texto;
     return el;
-  }
-
-  // --- Elementos de diseño reutilizables --------------------------------
-  // Chip cuadrado con esquinas redondeadas para acompañar títulos de sección
-  // y KPIs -- es el elemento que se repite en toda la interfaz para dar
-  // identidad visual consistente, en vez de emojis sueltos de distinto tamaño.
-  function crearChip(simbolo, colorFondo, colorTexto, tamano) {
-    var lado = tamano || '34px';
-    return crear('div', {
-      width: lado, height: lado, minWidth: lado,
-      borderRadius: T.radius.sm,
-      background: colorFondo,
-      color: colorTexto,
-      display: 'flex', alignItems: 'center', justifyContent: 'center',
-      fontSize: '1rem', fontWeight: '700'
-    }, simbolo);
-  }
-
-  function crearPanel(estilosExtra) {
-    var base = {
-      background: T.color.surface,
-      borderRadius: T.radius.md,
-      border: '1px solid ' + T.color.border,
-      boxShadow: T.shadow.card
-    };
-    for (var k in estilosExtra) { base[k] = estilosExtra[k]; }
-    return crear('div', base);
-  }
-
-  function crearEtiquetaSeccion(simbolo, texto) {
-    var fila = crear('div', { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '14px' });
-    fila.appendChild(crearChip(simbolo, T.color.primarySoft, T.color.primaryDark, '28px'));
-    fila.appendChild(crear('h3', {
-      margin: '0', color: T.color.ink, fontSize: '0.95rem', fontWeight: '700', letterSpacing: '0.01em'
-    }, texto));
-    return fila;
   }
 
   // --- Utilidades de fecha ----------------------------------------------
@@ -183,57 +164,63 @@ geotab.addin.sobreRevolucionPTO = function () {
     });
   }
 
-  // --- Obtiene la regla por nombre exacto (misma logica que _obtener_eventos_regla) ---
-  function obtenerIdRegla() {
+  // --- Busca las dos reglas (por ID y, de respaldo, por nombre exacto) --------
+  var reglasCache = null;
+  function obtenerReglas() {
+    if (reglasCache) return Promise.resolve(reglasCache);
     return apiCall('Get', { typeName: 'Rule' }).then(function (reglas) {
-      var objetivo = NOMBRE_REGLA_PTO.trim().toUpperCase();
-      var encontrada = null;
-      for (var i = 0; i < reglas.length; i++) {
-        var nombre = (reglas[i].name || '').trim().toUpperCase();
-        if (nombre === objetivo) { encontrada = reglas[i]; break; }
-      }
-      if (!encontrada) {
-        throw new Error("No se encontro la regla '" + NOMBRE_REGLA_PTO + "' en Geotab.");
-      }
-      return encontrada.id;
+      var encontradas = [];
+      REGLAS_PTO.forEach(function (def) {
+        var r = reglas.filter(function (x) { return x.id === def.id; })[0] ||
+          reglas.filter(function (x) { return (x.name || '').trim().toUpperCase() === def.nombre.toUpperCase(); })[0];
+        if (r) encontradas.push({ id: r.id, idDiagRpm: def.idDiagRpm });
+        else if (def.obligatoria) throw new Error("No se encontro la regla '" + def.nombre + "' en Geotab.");
+        else console.warn("Sobre-Revolución PTO: no se encontro la regla '" + def.nombre + "'; se sigue sin ella.");
+      });
+      reglasCache = encontradas;
+      return encontradas;
     });
   }
 
-  // --- Trae ExceptionEvent de la regla en el rango, filtra por duracion minima ---
-  function obtenerEventosCandidatos(idRegla, desdeUtc, hastaUtc) {
-    return apiCall('Get', {
-      typeName: 'ExceptionEvent',
-      search: {
-        ruleSearch: { id: idRegla },
-        fromDate: desdeUtc.toISOString(),
-        toDate: hastaUtc.toISOString()
-      }
-    }).then(function (eventos) {
-      var candidatos = [];
-      (eventos || []).forEach(function (ev) {
-        if (!ev.activeFrom || !ev.activeTo) return;
-        var desde = new Date(ev.activeFrom);
-        var hasta = new Date(ev.activeTo);
-        var duracionSeg = (hasta - desde) / 1000;
-        if (duracionSeg < DURACION_MINIMA_SEG) return;
-        var dev = ev.device;
-        var idVeh = (dev && dev.id) ? dev.id : dev;
-        candidatos.push({
-          idVehiculo: idVeh,
-          activeFrom: desde,
-          activeTo: hasta,
-          duracionSeg: duracionSeg,
-          clave: idVeh + '|' + ev.activeFrom
+  // --- Trae ExceptionEvent de las reglas en el rango, filtra por duracion minima ---
+  function obtenerEventosCandidatos(reglas, desdeUtc, hastaUtc) {
+    return Promise.all(reglas.map(function (regla) {
+      return apiCall('Get', {
+        typeName: 'ExceptionEvent',
+        search: {
+          ruleSearch: { id: regla.id },
+          fromDate: desdeUtc.toISOString(),
+          toDate: hastaUtc.toISOString()
+        }
+      }).then(function (eventos) {
+        var candidatos = [];
+        (eventos || []).forEach(function (ev) {
+          if (!ev.activeFrom || !ev.activeTo) return;
+          var desde = new Date(ev.activeFrom);
+          var hasta = new Date(ev.activeTo);
+          var duracionSeg = (hasta - desde) / 1000;
+          if (duracionSeg < DURACION_MINIMA_SEG) return;
+          var dev = ev.device;
+          var idVeh = (dev && dev.id) ? dev.id : dev;
+          candidatos.push({
+            idVehiculo: idVeh,
+            activeFrom: desde,
+            activeTo: hasta,
+            duracionSeg: duracionSeg,
+            idDiagRpm: regla.idDiagRpm,
+            clave: idVeh + '|' + ev.activeFrom
+          });
         });
+        return candidatos;
       });
-      return candidatos;
-    });
+    })).then(function (listas) { return [].concat.apply([], listas); });
   }
 
   // --- Confirma PTO cercano (+/- VENTANA_PTO_MIN) para cada candidato --------
-  // Misma logica que cruzar_con_pto / _filtrar_por_pto_cercano en Python: el PTO
-  // es un pulso, no se puede exigir sostenido, solo que haya aparecido cerca.
-  function confirmarPtoCercano(candidatos) {
+  // El PTO es un pulso, no se puede exigir sostenido. Cada candidato que queda lleva nivelPto: 'Confirmado' (pulso
+  // dentro del evento) o 'Probable' (pulso solo en los +/-3 min). 'diag' (opcional) recibe en diag.sinSenalPto los
+  // vehiculos cuyo PTO no reporta (ver HORAS_SIN_SENAL_PTO).
+  function confirmarPtoCercano(candidatos, diag) {
     if (candidatos.length === 0) return Promise.resolve([]);
 
     var vehiculosUnicos = [];
@@ -263,6 +250,17 @@ geotab.addin.sobreRevolucionPTO = function () {
         pulsosPorVehiculo[idVeh] = lecturas
           .filter(function (l) { return parseFloat(l.data) > 0; })
           .map(function (l) { return new Date(l.dateTime); });
+        if (diag) {
+          var propios = candidatos.filter(function (c) { return c.idVehiculo === idVeh; });
+          var ultimoEvento = propios.reduce(function (m, c) { return Math.max(m, c.activeFrom.getTime()); }, 0);
+          var ultimaLectura = lecturas.reduce(function (m, l) {
+            var t = new Date(l.dateTime).getTime();
+            return m === null || t > m ? t : m;
+          }, null);
+          if (ultimaLectura === null || ultimoEvento - ultimaLectura > HORAS_SIN_SENAL_PTO * 3600000) {
+            diag.sinSenalPto[idVeh] = { ultimaLectura: ultimaLectura === null ? null : new Date(ultimaLectura), eventos: propios.length };
+          }
+        }
       });
 
       var confirmados = [];
@@ -283,6 +281,8 @@ geotab.addin.sobreRevolucionPTO = function () {
           });
           c.ptoPulso = masCercano;
           c.ptoDeltaSeg = (masCercano - c.activeFrom) / 1000;
+          var dentro = pulsos.some(function (p) { return p >= c.activeFrom && p <= c.activeTo; });
+          c.nivelPto = dentro ? NIVEL_PTO.CONFIRMADO : NIVEL_PTO.PROBABLE;
           confirmados.push(c);
         }
       });
@@ -290,8 +290,57 @@ geotab.addin.sobreRevolucionPTO = function () {
     });
   }
 
+  // --- Descarta los eventos con el testigo de regeneracion DPF en 1 ----------
+  // Una regeneracion sube las RPM con el vehiculo quieto y no es culpa del operador. Cuenta si el testigo estaba en
+  // 1 al empezar el evento (ultima lectura <= inicio) o si pasa a 1 durante el evento. Sin lecturas = no se descarta.
+  function descartarRegeneracion(eventos, diag) {
+    if (eventos.length === 0) return Promise.resolve([]);
+    var vehiculosUnicos = [];
+    eventos.forEach(function (c) { if (vehiculosUnicos.indexOf(c.idVehiculo) === -1) vehiculosUnicos.push(c.idVehiculo); });
+    var llamadas = vehiculosUnicos.map(function (idVeh) {
+      var propios = eventos.filter(function (c) { return c.idVehiculo === idVeh; });
+      var desde = propios.reduce(function (m, c) { return Math.min(m, c.activeFrom.getTime()); }, Infinity) - VENTANA_REGEN_PREVIA_MS;
+      var hasta = propios.reduce(function (m, c) { return Math.max(m, c.activeTo.getTime()); }, 0);
+      return ['Get', {
+        typeName: 'StatusData',
+        search: {
+          diagnosticSearch: { id: ID_DIAGNOSTICO_REGEN },
+          deviceSearch: { id: idVeh },
+          fromDate: new Date(desde).toISOString(),
+          toDate: new Date(hasta).toISOString()
+        }
+      }];
+    });
+    return apiMultiCall(llamadas).then(function (resultados) {
+      var serie = {};
+      vehiculosUnicos.forEach(function (idVeh, i) {
+        serie[idVeh] = (resultados[i] || [])
+          .map(function (l) { return { t: new Date(l.dateTime).getTime(), v: parseFloat(l.data) }; })
+          .sort(function (a, b) { return a.t - b.t; });
+      });
+      return eventos.filter(function (c) {
+        var s = serie[c.idVehiculo] || [];
+        var ini = c.activeFrom.getTime(), fin = c.activeTo.getTime();
+        var previas = s.filter(function (x) { return x.t <= ini; });
+        var regenerando = (previas.length && previas[previas.length - 1].v === 1) ||
+          s.some(function (x) { return x.t > ini && x.t <= fin && x.v === 1; });
+        if (regenerando && diag) diag.descartadosRegen += 1;
+        return !regenerando;
+      });
+    });
+  }
+
   // --- Agrega el pico de RPM (+/- VENTANA_RPM_SEG) a cada evento confirmado --
+  // Cada regla usa su propio diagnostico de RPM (alta resolucion la general, estandar la de Mercedes).
   function agregarPicoRpm(eventosConfirmados) {
+    var porDiag = {};
+    eventosConfirmados.forEach(function (c) { (porDiag[c.idDiagRpm] = porDiag[c.idDiagRpm] || []).push(c); });
+    return Object.keys(porDiag).reduce(function (promesa, idDiag) {
+      return promesa.then(function () { return agregarPicoRpmDeDiagnostico(porDiag[idDiag], idDiag); });
+    }, Promise.resolve()).then(function () { return eventosConfirmados; });
+  }
+
+  function agregarPicoRpmDeDiagnostico(eventosConfirmados, idDiagRpm) {
     if (eventosConfirmados.length === 0) return Promise.resolve(eventosConfirmados);
 
     var vehiculosUnicos = [];
@@ -306,7 +355,7 @@ geotab.addin.sobreRevolucionPTO = function () {
       return ['Get', {
         typeName: 'StatusData',
         search: {
-          diagnosticSearch: { id: ID_DIAGNOSTICO_RPM },
+          diagnosticSearch: { id: idDiagRpm },
           deviceSearch: { id: idVeh },
           fromDate: desdeGlobal.toISOString(),
           toDate: hastaGlobal.toISOString()
@@ -362,6 +411,29 @@ geotab.addin.sobreRevolucionPTO = function () {
   }
 
   var mapaGruposCache = null; // se recarga una vez por sesion de la pagina, no por cada refresco
+  var padreGrupo = {};        // hijo -> padre, para los ancestros de cada vehiculo (filtro "Grupos")
+
+  // Filtro "Grupos" de la barra de MyGeotab. COPIA de _build_regeneracion_comun/ui.js:
+  // si se cambian alla, copiarlas de nuevo.
+  function gruposFiltroGeotab() {
+    var f = null;
+    try { f = state && typeof state.getGroupFilter === 'function' ? state.getGroupFilter() : null; } catch (e) { f = null; }
+    var ids = (f || []).map(function (g) { return (g && g.id) ? g.id : g; });
+    return !ids.length || ids.indexOf('GroupCompanyId') !== -1 ? null : ids;
+  }
+  function enFiltroGrupos(ancestros) {
+    var ids = gruposFiltroGeotab();
+    if (!ids || !ancestros) return true;
+    return ids.some(function (id) { return ancestros[id]; });
+  }
+  function ancestrosDe(gruposVehiculo) {
+    var a = {};
+    (gruposVehiculo || []).forEach(function (g) {
+      var gid = (g && g.id) ? g.id : g;
+      for (var d = 0; gid && d < 30; d++) { a[gid] = true; gid = padreGrupo[gid]; }
+    });
+    return a;
+  }
 
   function normalizarCiudad(nombre) {
     var n = (nombre || '').toUpperCase();
@@ -379,6 +451,7 @@ geotab.addin.sobreRevolucionPTO = function () {
       (grupos || []).forEach(function (g) { if (g && g.id) porId[g.id] = g; });
 
       function idDe(ref) { return (ref && ref.id) ? ref.id : ref; }
+      (grupos || []).forEach(function (g) { (g.children || []).forEach(function (h) { padreGrupo[idDe(h)] = g.id; }); });
 
       var raiz = (grupos || []).filter(function (g) { return g && typeof g.name === 'string'; })
         .find(function (g) { return g.name.trim().indexOf('*') === 0; });
@@ -464,7 +537,8 @@ geotab.addin.sobreRevolucionPTO = function () {
           marca: mt.marca,
           ciudad: mt.ciudad,
           tipologia: mt.tipologia,
-          referenciaMotor: referenciaMotorDeMarca(mt.marca)
+          referenciaMotor: referenciaMotorDeMarca(mt.marca),
+          ancestros: dev ? ancestrosDe(dev.groups) : null
         };
       });
       eventosConfirmados.forEach(function (c) {
@@ -478,6 +552,7 @@ geotab.addin.sobreRevolucionPTO = function () {
         c.ciudad = info.ciudad;
         c.tipologia = info.tipologia;
         c.referenciaMotor = info.referenciaMotor;
+        c.ancestros = info.ancestros || null;
         c.turno = clasificarTurno(c.activeFrom.getHours());
         c.claveVehiculo = c.nombreVehiculo + (c.placa ? ' - ' + c.placa : '');
       });
@@ -485,23 +560,22 @@ geotab.addin.sobreRevolucionPTO = function () {
     });
   }
 
-  // CAMBIO: la regla de Geotab sigue en 1300 RPM para TODAS las marcas (no se
-  // tocó -- ramificar por grupo dentro de una sola regla no es posible en
-  // Geotab). Mercedes (motor OM926) exige además este umbral propio, aplicado
-  // aca DESPUES de que la regla ya genero el candidato a 1300 -- mismo
-  // criterio que _filtrar_por_umbral_mercedes en telegram_alertas.py
-  // (decisión tomada con el usuario 2026-09-14). Si rpmPico es null (la
-  // consulta de RPM falló), NO se descarta -- mismo criterio de "fallar
-  // abierto" que el resto del add-in.
-  var UMBRAL_RPM_MERCEDES = 1500;
+  // (2026-11-30) Se quitó filtrarPorUmbralMercedes (Mercedes >= 1500 RPM): desde el 16-10 los Mercedes tienen su
+  // propia regla en Geotab que ya exige > 1600 RPM sostenido 30 s.
 
-  function filtrarPorUmbralMercedes(eventos) {
-    return eventos.filter(function (e) {
-      var marca = (e.marca || '').toLowerCase();
-      var esMercedesBajoUmbral = marca.indexOf('mercedes') !== -1 &&
-        e.rpmPico !== null && e.rpmPico !== undefined && e.rpmPico < UMBRAL_RPM_MERCEDES;
-      return !esMercedesBajoUmbral;
-    });
+  // Nombres de los vehiculos sin señal de PTO (pueden no tener ningun evento que mostrar, asi que no pasan por
+  // resolverVehiculos).
+  function nombresDeVehiculos(ids) {
+    if (ids.length === 0) return Promise.resolve({});
+    return apiMultiCall(ids.map(function (id) { return ['Get', { typeName: 'Device', search: { id: id } }]; }))
+      .then(function (respuestas) {
+        var nombres = {};
+        ids.forEach(function (id, i) {
+          var dev = (respuestas[i] || [])[0];
+          nombres[id] = dev ? (dev.name || id) + (dev.licensePlate ? ' - ' + dev.licensePlate : '') : id;
+        });
+        return nombres;
+      });
   }
 
   // --- Texto del cruce de PTO, mismo criterio que _revisar_regla_revolucion en telegram_alertas.py ---
@@ -679,29 +753,214 @@ geotab.addin.sobreRevolucionPTO = function () {
     return { codigo: partes[0], placa: partes.slice(1).join('-') };
   }
 
-  function construirControlTripulaciones(contenedor, onCargado) {
-    var panel = crear('div', {
-      display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
-      padding: '8px 22px', fontSize: '0.78rem', color: T.color.body
+  // ===========================================================================
+  // INTERFAZ (v2.1): mismo diseño que "Alertas por Severidad" -- encabezado de
+  // centro de control, 3 tarjetas KPI con borde de color, barra de control
+  // unificada y tarjetas por vehículo con filas teñidas por nivel. Piezas
+  // copiadas de _build_alertas_fallas/alertasFallas.js (D, ICONOS, crearIcono,
+  // crearSelectOscuro, crearTarjetaKpi...): si se cambian allá, copiarlas de nuevo.
+  // ===========================================================================
+  var D = {
+    // azul marino del diseño de Seguimiento de Temperatura v1.9 (estándar desde 2026-12-02)
+    bg: '#0D1526', panel: '#152036', panelAlt: '#121B2E', border: '#2A3A57', borderStrong: '#3B5078',
+    text: '#E2E8F0', textSoft: '#CBD5E1', muted: '#94A3B8', faint: '#64748B',
+    verde: '#00D084', rojo: '#FF4D4F', naranja: '#FAAD14',
+    sombra: '0 4px 14px rgba(0,0,0,0.25)'
+  };
+
+  // Confirmado se ve como ALTA de Alertas, Probable como MEDIA
+  var ESTILO_NIVEL_PTO = {
+    'Confirmado': { color: '#FF4D4F', fondo: 'rgba(255,77,79,0.18)', borde: 'rgba(255,77,79,0.45)', texto: '#FECACA', fila: 'rgba(255,77,79,0.10)', filaHover: 'rgba(255,77,79,0.17)' },
+    'Probable': { color: '#FAAD14', fondo: 'rgba(250,173,20,0.18)', borde: 'rgba(250,173,20,0.45)', texto: '#FDE68A', fila: 'rgba(250,173,20,0.08)', filaHover: 'rgba(250,173,20,0.15)' }
+  };
+
+  var ICONOS = {
+    alerta: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    circulo: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
+    barras: '<line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="16"/>',
+    calendario: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+    buscar: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    actualizar: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
+    hoja: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>'
+  };
+
+  function crearIcono(nombre, lado, color) {
+    var envoltorio = crear('span', { display: 'inline-flex', width: lado, height: lado, flex: 'none' });
+    if (color) envoltorio.style.color = color;
+    envoltorio.setAttribute('aria-hidden', 'true');
+    envoltorio.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="100%" height="100%" ' +
+      'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICONOS[nombre] + '</svg>';
+    return envoltorio;
+  }
+
+  function limpiarNodo(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+
+  // Animaciones por la Web Animations API: Geotab quita los <style> (no hay @keyframes).
+  function pulsar(el) {
+    if (el.animate) el.animate([{ transform: 'scale(1)', opacity: 0.7 }, { transform: 'scale(2.6)', opacity: 0 }],
+      { duration: 1600, iterations: Infinity, easing: 'ease-out' });
+  }
+  function girar(el) {
+    return el.animate ? el.animate([{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }], { duration: 900, iterations: Infinity }) : null;
+  }
+
+  // "1/12, 2:52 p. m." en hora de Bogotá; la fecha completa va en el title.
+  function fechaCorta(fecha) {
+    return fecha.toLocaleString('es-CO', { timeZone: 'America/Bogota', day: 'numeric', month: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true });
+  }
+  function horaCorta(fecha) {
+    return fecha.toLocaleTimeString('es-CO', { timeZone: 'America/Bogota', hour: 'numeric', minute: '2-digit', hour12: true });
+  }
+
+  // --- Estado de filtros (todo en el navegador, sin volver a consultar Geotab) ---
+  var eventosCache = [];
+  var filtroEstado = { texto: '', turno: 'Todos', ciudad: 'Todas', vehiculo: null, rpmMinimo: '', nivel: 'Todos' };
+  var diagnosticoCache = { sinSenal: [], descartadosRegen: 0 }; // avisos de calidad del dato de la ultima carga
+  var CLAVE_MODO_VISTA = 'sobreRevolucionPTO_modoVista';
+  var modoVista = (function () { try { return localStorage.getItem(CLAVE_MODO_VISTA) === 'cronologico' ? 'cronologico' : 'vehiculo'; } catch (e) { return 'vehiculo'; } })();
+
+  // ignorarNivel: las tarjetas KPI cuentan confirmados y probables aunque uno de los dos esté filtrado
+  function aplicarFiltros(eventos, ignorarNivel) {
+    var texto = filtroEstado.texto.trim().toLowerCase();
+    var rpmMin = parseFloat(filtroEstado.rpmMinimo);
+    var hayRpmMin = !isNaN(rpmMin) && filtroEstado.rpmMinimo !== '';
+    return eventos.filter(function (e) {
+      if (!enFiltroGrupos(e.ancestros)) return false;
+      if (texto && (e.claveVehiculo + ' ' + e.marca + ' ' + e.tipologia + ' ' + e.ciudad).toLowerCase().indexOf(texto) === -1) return false;
+      if (filtroEstado.turno !== 'Todos' && e.turno !== filtroEstado.turno) return false;
+      if (filtroEstado.ciudad !== 'Todas' && e.ciudad !== filtroEstado.ciudad) return false;
+      if (!ignorarNivel && filtroEstado.nivel !== 'Todos' && e.nivelPto !== filtroEstado.nivel) return false;
+      if (filtroEstado.vehiculo && e.claveVehiculo !== filtroEstado.vehiculo) return false;
+      if (hayRpmMin && (e.rpmPico === null || e.rpmPico < rpmMin)) return false;
+      return true;
     });
+  }
 
-    var textoEstado = crear('span');
-    function actualizarTextoEstado() {
-      if (tripulacionesMetaCache && tripulacionesCache.length) {
-        textoEstado.textContent = '📋 Tripulaciones: ' + tripulacionesMetaCache.nombreArchivo +
-          ' — ' + tripulacionesCache.length + ' turnos (cargado ' + tripulacionesMetaCache.cargadoEn + ')';
-        textoEstado.style.color = T.color.body;
-      } else {
-        textoEstado.textContent = '⚠️ Sin archivo de tripulaciones cargado — el conductor no se puede identificar.';
-        textoEstado.style.color = T.color.muted;
+  // El filtro de ciudad y el de nivel NO cuentan: el refresco automatico sigue aunque se elija una ciudad;
+  // solo se detiene con un filtro de analisis fino (texto, turno, vehiculo o piso de RPM) que un refetch pisaria.
+  function hayFiltrosQueBloqueanAutoRefresco() {
+    return !!(filtroEstado.texto || filtroEstado.turno !== 'Todos' || filtroEstado.vehiculo || filtroEstado.rpmMinimo);
+  }
+  function hayFiltrosActivos() {
+    return !!(filtroEstado.texto || filtroEstado.turno !== 'Todos' || filtroEstado.ciudad !== 'Todas' || filtroEstado.vehiculo || filtroEstado.rpmMinimo || filtroEstado.nivel !== 'Todos');
+  }
+
+  // --- Encabezado -------------------------------------------------------------
+  function construirEncabezado(contenedor) {
+    var barra = crear('div', {
+      display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px',
+      paddingBottom: '14px', marginBottom: '18px', borderBottom: '1px solid ' + D.border
+    });
+    var titulos = crear('div', { maxWidth: '820px' });
+    titulos.appendChild(crear('div', { fontSize: '0.68rem', letterSpacing: '0.14em', textTransform: 'uppercase', color: D.verde, fontWeight: '700' },
+      'Centro de control de telemetría'));
+    titulos.appendChild(crear('h2', { margin: '2px 0 0 0', fontSize: '1.5rem', fontWeight: '700', color: '#FFFFFF', letterSpacing: '0.01em' },
+      'Sobre-Revolución con PTO'));
+    titulos.appendChild(crear('p', { margin: '4px 0 0 0', color: D.muted, fontSize: '0.78rem', lineHeight: '1.45' },
+      'RPM > 1500 (Mercedes > 1600) sostenido 30 s con el vehículo detenido · PTO dentro del evento = Confirmado, en ±3 min = Probable · sin regeneraciones'));
+
+    // Panel de riesgo mecanico, colapsable (pedido 2026-09-17); recuerda si estaba abierto.
+    var abierto = cargarPreferenciaRiesgo();
+    var TEXTO_CERRADO = '¿Por qué importa esto? Riesgo mecánico y de costos', TEXTO_ABIERTO = 'Ocultar';
+    var enlace = crear('button', {
+      marginTop: '6px', padding: '0', background: 'transparent', border: 'none', cursor: 'pointer',
+      fontSize: '0.76rem', fontWeight: '600', color: '#FF8587', textDecoration: 'underline', fontFamily: T.font
+    }, abierto ? TEXTO_ABIERTO : TEXTO_CERRADO);
+    enlace.type = 'button';
+    var panelRiesgo = crear('div', {
+      marginTop: '8px', padding: '10px 12px', background: 'rgba(255,77,79,0.08)', border: '1px solid rgba(255,77,79,0.35)',
+      borderRadius: T.radius.sm, fontSize: '0.78rem', color: D.textSoft, lineHeight: '1.45', display: abierto ? 'block' : 'none'
+    }, 'Sostener el motor en RPM alto con la bomba hidráulica del compactador acoplada acelera el desgaste del sello y los ' +
+       'rodamientos de la bomba, reduciendo su vida útil y elevando el riesgo de una falla costosa e imprevista en plena ruta. ' +
+       'Cada evento repetido en el mismo vehículo es una señal operativa para corregir el hábito de conducción antes de que se ' +
+       'traduzca en un daño real al sistema hidráulico.');
+    enlace.addEventListener('click', function () {
+      var ahora = panelRiesgo.style.display === 'none';
+      panelRiesgo.style.display = ahora ? 'block' : 'none';
+      enlace.textContent = ahora ? TEXTO_ABIERTO : TEXTO_CERRADO;
+      guardarPreferenciaRiesgo(ahora);
+    });
+    titulos.appendChild(enlace);
+    titulos.appendChild(panelRiesgo);
+    barra.appendChild(titulos);
+
+    var estado = crear('div', { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', color: D.muted, paddingTop: '4px' });
+    var luz = crear('span', { position: 'relative', display: 'inline-block', width: '8px', height: '8px' });
+    var onda = crear('span', { position: 'absolute', top: '0', left: '0', width: '8px', height: '8px', borderRadius: '50%', background: D.verde });
+    pulsar(onda);
+    luz.appendChild(onda);
+    luz.appendChild(crear('span', { position: 'absolute', top: '0', left: '0', width: '8px', height: '8px', borderRadius: '50%', background: D.verde }));
+    estado.appendChild(luz);
+    elementos.textoActualizado = crear('span', {}, 'Cargando…');
+    estado.appendChild(elementos.textoActualizado);
+    barra.appendChild(estado);
+    contenedor.appendChild(barra);
+  }
+
+  // --- Controles oscuros ------------------------------------------------------
+  function estiloControl() {
+    return {
+      padding: '8px 12px', background: D.bg, border: '1px solid ' + D.borderStrong, borderRadius: T.radius.sm,
+      fontSize: '0.82rem', fontFamily: T.font, color: D.textSoft, outline: 'none', colorScheme: 'dark'
+    };
+  }
+
+  // Select con el borde en verde cuando tiene un filtro distinto al de por defecto.
+  function crearSelectOscuro(nombreAccesible, valorDefecto, onChange) {
+    var select = crear('select', estiloControl());
+    select.style.cursor = 'pointer';
+    select.setAttribute('aria-label', nombreAccesible);
+    function resaltar() { select.style.borderColor = select.value === valorDefecto ? D.borderStrong : D.verde; }
+    select.addEventListener('change', function () { resaltar(); onChange(select.value); });
+    return {
+      elemento: select,
+      poner: function (opciones, seleccion) {   // opciones: [{ valor, texto }]; conserva la selección si sigue existiendo
+        limpiarNodo(select);
+        opciones.forEach(function (o) {
+          var opcion = crear('option', { background: D.panel, color: D.text });
+          opcion.value = o.valor;
+          opcion.textContent = o.texto;
+          select.appendChild(opcion);
+        });
+        select.value = opciones.some(function (o) { return o.valor === seleccion; }) ? seleccion : valorDefecto;
+        resaltar();
+        return select.value;
       }
-    }
-    actualizarTextoEstado();
+    };
+  }
 
-    var inputArchivo = crear('input');
+  function describirRango(valorDesde, valorHasta) {
+    if (!modoHistorico) return 'Últimas ' + VENTANA_LIVE_HORAS + ' h – Ahora';
+    var d = new Date(valorDesde), h = new Date(valorHasta);
+    if (isNaN(d.getTime()) || isNaN(h.getTime())) return 'Elegir rango';
+    return fechaCorta(d) + ' – ' + fechaCorta(h);
+  }
+
+  // Tripulaciones: botón "Tripulaciones ●" (punto verde = cargado, naranja = falta), como el de Alertas.
+  function crearBotonTripulaciones(onCargado) {
+    var envoltorio = crear('div', { display: 'inline-flex' });
+    var boton = crear('button', {
+      display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '8px 14px', cursor: 'pointer',
+      background: D.panelAlt, border: '1px solid ' + D.borderStrong, borderRadius: T.radius.sm,
+      color: D.textSoft, fontSize: '0.82rem', fontFamily: T.font
+    });
+    boton.type = 'button';
+    boton.appendChild(crearIcono('hoja', '16px'));
+    boton.appendChild(crear('span', {}, 'Tripulaciones'));
+    var punto = crear('span', { width: '7px', height: '7px', borderRadius: '50%' });
+    boton.appendChild(punto);
+    function pintarEstado() {
+      var cargado = !!(tripulacionesMetaCache && tripulacionesCache.length);
+      punto.style.background = cargado ? D.verde : D.naranja;
+      boton.title = cargado
+        ? 'Tripulaciones: ' + tripulacionesMetaCache.nombreArchivo + ' — ' + tripulacionesCache.length + ' turnos (cargado ' + tripulacionesMetaCache.cargadoEn + '). Clic para cargar otro.'
+        : 'Sin archivo de tripulaciones: el conductor no se puede identificar. Clic para cargar el Excel.';
+    }
+    pintarEstado();
+
+    var inputArchivo = crear('input', { display: 'none' });
     inputArchivo.type = 'file';
     inputArchivo.accept = '.xlsx,.xls';
-    inputArchivo.style.display = 'none';
     inputArchivo.addEventListener('change', function () {
       var archivo = inputArchivo.files && inputArchivo.files[0];
       if (!archivo) return;
@@ -713,9 +972,8 @@ geotab.addin.sobreRevolucionPTO = function () {
             alert('No se encontraron filas validas en ese Excel (se esperan columnas PLACA, TRIPULACIÓN, FECHA, HORA INICIO, HORA FIN).');
             return;
           }
-          var meta = { nombreArchivo: archivo.name, cargadoEn: formatearFechaHora(new Date()), filas: turnos.length };
-          guardarTripulaciones(turnos, meta);
-          actualizarTextoEstado();
+          guardarTripulaciones(turnos, { nombreArchivo: archivo.name, cargadoEn: formatearFechaHora(new Date()), filas: turnos.length });
+          pintarEstado();
           if (onCargado) onCargado();
         } catch (e) {
           console.error('Error parseando archivo de tripulaciones:', e);
@@ -725,743 +983,613 @@ geotab.addin.sobreRevolucionPTO = function () {
       lector.readAsArrayBuffer(archivo);
       inputArchivo.value = '';
     });
-
-    var botonCargar = crear('button', {
-      padding: '6px 12px', borderRadius: T.radius.sm, fontSize: '0.76rem', fontWeight: '700',
-      cursor: 'pointer', background: 'transparent', color: T.color.primaryDark, border: '1px solid ' + T.color.primary
-    }, '📂 Cargar Excel de tripulaciones');
-    botonCargar.addEventListener('click', function () { inputArchivo.click(); });
-
-    panel.appendChild(textoEstado);
-    panel.appendChild(botonCargar);
-    panel.appendChild(inputArchivo);
-    contenedor.appendChild(panel);
+    boton.addEventListener('click', function () { inputArchivo.click(); });
+    envoltorio.appendChild(boton);
+    envoltorio.appendChild(inputArchivo);
+    return envoltorio;
   }
 
-  // --- Estado de filtros y orden, todo client-side (sin volver a consultar Geotab) ---
-  var eventosCache = [];
-  var filtroEstado = { texto: '', turno: 'Todos', ciudad: 'Todas', vehiculo: null, rpmMinimo: '' };
-  var ordenEstado = { columna: 'fecha', direccion: 'desc' };
-
-  function aplicarFiltros(eventos) {
-    var texto = filtroEstado.texto.trim().toLowerCase();
-    var rpmMin = parseFloat(filtroEstado.rpmMinimo);
-    var haySesionRpmMin = !isNaN(rpmMin) && filtroEstado.rpmMinimo !== '';
-
-    return eventos.filter(function (e) {
-      if (texto) {
-        var indice = (e.claveVehiculo + ' ' + e.marca + ' ' + e.tipologia + ' ' + e.ciudad).toLowerCase();
-        if (indice.indexOf(texto) === -1) return false;
-      }
-      if (filtroEstado.turno !== 'Todos' && e.turno !== filtroEstado.turno) return false;
-      if (filtroEstado.ciudad !== 'Todas' && e.ciudad !== filtroEstado.ciudad) return false;
-      if (filtroEstado.vehiculo && e.claveVehiculo !== filtroEstado.vehiculo) return false;
-      if (haySesionRpmMin && (e.rpmPico === null || e.rpmPico < rpmMin)) return false;
-      return true;
+  // --- Barra de control: rango, búsqueda, filtros, tripulaciones y Actualizar ---
+  function construirBarraControl(contenedor, onCambio) {
+    var panel = crear('div', {
+      display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between',
+      background: D.panel, border: '1px solid ' + D.border, borderRadius: T.radius.sm, padding: '12px', marginBottom: '14px'
     });
-  }
+    var izquierda = crear('div', { display: 'flex', flex: '1 1 0', minWidth: '0', flexWrap: 'wrap', gap: '12px', alignItems: 'center' });
+    var derecha = crear('div', { display: 'flex', flex: 'none', gap: '8px', alignItems: 'center' });
 
-  function ordenarEventos(eventos) {
-    var factor = ordenEstado.direccion === 'asc' ? 1 : -1;
-    return eventos.slice().sort(function (a, b) {
-      var va, vb;
-      if (ordenEstado.columna === 'duracion') { va = a.duracionSeg; vb = b.duracionSeg; }
-      else if (ordenEstado.columna === 'rpm') {
-        va = a.rpmPico === null ? -Infinity : a.rpmPico;
-        vb = b.rpmPico === null ? -Infinity : b.rpmPico;
-      } else if (ordenEstado.columna === 'movil') { va = a.nombreVehiculo; vb = b.nombreVehiculo; }
-      else if (ordenEstado.columna === 'placa') { va = a.placa || ''; vb = b.placa || ''; }
-      else if (ordenEstado.columna === 'turno') { va = a.turno; vb = b.turno; }
-      else if (ordenEstado.columna === 'marca') { va = a.marca; vb = b.marca; }
-      else if (ordenEstado.columna === 'ciudad') { va = a.ciudad; vb = b.ciudad; }
-      else if (ordenEstado.columna === 'tipologia') { va = a.tipologia; vb = b.tipologia; }
-      else { va = a.activeFrom; vb = b.activeFrom; }
+    // Rango de fechas: botón + ventana flotante. "Aplicar" = modo histórico (el refresco no toca las fechas);
+    // "Últimas 5 horas" = vuelve al modo en vivo.
+    var rangoGuardado = cargarRangoGuardado();
+    var inputDesde = crear('input', estiloControl());
+    inputDesde.type = 'datetime-local';
+    inputDesde.value = rangoGuardado.desde;
+    inputDesde.setAttribute('aria-label', 'Desde');
+    var inputHasta = crear('input', estiloControl());
+    inputHasta.type = 'datetime-local';
+    inputHasta.value = rangoGuardado.hasta;
+    inputHasta.setAttribute('aria-label', 'Hasta');
 
-      if (typeof va === 'string') {
-        return va.localeCompare(vb) * factor;
-      }
-      if (va < vb) return -1 * factor;
-      if (va > vb) return 1 * factor;
-      return 0;
+    var envFecha = crear('div', { position: 'relative' });
+    var botonFecha = crear('button', {
+      display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '8px 14px', cursor: 'pointer',
+      background: D.panelAlt, border: '1px solid ' + D.borderStrong, borderRadius: T.radius.sm,
+      color: D.textSoft, fontSize: '0.82rem', fontFamily: T.font
     });
-  }
-
-  // El filtro de ciudad NO cuenta aqui a proposito: el refresco automatico
-  // debe seguir corriendo aunque el usuario solo haya elegido una ciudad,
-  // y solo se detiene cuando hay un filtro de analisis mas fino en curso
-  // (texto, turno, vehiculo puntual o piso de RPM) que un refetch pisaria.
-  function hayFiltrosQueBloqueanAutoRefresco() {
-    return !!(filtroEstado.texto || filtroEstado.turno !== 'Todos' || filtroEstado.vehiculo || filtroEstado.rpmMinimo);
-  }
-
-  function hayFiltrosActivos() {
-    return !!(filtroEstado.texto || filtroEstado.turno !== 'Todos' || filtroEstado.ciudad !== 'Todas' || filtroEstado.vehiculo || filtroEstado.rpmMinimo);
-  }
-
-  // --- Barra de filtros interactiva (todo client-side, sin re-consultar Geotab) ---
-  function construirBarraFiltros(contenedor, onCambio) {
-    var panelExterno = crear('div', { padding: '14px 22px' });
-    var panel = crearPanel({ padding: '14px 18px', display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'flex-end' });
-
-    // Busqueda por movil/placa
-    var envBusqueda = crear('div', { display: 'flex', flexDirection: 'column', gap: '4px', flex: '1', minWidth: '180px' });
-    envBusqueda.appendChild(crear('label', {
-      fontSize: '0.7rem', fontWeight: '700', color: T.color.muted, textTransform: 'uppercase', letterSpacing: '0.04em'
-    }, 'Buscar móvil o placa'));
-    var inputBusqueda = crear('input');
-    inputBusqueda.type = 'text';
-    inputBusqueda.placeholder = 'Ej: 3095, GVT513, Foton, Compactador...';
-    aplicarEstilo(inputBusqueda, {
-      padding: '8px 10px', border: '1px solid ' + T.color.border, borderRadius: T.radius.sm,
-      fontSize: '0.85rem', color: T.color.ink
-    });
-    inputBusqueda.addEventListener('input', function () {
-      filtroEstado.texto = inputBusqueda.value;
-      onCambio();
-    });
-    envBusqueda.appendChild(inputBusqueda);
-
-    // Turno: botones tipo pastilla, uno activo a la vez
-    var envTurno = crear('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
-    envTurno.appendChild(crear('label', {
-      fontSize: '0.7rem', fontWeight: '700', color: T.color.muted, textTransform: 'uppercase', letterSpacing: '0.04em'
-    }, 'Turno'));
-    var filaTurnos = crear('div', { display: 'flex', gap: '6px' });
-    var botonesTurno = {};
-    ['Todos', 'T1', 'T2', 'T3'].forEach(function (turno) {
-      var boton = crear('button', {
-        padding: '7px 12px', borderRadius: T.radius.pill, fontSize: '0.78rem', fontWeight: '700',
-        cursor: 'pointer', transition: 'all 0.12s ease', border: '1px solid ' + T.color.border
-      }, turno);
-      boton.addEventListener('click', function () {
-        filtroEstado.turno = turno;
-        actualizarBotonesTurno();
-        onCambio();
-      });
-      botonesTurno[turno] = boton;
-      filaTurnos.appendChild(boton);
-    });
-    envTurno.appendChild(filaTurnos);
-
-    function actualizarBotonesTurno() {
-      Object.keys(botonesTurno).forEach(function (turno) {
-        var boton = botonesTurno[turno];
-        var activo = filtroEstado.turno === turno;
-        boton.style.background = activo ? T.color.primary : T.color.surface;
-        boton.style.color = activo ? '#FFFFFF' : T.color.body;
-        boton.style.borderColor = activo ? T.color.primary : T.color.border;
-      });
+    botonFecha.type = 'button';
+    botonFecha.appendChild(crearIcono('calendario', '16px'));
+    var textoRango = crear('span');
+    botonFecha.appendChild(textoRango);
+    envFecha.appendChild(botonFecha);
+    function actualizarTextoRango() {
+      textoRango.textContent = describirRango(inputDesde.value, inputHasta.value);
+      botonFecha.style.borderColor = modoHistorico ? D.verde : D.borderStrong;
     }
-    actualizarBotonesTurno();
+    actualizarTextoRango();
 
-    // Ciudad: desplegable, se repuebla dinamicamente segun las ciudades que
-    // realmente aparezcan en los datos cargados (ver actualizarOpcionesCiudad).
-    var envCiudad = crear('div', { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px' });
-    envCiudad.appendChild(crear('label', {
-      fontSize: '0.7rem', fontWeight: '700', color: T.color.muted, textTransform: 'uppercase', letterSpacing: '0.04em'
-    }, 'Ciudad'));
-    var selectCiudad = crear('select');
-    aplicarEstilo(selectCiudad, {
-      padding: '8px 10px', border: '1px solid ' + T.color.border, borderRadius: T.radius.sm,
-      fontSize: '0.85rem', color: T.color.ink, background: T.color.surface
+    var ventana = crear('div', {
+      display: 'none', flexDirection: 'column', gap: '10px', position: 'absolute', top: 'calc(100% + 6px)', left: '0',
+      zIndex: '30', minWidth: '270px', padding: '14px', background: D.panel, border: '1px solid ' + D.borderStrong,
+      borderRadius: T.radius.sm, boxShadow: '0 10px 30px rgba(0,0,0,0.5)'
     });
-    selectCiudad.addEventListener('change', function () {
-      filtroEstado.ciudad = selectCiudad.value;
-      onCambio();
-    });
-    envCiudad.appendChild(selectCiudad);
+    function campo(etiqueta, input) {
+      var env = crear('label', { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.72rem', color: D.muted, fontWeight: '600' }, etiqueta);
+      env.appendChild(input);
+      return env;
+    }
+    ventana.appendChild(campo('Desde', inputDesde));
+    ventana.appendChild(campo('Hasta', inputHasta));
+    var mensajeRango = crear('div', { display: 'none', fontSize: '0.74rem', color: '#FF8587' });
+    ventana.appendChild(mensajeRango);
+    var filaBotones = crear('div', { display: 'flex', gap: '8px' });
+    var botonAplicar = crear('button', {
+      flex: '1', padding: '8px 12px', background: D.verde, color: '#06210F', border: 'none',
+      borderRadius: T.radius.sm, fontWeight: '700', fontSize: '0.8rem', cursor: 'pointer'
+    }, 'Aplicar');
+    botonAplicar.type = 'button';
+    var botonVivo = crear('button', {
+      flex: '1', padding: '8px 12px', background: 'transparent', color: D.textSoft, border: '1px solid ' + D.borderStrong,
+      borderRadius: T.radius.sm, fontWeight: '600', fontSize: '0.8rem', cursor: 'pointer'
+    }, 'Últimas ' + VENTANA_LIVE_HORAS + ' horas');
+    botonVivo.type = 'button';
+    filaBotones.appendChild(botonAplicar);
+    filaBotones.appendChild(botonVivo);
+    ventana.appendChild(filaBotones);
+    envFecha.appendChild(ventana);
 
-    // RPM minimo
-    var envRpm = crear('div', { display: 'flex', flexDirection: 'column', gap: '4px', width: '130px' });
-    envRpm.appendChild(crear('label', {
-      fontSize: '0.7rem', fontWeight: '700', color: T.color.muted, textTransform: 'uppercase', letterSpacing: '0.04em'
-    }, 'RPM mínimo'));
-    var inputRpm = crear('input');
+    function cerrarVentana() { ventana.style.display = 'none'; }
+    botonFecha.addEventListener('click', function () {
+      if (ventana.style.display === 'none') { ventana.style.display = 'flex'; mensajeRango.style.display = 'none'; } else cerrarVentana();
+    });
+    document.addEventListener('mousedown', function (e) { if (!envFecha.contains(e.target)) cerrarVentana(); });
+    ventana.addEventListener('keydown', function (e) { if (e.key === 'Escape') cerrarVentana(); });
+    botonAplicar.addEventListener('click', function () {
+      var d = new Date(inputDesde.value), h = new Date(inputHasta.value), problema = null;
+      if (isNaN(d.getTime()) || isNaN(h.getTime())) problema = 'Completa las dos fechas.';
+      else if (d.getTime() >= h.getTime()) problema = '"Desde" debe ser anterior a "Hasta".';
+      if (problema) { mensajeRango.textContent = problema; mensajeRango.style.display = 'block'; return; }
+      modoHistorico = true;
+      guardarRango(inputDesde.value, inputHasta.value);
+      actualizarTextoRango();
+      cerrarVentana();
+      cargarYRenderizar(d, h);
+    });
+    botonVivo.addEventListener('click', function () { cerrarVentana(); modoHistorico = false; refrescarDatos(); });
+    izquierda.appendChild(envFecha);
+
+    // Búsqueda
+    var envBusqueda = crear('div', { position: 'relative', flex: '1 1 200px', minWidth: '180px' });
+    var iconoBusqueda = crearIcono('buscar', '16px', D.faint);
+    aplicarEstilo(iconoBusqueda, { position: 'absolute', left: '11px', top: '50%', marginTop: '-8px', pointerEvents: 'none' });
+    envBusqueda.appendChild(iconoBusqueda);
+    var inputBusqueda = crear('input', estiloControl());
+    aplicarEstilo(inputBusqueda, { width: '100%', boxSizing: 'border-box', paddingLeft: '34px' });
+    inputBusqueda.type = 'text';
+    inputBusqueda.placeholder = 'Buscar móvil, placa, marca, ciudad…';
+    inputBusqueda.setAttribute('aria-label', 'Buscar móvil, placa, marca o ciudad');
+    inputBusqueda.addEventListener('input', function () { filtroEstado.texto = inputBusqueda.value; onCambio(); });
+    inputBusqueda.addEventListener('focus', function () { inputBusqueda.style.borderColor = D.verde; });
+    inputBusqueda.addEventListener('blur', function () { inputBusqueda.style.borderColor = D.borderStrong; });
+    envBusqueda.appendChild(inputBusqueda);
+    izquierda.appendChild(envBusqueda);
+
+    // Filtros
+    var OPCIONES_NIVEL = [
+      { valor: 'Todos', texto: 'PTO: Todos' }, { valor: NIVEL_PTO.CONFIRMADO, texto: 'PTO: Confirmado' }, { valor: NIVEL_PTO.PROBABLE, texto: 'PTO: Probable' }
+    ];
+    var OPCIONES_TURNO = [
+      { valor: 'Todos', texto: 'Turno: Todos' }, { valor: 'T1', texto: 'Turno: T1 (Mañana)' },
+      { valor: 'T2', texto: 'Turno: T2 (Tarde)' }, { valor: 'T3', texto: 'Turno: T3 (Noche)' }
+    ];
+    var opcionesCiudad = [{ valor: 'Todas', texto: 'Todas las ciudades' }];
+    var selectCiudad = crearSelectOscuro('Ciudad', 'Todas', function (v) { filtroEstado.ciudad = v; onCambio(); });
+    selectCiudad.poner(opcionesCiudad, 'Todas');
+    var selectNivel = crearSelectOscuro('Nivel de PTO', 'Todos', function (v) { filtroEstado.nivel = v; onCambio(); });
+    selectNivel.poner(OPCIONES_NIVEL, 'Todos');
+    selectNivel.elemento.title = AYUDA_NIVEL_PTO.Confirmado + ' ' + AYUDA_NIVEL_PTO.Probable;
+    var selectTurno = crearSelectOscuro('Turno', 'Todos', function (v) { filtroEstado.turno = v; onCambio(); });
+    selectTurno.poner(OPCIONES_TURNO, 'Todos');
+    var inputRpm = crear('input', estiloControl());
+    aplicarEstilo(inputRpm, { width: '110px', boxSizing: 'border-box' });
     inputRpm.type = 'number';
-    inputRpm.placeholder = 'Ej: 1500';
-    aplicarEstilo(inputRpm, {
-      padding: '8px 10px', border: '1px solid ' + T.color.border, borderRadius: T.radius.sm,
-      fontSize: '0.85rem', color: T.color.ink
-    });
+    inputRpm.min = '0';
+    inputRpm.step = '50';
+    inputRpm.placeholder = 'RPM mínimo';
+    inputRpm.setAttribute('aria-label', 'RPM mínimo');
     inputRpm.addEventListener('input', function () {
       filtroEstado.rpmMinimo = inputRpm.value;
+      inputRpm.style.borderColor = inputRpm.value ? D.verde : D.borderStrong;
       onCambio();
     });
-    envRpm.appendChild(inputRpm);
+    izquierda.appendChild(selectCiudad.elemento);
+    izquierda.appendChild(selectNivel.elemento);
+    izquierda.appendChild(selectTurno.elemento);
+    izquierda.appendChild(inputRpm);
 
-    // Limpiar filtros
     var botonLimpiar = crear('button', {
-      padding: '8px 14px', borderRadius: T.radius.sm, fontSize: '0.8rem', fontWeight: '700',
-      cursor: 'pointer', background: 'transparent', color: T.color.body, border: '1px solid ' + T.color.border
+      padding: '8px 12px', background: 'transparent', border: 'none', color: D.muted,
+      fontSize: '0.8rem', fontWeight: '600', cursor: 'pointer', textDecoration: 'underline'
     }, 'Limpiar filtros');
+    botonLimpiar.type = 'button';
     botonLimpiar.addEventListener('click', function () {
-      filtroEstado.texto = ''; filtroEstado.turno = 'Todos'; filtroEstado.ciudad = 'Todas';
-      filtroEstado.vehiculo = null; filtroEstado.rpmMinimo = '';
-      inputBusqueda.value = ''; inputRpm.value = ''; selectCiudad.value = 'Todas';
-      actualizarBotonesTurno();
-      onCambio();
-    });
-
-    panel.appendChild(envBusqueda);
-    panel.appendChild(envTurno);
-    panel.appendChild(envCiudad);
-    panel.appendChild(envRpm);
-    panel.appendChild(botonLimpiar);
-    panelExterno.appendChild(panel);
-
-    // Chip de "filtrando por vehiculo X" -- aparece solo cuando se hace clic en una barra de la grafica
-    var chipVehiculo = crear('div', { marginTop: '10px', display: 'none', alignItems: 'center', gap: '8px' });
-    var textoChip = crear('span', {
-      fontSize: '0.78rem', color: T.color.primaryDark, background: T.color.primarySoft,
-      padding: '5px 10px', borderRadius: T.radius.pill, fontWeight: '600'
-    });
-    var botonQuitarChip = crear('button', {
-      background: 'transparent', border: 'none', color: T.color.primaryDark, cursor: 'pointer',
-      fontSize: '0.78rem', fontWeight: '700', textDecoration: 'underline'
-    }, 'Quitar filtro');
-    botonQuitarChip.addEventListener('click', function () {
-      filtroEstado.vehiculo = null;
+      filtroEstado.texto = ''; filtroEstado.ciudad = 'Todas'; filtroEstado.vehiculo = null;
+      filtroEstado.turno = 'Todos'; filtroEstado.nivel = 'Todos'; filtroEstado.rpmMinimo = '';
+      inputBusqueda.value = ''; inputRpm.value = ''; inputRpm.style.borderColor = D.borderStrong;
+      selectCiudad.poner(opcionesCiudad, 'Todas');
+      selectNivel.poner(OPCIONES_NIVEL, 'Todos');
+      selectTurno.poner(OPCIONES_TURNO, 'Todos');
       chipVehiculo.style.display = 'none';
       onCambio();
     });
+    izquierda.appendChild(botonLimpiar);
+
+    derecha.appendChild(crearBotonTripulaciones(onCambio));
+    var botonActualizar = crear('button', {
+      display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '9px 18px', cursor: 'pointer',
+      background: 'linear-gradient(180deg, #19E39A 0%, #00B873 100%)', color: '#04281C', border: '1px solid rgba(94,234,176,0.6)',
+      borderRadius: '8px', boxShadow: '0 0 18px rgba(0,208,132,0.45)', fontWeight: '700', fontSize: '0.84rem', fontFamily: T.font
+    });
+    botonActualizar.type = 'button';
+    botonActualizar.title = 'Vuelve a las últimas ' + VENTANA_LIVE_HORAS + ' horas y trae los datos de nuevo';
+    var iconoActualizar = crearIcono('actualizar', '16px');
+    botonActualizar.appendChild(iconoActualizar);
+    botonActualizar.appendChild(crear('span', {}, 'Actualizar'));
+    // "Actualizar" siempre vuelve al modo en vivo: es la forma explicita de decir "ya termine con el rango historico".
+    botonActualizar.addEventListener('click', function () { modoHistorico = false; refrescarDatos(); });
+    derecha.appendChild(botonActualizar);
+
+    panel.appendChild(izquierda);
+    panel.appendChild(derecha);
+    contenedor.appendChild(panel);
+
+    // Chip "Filtrando por: <vehículo>" (clic en un reincidente o en el vehículo de la tabla)
+    var chipVehiculo = crear('div', { display: 'none', alignItems: 'center', gap: '10px', margin: '-4px 0 14px 0' });
+    var textoChip = crear('span', {
+      fontSize: '0.78rem', color: D.verde, background: 'rgba(0,208,132,0.12)', border: '1px solid rgba(0,208,132,0.35)',
+      padding: '5px 12px', borderRadius: T.radius.pill, fontWeight: '600'
+    });
+    var botonQuitarChip = crear('button', {
+      background: 'transparent', border: 'none', color: D.muted, cursor: 'pointer', fontSize: '0.78rem', fontWeight: '600', textDecoration: 'underline'
+    }, 'Quitar filtro');
+    botonQuitarChip.type = 'button';
+    botonQuitarChip.addEventListener('click', function () { filtroEstado.vehiculo = null; chipVehiculo.style.display = 'none'; onCambio(); });
     chipVehiculo.appendChild(textoChip);
     chipVehiculo.appendChild(botonQuitarChip);
-    panelExterno.appendChild(chipVehiculo);
+    contenedor.appendChild(chipVehiculo);
 
-    contenedor.appendChild(panelExterno);
-
+    var animacionGiro = null;
     return {
-      mostrarChipVehiculo: function (nombreVehiculo) {
-        textoChip.textContent = '🚚 Filtrando por: ' + nombreVehiculo;
-        chipVehiculo.style.display = 'flex';
+      inputDesde: inputDesde,
+      inputHasta: inputHasta,
+      actualizarTextoRango: actualizarTextoRango,
+      marcarCargando: function (cargando) {
+        botonActualizar.disabled = cargando;
+        botonAplicar.disabled = cargando;
+        botonActualizar.style.opacity = cargando ? '0.65' : '1';
+        botonActualizar.style.cursor = cargando ? 'wait' : 'pointer';
+        if (cargando && !animacionGiro) animacionGiro = girar(iconoActualizar);
+        if (!cargando && animacionGiro) { animacionGiro.cancel(); animacionGiro = null; }
       },
+      mostrarChipVehiculo: function (nombre) { textoChip.textContent = 'Filtrando por: ' + nombre; chipVehiculo.style.display = 'flex'; },
       ocultarChipVehiculo: function () { chipVehiculo.style.display = 'none'; },
-      // Repuebla el desplegable de ciudad segun las ciudades presentes en
-      // eventosCache, conservando la seleccion actual si sigue siendo valida.
-      actualizarOpcionesCiudad: function (ciudadesDisponibles) {
-        var seleccionPrevia = selectCiudad.value || 'Todas';
-        selectCiudad.innerHTML = '';
-        var opcionTodas = crear('option');
-        opcionTodas.value = 'Todas';
-        opcionTodas.textContent = 'Todas';
-        selectCiudad.appendChild(opcionTodas);
-        ciudadesDisponibles.forEach(function (ciudad) {
-          var opcion = crear('option');
-          opcion.value = ciudad;
-          opcion.textContent = ciudad;
-          selectCiudad.appendChild(opcion);
-        });
-        var siguenValida = seleccionPrevia === 'Todas' || ciudadesDisponibles.indexOf(seleccionPrevia) !== -1;
-        selectCiudad.value = siguenValida ? seleccionPrevia : 'Todas';
-        filtroEstado.ciudad = selectCiudad.value;
-      }
+      actualizarOpcionesCiudad: function (ciudades) {
+        opcionesCiudad = [{ valor: 'Todas', texto: 'Todas las ciudades' }].concat(ciudades.map(function (c) { return { valor: c, texto: c }; }));
+        filtroEstado.ciudad = selectCiudad.poner(opcionesCiudad, filtroEstado.ciudad);
+      },
+      seleccionarNivel: function (nivel) { filtroEstado.nivel = selectNivel.poner(OPCIONES_NIVEL, nivel); }
     };
   }
 
-  // --- Construccion visual ---------------------------------------------------
-  function crearCampoFecha(etiquetaTexto, valorInicial) {
-    var envoltorio = crear('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
-    envoltorio.appendChild(crear('label', {
-      fontSize: '0.7rem', fontWeight: '700', color: T.color.muted,
-      textTransform: 'uppercase', letterSpacing: '0.04em'
-    }, etiquetaTexto));
-    var input = crear('input');
-    input.type = 'datetime-local';
-    input.value = valorInicial;
-    aplicarEstilo(input, {
-      padding: '8px 10px', border: '1px solid ' + T.color.border, borderRadius: T.radius.sm,
-      fontSize: '0.85rem', color: T.color.ink, background: T.color.surface
-    });
-    input.addEventListener('focus', function () { input.style.borderColor = T.color.primary; });
-    input.addEventListener('blur', function () { input.style.borderColor = T.color.border; });
-    envoltorio.appendChild(input);
-    return { envoltorio: envoltorio, input: input };
+  var barraFiltrosRefs = null;
+
+  function filtrarPorVehiculo(clave) {
+    filtroEstado.vehiculo = filtroEstado.vehiculo === clave ? null : clave;
+    if (filtroEstado.vehiculo) barraFiltrosRefs.mostrarChipVehiculo(clave.split(' - ')[0]);
+    else barraFiltrosRefs.ocultarChipVehiculo();
+    actualizarVista();
   }
 
-  function construirEncabezado(contenedor) {
-    var encabezado = crear('div', {
-      padding: '18px 22px',
-      background: T.color.surface,
-      borderBottom: '1px solid ' + T.color.border,
-      position: 'sticky', top: '0', zIndex: '5'
-    });
+  // --- Tarjetas KPI + reincidentes --------------------------------------------
 
-    var filaTitulo = crear('div', { display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px' });
-    filaTitulo.appendChild(crearChip('🏎️', T.color.primarySoft, T.color.primaryDark, '38px'));
-
-    var bloqueTexto = crear('div');
-    bloqueTexto.appendChild(crear('h2', {
-      margin: '0', color: T.color.ink, fontSize: '1.25rem', fontWeight: '800', letterSpacing: '-0.01em'
-    }, 'Sobre-Revolución con PTO'));
-    bloqueTexto.appendChild(crear('p', {
-      margin: '2px 0 0 0', color: T.color.body, fontSize: '0.82rem'
-    }, 'RPM > 1300 sostenido 30s con el vehículo detenido · PTO confirmado por cercanía (±3 min)'));
-
-    // --- Panel de riesgo mecanico, colapsable (pedido 2026-09-17) ---------
-    // Recuerda el estado (expandido/colapsado) por viewer via localStorage,
-    // igual que el resto de preferencias de este addin -- para un supervisor
-    // que ya lo sabe de memoria, no debe reaparecer expandido cada vez.
-    var expandidoInicial = cargarPreferenciaRiesgo();
-    var TEXTO_CERRADO = '⚠️ ¿Por qué importa esto? — riesgo mecánico y de costos';
-    var TEXTO_ABIERTO = '▲ Ocultar';
-    var enlaceRiesgo = crear('a', {
-      display: 'inline-block', marginTop: '6px', fontSize: '0.76rem', fontWeight: '700',
-      color: T.color.danger, textDecoration: 'none', cursor: 'pointer'
-    }, expandidoInicial ? TEXTO_ABIERTO : TEXTO_CERRADO);
-    var panelRiesgo = crear('div', {
-      marginTop: '8px', padding: '10px 12px', background: T.color.dangerSoft,
-      border: '1px solid ' + T.color.dangerBorder, borderRadius: T.radius.sm,
-      fontSize: '0.78rem', color: T.color.ink, lineHeight: '1.45', maxWidth: '640px',
-      display: expandidoInicial ? 'block' : 'none'
-    }, 'Sostener el motor en RPM alto con la bomba hidráulica del compactador acoplada acelera el ' +
-       'desgaste del sello y los rodamientos de la bomba, reduciendo su vida útil y elevando el riesgo ' +
-       'de una falla costosa e imprevista en plena ruta. Cada evento repetido en el mismo vehículo es ' +
-       'una señal operativa para corregir el hábito de conducción antes de que se traduzca en un daño ' +
-       'real al sistema hidráulico.');
-    enlaceRiesgo.addEventListener('click', function () {
-      var expandidoAhora = panelRiesgo.style.display !== 'none';
-      var nuevoEstado = !expandidoAhora;
-      panelRiesgo.style.display = nuevoEstado ? 'block' : 'none';
-      enlaceRiesgo.textContent = nuevoEstado ? TEXTO_ABIERTO : TEXTO_CERRADO;
-      guardarPreferenciaRiesgo(nuevoEstado);
-    });
-    bloqueTexto.appendChild(enlaceRiesgo);
-    bloqueTexto.appendChild(panelRiesgo);
-
-    filaTitulo.appendChild(bloqueTexto);
-
-    var rango = cargarRangoGuardado();
-    var campoDesde = crearCampoFecha('Desde', rango.desde);
-    var campoHasta = crearCampoFecha('Hasta', rango.hasta);
-
-    var botonActualizar = crear('button', {
-      alignSelf: 'flex-end',
-      padding: '9px 18px',
-      background: T.color.primary,
-      color: '#FFFFFF',
-      border: 'none',
-      borderRadius: T.radius.sm,
-      fontWeight: '700',
-      fontSize: '0.85rem',
-      cursor: 'pointer',
-      transition: 'background 0.15s ease, transform 0.1s ease'
-    }, 'Actualizar');
-    botonActualizar.addEventListener('mouseenter', function () { botonActualizar.style.background = T.color.primaryDark; });
-    botonActualizar.addEventListener('mouseleave', function () { botonActualizar.style.background = T.color.primary; });
-    botonActualizar.addEventListener('mousedown', function () { botonActualizar.style.transform = 'scale(0.97)'; });
-    botonActualizar.addEventListener('mouseup', function () { botonActualizar.style.transform = 'scale(1)'; });
-    botonActualizar.addEventListener('click', function () {
-      // "Actualizar" siempre vuelve al modo en vivo -- si el usuario venia de
-      // revisar un rango historico con "Filtrar fechas", este boton es la
-      // forma explicita de decir "ya termine, quiero ver lo actual otra vez".
-      modoHistorico = false;
-      refrescarDatos();
-    });
-
-    // Boton secundario: respeta las fechas que el usuario haya escrito a mano
-    // en los campos Desde/Hasta, sin pisarlas con "ultima hora" -- para
-    // revisar un rango historico especifico (ej. varios dias atras). Activa
-    // el modo historico, asi el refresco automatico y "Actualizar" no se lo
-    // pisan solos mientras lo esta revisando (ver modoHistorico).
-    var botonFiltrar = crear('button', {
-      alignSelf: 'flex-end',
-      padding: '9px 18px',
-      background: T.color.surface,
-      color: T.color.primaryDark,
-      border: '1px solid ' + T.color.primary,
-      borderRadius: T.radius.sm,
-      fontWeight: '700',
-      fontSize: '0.85rem',
-      cursor: 'pointer',
-      transition: 'background 0.15s ease, transform 0.1s ease'
-    }, 'Filtrar fechas');
-    botonFiltrar.addEventListener('mouseenter', function () { botonFiltrar.style.background = T.color.primarySoft; });
-    botonFiltrar.addEventListener('mouseleave', function () { botonFiltrar.style.background = T.color.surface; });
-    botonFiltrar.addEventListener('mousedown', function () { botonFiltrar.style.transform = 'scale(0.97)'; });
-    botonFiltrar.addEventListener('mouseup', function () { botonFiltrar.style.transform = 'scale(1)'; });
-    botonFiltrar.addEventListener('click', function () {
-      modoHistorico = true;
-      guardarRango(campoDesde.input.value, campoHasta.input.value);
-      cargarYRenderizar(new Date(campoDesde.input.value), new Date(campoHasta.input.value));
-    });
-
-    var filaFiltros = crear('div', { display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'flex-end' });
-    filaFiltros.appendChild(campoDesde.envoltorio);
-    filaFiltros.appendChild(campoHasta.envoltorio);
-    filaFiltros.appendChild(botonFiltrar);
-    filaFiltros.appendChild(botonActualizar);
-
-    encabezado.appendChild(filaTitulo);
-    encabezado.appendChild(filaFiltros);
-    contenedor.appendChild(encabezado);
-
-    return {
-      inputDesde: campoDesde.input, inputHasta: campoHasta.input,
-      botonActualizar: botonActualizar, botonFiltrar: botonFiltrar
-    };
+  // '#RRGGBB' + opacidad -> 'rgba(...)' (degradados y bordes de las tarjetas KPI)
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return 'rgba(' + (n >> 16 & 255) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')';
   }
 
-  function construirTarjetaKpi(simbolo, valor, etiqueta) {
-    var tarjeta = crearPanel({
-      padding: '16px 18px',
-      flex: '1',
-      minWidth: '170px',
-      display: 'flex',
-      alignItems: 'center',
-      gap: '14px',
-      transition: 'box-shadow 0.15s ease, transform 0.15s ease',
-      cursor: 'default'
+  function crearTarjetaKpi(color, titulo, icono, alClic) {
+    var tarjeta = crear('div', {
+      display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '12px', minHeight: '108px',
+      background: 'linear-gradient(135deg, ' + hexA(color, 0.24) + ' 0%, ' + hexA(color, 0.05) + ' 100%), ' + D.panel,
+      border: '1px solid ' + hexA(color, 0.55), borderRadius: '10px', padding: '16px 18px',
+      boxShadow: '0 0 16px ' + hexA(color, 0.12) + ', inset 0 1px 0 rgba(255,255,255,0.04)', cursor: alClic ? 'pointer' : 'default'
     });
-    tarjeta.appendChild(crearChip(simbolo, T.color.primarySoft, T.color.primaryDark, '40px'));
-
-    var bloqueTexto = crear('div');
-    bloqueTexto.appendChild(crear('div', {
-      fontSize: '1.7rem', fontWeight: '800', color: T.color.ink,
-      fontVariantNumeric: 'tabular-nums', lineHeight: '1.1'
-    }, valor));
-    bloqueTexto.appendChild(crear('div', {
-      fontSize: '0.75rem', color: T.color.body, fontWeight: '600', marginTop: '2px'
-    }, etiqueta));
-    tarjeta.appendChild(bloqueTexto);
-
-    tarjeta.addEventListener('mouseenter', function () {
-      tarjeta.style.boxShadow = T.shadow.hover;
-      tarjeta.style.transform = 'translateY(-1px)';
+    var cabecera = crear('div', {
+      display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px',
+      color: D.muted, fontSize: '0.72rem', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.06em'
     });
-    tarjeta.addEventListener('mouseleave', function () {
-      tarjeta.style.boxShadow = T.shadow.card;
-      tarjeta.style.transform = 'translateY(0)';
+    cabecera.appendChild(crear('span', {}, titulo));
+    var cajaIcono = crear('div', {
+      flex: 'none', width: '44px', height: '44px', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center',
+      background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', boxShadow: '0 2px 8px rgba(0,0,0,0.3)'
     });
-    return tarjeta;
+    cajaIcono.appendChild(crearIcono(icono, '24px', color));
+    cabecera.appendChild(cajaIcono);
+    var cuerpo = crear('div');
+    tarjeta.appendChild(cabecera);
+    tarjeta.appendChild(cuerpo);
+    if (alClic) {
+      tarjeta.addEventListener('click', alClic);
+      tarjeta.addEventListener('mouseenter', function () { tarjeta.style.borderColor = color; });
+      tarjeta.addEventListener('mouseleave', function () { tarjeta.style.borderColor = hexA(color, 0.55); });
+    }
+    return { tarjeta: tarjeta, cuerpo: cuerpo };
   }
 
+  function crearNumeroKpi(valor, unidad) {
+    var fila = crear('div', { display: 'flex', alignItems: 'baseline', gap: '8px' });
+    fila.appendChild(crear('span', { fontSize: '2.3rem', fontWeight: '700', color: '#FFFFFF', lineHeight: '1', fontVariantNumeric: 'tabular-nums' }, String(valor)));
+    fila.appendChild(crear('span', { fontSize: '0.9rem', color: D.faint }, unidad));
+    return fila;
+  }
+
+  function contarVehiculos(lista) {
+    var vistos = {};
+    lista.forEach(function (e) { vistos[e.idVehiculo] = true; });
+    return Object.keys(vistos).length;
+  }
+
+  function construirKpis(contenedor, eventos) {
+    var confirmados = eventos.filter(function (e) { return e.nivelPto === NIVEL_PTO.CONFIRMADO; });
+    var probables = eventos.filter(function (e) { return e.nivelPto === NIVEL_PTO.PROBABLE; });
+    var rpmMax = null, segundos = 0;
+    eventos.forEach(function (e) {
+      if (e.rpmPico !== null && (rpmMax === null || e.rpmPico > rpmMax)) rpmMax = e.rpmPico;
+      segundos += e.duracionSeg || 0;
+    });
+    function alternarNivel(nivel) {
+      return function () { barraFiltrosRefs.seleccionarNivel(filtroEstado.nivel === nivel ? 'Todos' : nivel); actualizarVista(); };
+    }
+    function textoVehiculos(n) { return n + (n === 1 ? ' vehículo' : ' vehículos'); }
+
+    var fila = crear('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '14px', marginBottom: '12px' });
+
+    var kConf = crearTarjetaKpi(D.rojo, 'Confirmados (PTO dentro del evento)', 'alerta', alternarNivel(NIVEL_PTO.CONFIRMADO));
+    kConf.cuerpo.appendChild(crearNumeroKpi(confirmados.length, confirmados.length === 1 ? 'evento' : 'eventos'));
+    kConf.cuerpo.appendChild(crear('div', { fontSize: '0.78rem', color: D.muted, marginTop: '6px' },
+      textoVehiculos(contarVehiculos(confirmados)) + ' · compactando con RPM alta'));
+    kConf.tarjeta.title = AYUDA_NIVEL_PTO.Confirmado + ' Clic para ver solo estos.';
+
+    var kProb = crearTarjetaKpi(D.naranja, 'Probables (PTO en ±3 min)', 'circulo', alternarNivel(NIVEL_PTO.PROBABLE));
+    kProb.cuerpo.appendChild(crearNumeroKpi(probables.length, probables.length === 1 ? 'evento' : 'eventos'));
+    kProb.cuerpo.appendChild(crear('div', { fontSize: '0.78rem', color: D.muted, marginTop: '6px' },
+      textoVehiculos(contarVehiculos(probables)) + ' · seguimiento'));
+    kProb.tarjeta.title = AYUDA_NIVEL_PTO.Probable + ' Clic para ver solo estos.';
+
+    var kTot = crearTarjetaKpi(D.verde, 'Vehículos involucrados', 'barras');
+    kTot.cuerpo.appendChild(crearNumeroKpi(contarVehiculos(eventos), contarVehiculos(eventos) === 1 ? 'vehículo' : 'vehículos'));
+    if (eventos.length) {
+      var barra = crear('div', { display: 'flex', height: '6px', borderRadius: '3px', overflow: 'hidden', margin: '10px 0 8px 0', background: D.border });
+      barra.appendChild(crear('div', { width: (confirmados.length / eventos.length * 100) + '%', background: D.rojo }));
+      barra.appendChild(crear('div', { width: (probables.length / eventos.length * 100) + '%', background: D.naranja }));
+      kTot.cuerpo.appendChild(barra);
+    }
+    kTot.cuerpo.appendChild(crear('div', { fontSize: '0.76rem', color: D.textSoft },
+      'RPM máximo ' + (rpmMax !== null ? rpmMax.toFixed(0) : 'N/D') + ' · Tiempo total ' + formatearDuracionTotal(segundos)));
+
+    fila.appendChild(kConf.tarjeta);
+    fila.appendChild(kProb.tarjeta);
+    fila.appendChild(kTot.tarjeta);
+    contenedor.appendChild(fila);
+
+    // Más reincidentes (reemplaza la gráfica Top 5): clic = filtrar por ese vehículo
+    var conteo = {};
+    eventos.forEach(function (e) { conteo[e.claveVehiculo] = (conteo[e.claveVehiculo] || 0) + 1; });
+    var top = Object.keys(conteo).sort(function (a, b) { return conteo[b] - conteo[a]; }).slice(0, 5);
+    if (!top.length) return;
+    var chips = crear('div', { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', marginBottom: '16px' });
+    chips.appendChild(crear('span', { fontSize: '0.76rem', color: D.muted, marginRight: '2px' }, 'Más reincidentes:'));
+    top.forEach(function (clave, i) {
+      var activo = filtroEstado.vehiculo === clave;
+      var chip = crear('button', {
+        padding: '5px 12px', borderRadius: T.radius.pill, cursor: 'pointer', fontFamily: T.font, fontSize: '0.76rem', fontWeight: '600',
+        background: activo ? 'rgba(0,208,132,0.12)' : D.panel, color: activo ? D.verde : D.textSoft,
+        border: '1px solid ' + (activo ? 'rgba(0,208,132,0.5)' : D.borderStrong)
+      }, (i + 1) + '. ' + clave.split(' - ')[0] + ' · ' + conteo[clave]);
+      chip.type = 'button';
+      chip.title = 'Clic para ver solo los eventos de este vehículo';
+      chip.addEventListener('click', function () { filtrarPorVehiculo(clave); });
+      chips.appendChild(chip);
+    });
+    contenedor.appendChild(chips);
+  }
+
+  // --- Avisos de calidad del dato (2026-11-30): lo que no se puede medir se dice ---
+  function construirAvisosDato(contenedor) {
+    var d = diagnosticoCache;
+    if (!d.sinSenal.length && !d.descartadosRegen) return;
+    var panel = crear('div', {
+      display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '14px', padding: '12px 16px',
+      background: D.panel, border: '1px solid ' + D.border, borderLeft: '4px solid ' + D.naranja, borderRadius: T.radius.sm
+    });
+    d.sinSenal.forEach(function (s) {
+      var cuando = s.ultimaLectura ? 'última lectura de PTO el ' + formatearFechaHora(s.ultimaLectura) : 'sin ninguna lectura de PTO';
+      panel.appendChild(crear('div', { fontSize: '0.8rem', color: '#FDE68A', fontWeight: '600' },
+        s.nombre + ': ' + cuando + '. Sus ' + s.eventos + ' evento(s) de RPM alta no se pueden confirmar ni descartar.'));
+    });
+    if (d.descartadosRegen) {
+      panel.appendChild(crear('div', { fontSize: '0.8rem', color: D.muted },
+        d.descartadosRegen + ' evento(s) con PTO descartado(s) porque el DPF estaba regenerando (RPM alta que no es del operador).'));
+    }
+    contenedor.appendChild(panel);
+  }
+
+  // --- Tablas -------------------------------------------------------------------
   function formatearFechaHora(d) {
     function pad(n) { return n < 10 ? '0' + n : '' + n; }
     return pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear() + ' ' +
       pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
   }
-
-  // Segundos en vez de "0.5 min" cuando el evento dura menos de 1 min -- un
-  // evento de 33s mostrado como "0.5 min" obliga a hacer la cuenta al reves
-  // para saber si fue algo breve o si en realidad duro medio minuto largo.
+  // Segundos cuando dura menos de 1 min: "0.5 min" obliga a hacer la cuenta al reves.
   function formatearDuracion(segundos) {
     if (segundos < 60) return Math.round(segundos) + ' s';
     return (segundos / 60).toFixed(1) + ' min';
   }
-
-  // Para sumas de MUCHOS eventos (horas totales), "min" solo se vuelve
-  // ilegible -- "Xh Ymin" es el mismo patron ya usado en los otros dashboards
-  // del proyecto para totales acumulados.
   function formatearDuracionTotal(segundos) {
-    var minTotal = Math.round(segundos / 60);
-    var h = Math.floor(minTotal / 60);
-    var m = minTotal % 60;
+    var minTotal = Math.round(segundos / 60), h = Math.floor(minTotal / 60), m = minTotal % 60;
     return h > 0 ? (h + 'h ' + m + 'min') : (m + ' min');
   }
-
   function formatearHora(d) {
     function pad(n) { return n < 10 ? '0' + n : '' + n; }
     return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
   }
 
-  // columnas: [{ etiqueta, alineacion, clave (para ordenar, opcional) }]
-  // filas: array de eventos (objetos completos, no arreglos de texto) -- asi
-  // la tabla puede construir la fila de detalle expandible por si misma.
-  function construirTabla(columnas, filasEventos, extraerCelda, onClicEncabezado) {
-    var envoltorio = crear('div', { overflowX: 'auto' });
-    var tabla = crear('table', { width: '100%', borderCollapse: 'collapse', fontSize: '0.83rem' });
-    var encabezado = crear('thead');
-    var filaEncabezado = crear('tr');
+  function crearPildoraNivel(nivel) {
+    var estilo = ESTILO_NIVEL_PTO[nivel];
+    if (!estilo) return crear('span', { color: D.faint }, 'N/D');
+    var p = crear('span', {
+      display: 'inline-block', minWidth: '74px', textAlign: 'center', padding: '2px 10px', borderRadius: '4px',
+      background: estilo.fondo, color: estilo.texto, border: '1px solid ' + estilo.borde,
+      fontWeight: '700', fontSize: '0.66rem', letterSpacing: '0.06em', textTransform: 'uppercase'
+    }, nivel);
+    p.title = AYUDA_NIVEL_PTO[nivel];
+    return p;
+  }
 
-    filaEncabezado.appendChild(crear('th', {
-      width: '32px', padding: '10px 8px', borderBottom: '1px solid ' + T.color.border, background: T.color.canvas
-    }, ''));
+  var NOMBRE_TURNO = { T1: 'Mañana (05:00–12:59)', T2: 'Tarde (13:00–20:59)', T3: 'Noche (21:00–04:59)' };
+  var ESTILO_CELDA = { padding: '10px 14px', borderBottom: '1px solid ' + D.border, verticalAlign: 'middle' };
 
-    columnas.forEach(function (col) {
-      var esOrdenable = !!col.clave;
-      var activo = ordenEstado.columna === col.clave;
-      var th = crear('th', {
-        textAlign: col.alineacion || 'left', padding: '10px 14px', borderBottom: '1px solid ' + T.color.border,
-        background: T.color.canvas,
-        color: activo ? T.color.primaryDark : T.color.muted, fontWeight: '700', fontSize: '0.7rem',
-        textTransform: 'uppercase', letterSpacing: '0.05em',
-        cursor: esOrdenable ? 'pointer' : 'default', userSelect: 'none'
-      });
-      var flecha = activo ? (ordenEstado.direccion === 'asc' ? ' ▲' : ' ▼') : '';
-      th.textContent = col.etiqueta + flecha;
-      if (esOrdenable) {
-        th.addEventListener('click', function () {
-          if (ordenEstado.columna === col.clave) {
-            ordenEstado.direccion = ordenEstado.direccion === 'asc' ? 'desc' : 'asc';
-          } else {
-            ordenEstado.columna = col.clave;
-            ordenEstado.direccion = 'desc';
-          }
-          onClicEncabezado();
-        });
-      }
-      filaEncabezado.appendChild(th);
+  function celda(estilos, contenido) {
+    var td = crear('td', ESTILO_CELDA);
+    if (estilos) aplicarEstilo(td, estilos);
+    if (contenido !== undefined && contenido !== null) {
+      if (typeof contenido === 'string') td.textContent = contenido; else td.appendChild(contenido);
+    }
+    return td;
+  }
+
+  // Texto corto del cruce con PTO para la tabla ("PTO 14:50:12 · 20 s antes"); el detalle completo va en el title.
+  function textoCruceCorto(e) {
+    if (!e.ptoPulso) return '—';
+    var abs = Math.abs(e.ptoDeltaSeg || 0);
+    var cuanto = abs < 60 ? Math.round(abs) + ' s' : (abs / 60).toFixed(1) + ' min';
+    var lado = e.ptoDeltaSeg < 0 ? cuanto + ' antes' : e.ptoDeltaSeg > 0 ? cuanto + ' después' : 'al inicio';
+    return 'PTO ' + formatearHora(e.ptoPulso) + ' · ' + lado;
+  }
+
+  function construirFilaEvento(e, conVehiculo) {
+    var estilo = ESTILO_NIVEL_PTO[e.nivelPto] || { color: D.borderStrong, fila: 'transparent', filaHover: 'rgba(255,255,255,0.04)' };
+    var tr = crear('tr', { background: estilo.fila, transition: 'background 0.12s' });
+    tr.addEventListener('mouseenter', function () { tr.style.background = estilo.filaHover; });
+    tr.addEventListener('mouseleave', function () { tr.style.background = estilo.fila; });
+
+    var tdFecha = celda({ boxShadow: 'inset 3px 0 0 ' + estilo.color, whiteSpace: 'nowrap', color: D.text, fontVariantNumeric: 'tabular-nums' }, fechaCorta(e.activeFrom));
+    tdFecha.title = formatearFechaHora(e.activeFrom) + ' a ' + formatearHora(e.activeTo);
+    tr.appendChild(tdFecha);
+
+    if (conVehiculo) {
+      var enlace = crear('button', {
+        padding: '0', background: 'transparent', border: 'none', cursor: 'pointer', fontFamily: T.font,
+        fontSize: '0.82rem', fontWeight: '700', color: '#FFFFFF', textAlign: 'left', whiteSpace: 'nowrap'
+      }, e.nombreVehiculo);
+      enlace.type = 'button';
+      enlace.title = 'Clic para ver solo este vehículo';
+      enlace.addEventListener('click', function () { filtrarPorVehiculo(e.claveVehiculo); });
+      var envVeh = crear('div');
+      envVeh.appendChild(enlace);
+      envVeh.appendChild(crear('div', { fontSize: '0.72rem', color: D.faint, marginTop: '2px' }, e.ciudad));
+      tr.appendChild(celda(null, envVeh));
+    }
+
+    tr.appendChild(celda({ textAlign: 'center' }, crearPildoraNivel(e.nivelPto)));
+    tr.appendChild(celda({ textAlign: 'right', whiteSpace: 'nowrap', color: D.text, fontVariantNumeric: 'tabular-nums' }, formatearDuracion(e.duracionSeg)));
+    tr.appendChild(celda({ textAlign: 'right', whiteSpace: 'nowrap', fontWeight: '700', color: estilo.texto || D.text, fontVariantNumeric: 'tabular-nums' },
+      e.rpmPico !== null ? e.rpmPico.toFixed(0) : 'N/D'));
+    var tdCruce = celda({ color: D.textSoft, fontSize: '0.78rem' }, textoCruceCorto(e));
+    tdCruce.title = formatearDeltaPto(e);
+    tr.appendChild(tdCruce);
+    var tdTurno = celda({ textAlign: 'center', color: D.textSoft }, e.turno);
+    tdTurno.title = NOMBRE_TURNO[e.turno] || '';
+    tr.appendChild(tdTurno);
+    var partes = codigoYPlacaDeNombre(e.nombreVehiculo);
+    var conductor = buscarConductor(e.placa || partes.placa, partes.codigo, e.activeFrom);
+    tr.appendChild(celda({ color: conductor ? D.textSoft : D.faint, fontStyle: conductor ? 'normal' : 'italic', fontSize: '0.78rem' },
+      textoConductorConGrupo(conductor)));
+    return tr;
+  }
+
+  function construirTablaEventos(eventos, conVehiculo) {
+    var titulos = ['Fecha / Hora'].concat(conVehiculo ? ['Vehículo'] : [], ['PTO', 'Duración', 'RPM pico', 'Cruce con PTO', 'Turno', 'Conductor']);
+    var ANCHO = { 'Fecha / Hora': 130, 'Vehículo': 160, 'PTO': 120, 'Duración': 90, 'RPM pico': 90, 'Turno': 64, 'Conductor': 190 };
+    var alineacion = { 'PTO': 'center', 'Turno': 'center', 'Duración': 'right', 'RPM pico': 'right' };
+    var anchoFijo = 0;
+    titulos.forEach(function (t) { anchoFijo += ANCHO[t] || 0; });
+
+    var envoltorio = crear('div', { overflow: 'auto', maxHeight: conVehiculo ? '68vh' : 'none' });
+    var tabla = crear('table', {
+      width: '100%', minWidth: (anchoFijo + 220) + 'px', tableLayout: 'fixed',
+      borderCollapse: 'separate', borderSpacing: '0', fontSize: '0.82rem', textAlign: 'left'
     });
-    encabezado.appendChild(filaEncabezado);
-    tabla.appendChild(encabezado);
-
-    var cuerpo = crear('tbody');
-    filasEventos.forEach(function (e) {
-      var expandido = false;
-      var tr = crear('tr', { background: T.color.surface, transition: 'background 0.1s ease', cursor: 'pointer' });
-      var celdaCaret = crear('td', {
-        padding: '10px 8px', borderBottom: '1px solid ' + T.color.border, color: T.color.muted,
-        textAlign: 'center', fontSize: '0.7rem'
-      }, '▸');
-      tr.appendChild(celdaCaret);
-
-      columnas.forEach(function (col) {
-        tr.appendChild(crear('td', {
-          padding: '10px 14px', borderBottom: '1px solid ' + T.color.border, color: T.color.ink,
-          textAlign: col.alineacion || 'left',
-          fontVariantNumeric: col.alineacion === 'right' ? 'tabular-nums' : 'normal'
-        }, extraerCelda(e, col.clave)));
-      });
-
-      var trDetalle = crear('tr', { background: T.color.rowHover, display: 'none' });
-      var tdDetalle = crear('td', { padding: '10px 16px 14px 40px', borderBottom: '1px solid ' + T.color.border, color: T.color.body, fontSize: '0.8rem' });
-      tdDetalle.setAttribute('colspan', String(columnas.length + 1));
-      tdDetalle.appendChild(crear('div', { marginBottom: '3px' }, 'Motor: ' + e.referenciaMotor + ' (' + e.marca + ')'));
-      tdDetalle.appendChild(crear('div', {}, formatearDeltaPto(e)));
-      trDetalle.appendChild(tdDetalle);
-
-      function alternarDetalle() {
-        expandido = !expandido;
-        celdaCaret.textContent = expandido ? '▾' : '▸';
-        trDetalle.style.display = expandido ? 'table-row' : 'none';
-      }
-      tr.addEventListener('click', alternarDetalle);
-
-      tr.addEventListener('mouseenter', function () { tr.style.background = T.color.rowHover; });
-      tr.addEventListener('mouseleave', function () { tr.style.background = T.color.surface; });
-
-      cuerpo.appendChild(tr);
-      cuerpo.appendChild(trDetalle);
+    var colgroup = crear('colgroup');
+    titulos.forEach(function (t) {
+      var col = crear('col');
+      if (ANCHO[t]) col.style.width = ANCHO[t] + 'px';
+      colgroup.appendChild(col);
     });
-    tabla.appendChild(cuerpo);
+    tabla.appendChild(colgroup);
+    var thead = crear('thead'), filaCab = crear('tr');
+    titulos.forEach(function (t) {
+      filaCab.appendChild(crear('th', {
+        position: 'sticky', top: '0', zIndex: '2', background: D.panelAlt, color: D.muted,
+        padding: '10px 14px', borderBottom: '1px solid ' + D.borderStrong, fontSize: '0.68rem', fontWeight: '600',
+        textTransform: 'uppercase', letterSpacing: '0.06em', whiteSpace: 'nowrap', textAlign: alineacion[t] || 'left'
+      }, t));
+    });
+    thead.appendChild(filaCab);
+    tabla.appendChild(thead);
+    var tbody = crear('tbody');
+    eventos.forEach(function (e) { tbody.appendChild(construirFilaEvento(e, conVehiculo)); });
+    tabla.appendChild(tbody);
     envoltorio.appendChild(tabla);
     return envoltorio;
   }
 
-  var barraFiltrosRefs = null;
+  // Vehículos ordenados por confirmados, luego total de eventos
+  function agruparPorVehiculo(eventos) {
+    var porClave = {};
+    eventos.forEach(function (e) {
+      var g = porClave[e.claveVehiculo] = porClave[e.claveVehiculo] || { clave: e.claveVehiculo, primero: e, items: [], confirmados: 0 };
+      g.items.push(e);
+      if (e.nivelPto === NIVEL_PTO.CONFIRMADO) g.confirmados++;
+    });
+    return Object.keys(porClave).map(function (k) { return porClave[k]; })
+      .sort(function (a, b) { return (b.confirmados - a.confirmados) || (b.items.length - a.items.length); });
+  }
+
+  function crearTarjetaVehiculo(g) {
+    var nivel = g.confirmados ? NIVEL_PTO.CONFIRMADO : NIVEL_PTO.PROBABLE;
+    var e = g.primero;
+    var tarjeta = crear('div', {
+      marginBottom: '12px', overflow: 'hidden', background: D.panel, border: '1px solid ' + D.border,
+      borderLeft: '4px solid ' + ESTILO_NIVEL_PTO[nivel].color, borderRadius: T.radius.sm
+    });
+    var cabecera = crear('div', {
+      display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px',
+      background: D.panelAlt, padding: '12px 16px', borderBottom: '1px solid ' + D.border
+    });
+    cabecera.appendChild(crear('span', { fontWeight: '700', color: '#FFFFFF', fontSize: '1rem' }, e.nombreVehiculo));
+    cabecera.appendChild(crearPildoraNivel(nivel));
+    cabecera.appendChild(crear('span', { color: D.muted, fontSize: '0.8rem' },
+      e.ciudad + ' · ' + e.marca + ' · ' + e.tipologia + ' · Motor: ' + e.referenciaMotor));
+    var resumen = g.items.length + (g.items.length === 1 ? ' evento' : ' eventos') +
+      (g.confirmados ? ' · ' + g.confirmados + (g.confirmados === 1 ? ' confirmado' : ' confirmados') : '');
+    cabecera.appendChild(crear('span', { color: D.faint, fontSize: '0.76rem' }, resumen));
+    tarjeta.appendChild(cabecera);
+    tarjeta.appendChild(construirTablaEventos(g.items, false));
+    return tarjeta;
+  }
+
+  function crearEstadoVacio(titulo, detalle) {
+    var caja = crear('div', { padding: '34px 22px', textAlign: 'center' });
+    caja.appendChild(crear('div', { fontSize: '0.95rem', fontWeight: '700', color: D.text }, titulo));
+    if (detalle) caja.appendChild(crear('div', { fontSize: '0.82rem', color: D.muted, marginTop: '6px' }, detalle));
+    return caja;
+  }
+
+  function construirCabeceraResultados(totalEventos, totalVehiculos) {
+    var cabecera = crear('div', {
+      display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px',
+      padding: '12px 16px', background: D.panelAlt, borderBottom: '1px solid ' + D.border
+    });
+    var titulo = crear('div', { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' });
+    titulo.appendChild(crear('span', { fontWeight: '700', color: '#FFFFFF', fontSize: '0.95rem' }, 'Eventos de sobre-revolución'));
+    titulo.appendChild(crear('span', { color: D.muted, fontSize: '0.78rem' },
+      totalEventos + (totalEventos === 1 ? ' evento' : ' eventos') + ' · ' + totalVehiculos + (totalVehiculos === 1 ? ' vehículo' : ' vehículos') +
+      (hayFiltrosActivos() ? ' (con filtros)' : '')));
+    cabecera.appendChild(titulo);
+
+    var grupo = crear('div', { display: 'inline-flex', border: '1px solid ' + D.borderStrong, borderRadius: T.radius.sm, overflow: 'hidden' });
+    [['vehiculo', 'Por vehículo'], ['cronologico', 'Más recientes primero']].forEach(function (par) {
+      var activo = modoVista === par[0];
+      var boton = crear('button', {
+        padding: '6px 14px', border: 'none', cursor: 'pointer', fontFamily: T.font, fontSize: '0.76rem', fontWeight: '700',
+        background: activo ? D.verde : 'transparent', color: activo ? '#06210F' : D.textSoft
+      }, par[1]);
+      boton.type = 'button';
+      boton.setAttribute('aria-pressed', activo ? 'true' : 'false');
+      boton.addEventListener('click', function () {
+        if (modoVista === par[0]) return;
+        modoVista = par[0];
+        try { localStorage.setItem(CLAVE_MODO_VISTA, modoVista); } catch (err) { /* sin localStorage: no se recuerda */ }
+        actualizarVista();
+      });
+      grupo.appendChild(boton);
+    });
+    cabecera.appendChild(grupo);
+    return cabecera;
+  }
 
   function renderizarResultados(contenedor, eventosCompletos) {
-    while (contenedor.firstChild) contenedor.removeChild(contenedor.firstChild);
+    limpiarNodo(contenedor);
+    construirAvisosDato(contenedor);
 
-    var eventos = ordenarEventos(aplicarFiltros(eventosCompletos));
+    var paraKpis = aplicarFiltros(eventosCompletos, true);
+    var eventos = aplicarFiltros(eventosCompletos).sort(function (a, b) { return b.activeFrom - a.activeFrom; });
+    construirKpis(contenedor, paraKpis);
 
-    if (eventosCompletos.length === 0) {
-      var envoltorioVacio = crear('div', { padding: '22px' });
-      var panelVacio = crearPanel({
-        padding: '36px 24px', textAlign: 'center', display: 'flex',
-        flexDirection: 'column', alignItems: 'center', gap: '10px'
-      });
-      panelVacio.appendChild(crearChip('✅', T.color.primarySoft, T.color.primaryDark, '44px'));
-      panelVacio.appendChild(crear('div', { color: T.color.ink, fontWeight: '700', fontSize: '0.95rem' }, 'Todo en orden'));
-      panelVacio.appendChild(crear('div', { color: T.color.body, fontSize: '0.85rem', maxWidth: '360px' },
-        'No hay eventos de sobre-revolución con PTO confirmado en el periodo seleccionado.'));
-      envoltorioVacio.appendChild(panelVacio);
-      contenedor.appendChild(envoltorioVacio);
-      return;
+    var panel = crear('div', { background: D.panel, border: '1px solid ' + D.border, borderRadius: T.radius.sm, overflow: 'hidden' });
+    panel.appendChild(construirCabeceraResultados(eventos.length, contarVehiculos(eventos)));
+    var cuerpo = crear('div', { padding: modoVista === 'vehiculo' ? '12px' : '0' });
+    if (!eventosCompletos.length) {
+      cuerpo.appendChild(crearEstadoVacio('Todo en orden', 'No hay eventos de sobre-revolución con PTO en el periodo seleccionado.'));
+    } else if (!eventos.length) {
+      cuerpo.appendChild(crearEstadoVacio('Sin resultados con estos filtros', 'Prueba ajustando la búsqueda, el turno, el PTO, el RPM mínimo o la barra "Grupos" de MyGeotab.'));
+    } else if (modoVista === 'vehiculo') {
+      agruparPorVehiculo(eventos).forEach(function (g) { cuerpo.appendChild(crearTarjetaVehiculo(g)); });
+    } else {
+      cuerpo.appendChild(construirTablaEventos(eventos, true));
     }
-
-    if (eventos.length === 0) {
-      var envoltorioSinResultados = crear('div', { padding: '22px' });
-      var panelSinResultados = crearPanel({
-        padding: '30px 24px', textAlign: 'center', display: 'flex',
-        flexDirection: 'column', alignItems: 'center', gap: '10px'
-      });
-      panelSinResultados.appendChild(crearChip('🔍', T.color.primarySoft, T.color.primaryDark, '40px'));
-      panelSinResultados.appendChild(crear('div', { color: T.color.ink, fontWeight: '700', fontSize: '0.9rem' }, 'Sin resultados con estos filtros'));
-      panelSinResultados.appendChild(crear('div', { color: T.color.body, fontSize: '0.83rem' }, 'Prueba ajustando la búsqueda, el turno o el RPM mínimo.'));
-      envoltorioSinResultados.appendChild(panelSinResultados);
-      contenedor.appendChild(envoltorioSinResultados);
-      return;
-    }
-
-    var vehiculosUnicos = {};
-    var rpmMax = null;
-    var duracionTotalSeg = 0;
-    eventos.forEach(function (e) {
-      vehiculosUnicos[e.idVehiculo] = true;
-      if (e.rpmPico !== null && (rpmMax === null || e.rpmPico > rpmMax)) rpmMax = e.rpmPico;
-      duracionTotalSeg += e.duracionSeg || 0;
-    });
-
-    // CAMBIO: se adelanta el conteo por vehiculo (antes vivia despues de la
-    // fila de KPIs) porque ahora el KPI de "vehiculo mas reincidente" tambien
-    // lo necesita -- una sola fuente de verdad para el Top 5 y para el KPI,
-    // nunca dos calculos separados que puedan desalinearse.
-    var conteoPorVehiculo = {};
-    eventos.forEach(function (e) {
-      conteoPorVehiculo[e.claveVehiculo] = (conteoPorVehiculo[e.claveVehiculo] || 0) + 1;
-    });
-    var top5 = Object.keys(conteoPorVehiculo)
-      .map(function (k) { return { nombre: k, eventos: conteoPorVehiculo[k] }; })
-      .sort(function (a, b) { return b.eventos - a.eventos; })
-      .slice(0, 5);
-
-    var filaKpis = crear('div', { display: 'flex', gap: '14px', padding: '4px 22px 0 22px', flexWrap: 'wrap' });
-    filaKpis.appendChild(construirTarjetaKpi('🚚', Object.keys(vehiculosUnicos).length, 'Vehículos involucrados'));
-    filaKpis.appendChild(construirTarjetaKpi('📋', eventos.length, hayFiltrosActivos() ? 'Eventos (filtrados)' : 'Eventos con PTO confirmado'));
-    filaKpis.appendChild(construirTarjetaKpi('⚡', rpmMax !== null ? rpmMax.toFixed(0) : 'N/D', 'RPM máximo registrado'));
-    filaKpis.appendChild(construirTarjetaKpi('⏱️', formatearDuracionTotal(duracionTotalSeg), 'Tiempo total en sobre-revolución'));
-    if (top5.length > 0) {
-      filaKpis.appendChild(construirTarjetaKpi('🔁', top5[0].nombre + ' (' + top5[0].eventos + ')', 'Vehículo más reincidente'));
-    }
-    contenedor.appendChild(filaKpis);
-
-    // --- Top 5 vehiculos con mas eventos + grafica interactiva ---
-
-    var seccionTop = crear('div', { padding: '20px 22px 0 22px' });
-    var panelTop = crearPanel({ padding: '18px' });
-    var filaTituloTop = crear('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center' });
-    filaTituloTop.appendChild(crearEtiquetaSeccion('🔝', 'Top 5 — más eventos con PTO accionado'));
-    filaTituloTop.appendChild(crear('span', { fontSize: '0.72rem', color: T.color.muted }, 'Clic en una barra para filtrar'));
-    panelTop.appendChild(filaTituloTop);
-    var canvasTop = crear('canvas', { maxHeight: '210px' });
-    panelTop.appendChild(canvasTop);
-    seccionTop.appendChild(panelTop);
-    contenedor.appendChild(seccionTop);
-
-    if (chartTopVehiculos) chartTopVehiculos.destroy();
-    chartTopVehiculos = new Chart(canvasTop.getContext('2d'), {
-      type: 'bar',
-      data: {
-        labels: top5.map(function (f) { return f.nombre; }),
-        datasets: [{
-          label: 'Eventos con PTO',
-          data: top5.map(function (f) { return f.eventos; }),
-          backgroundColor: top5.map(function (f) {
-            return f.nombre === filtroEstado.vehiculo ? T.color.primaryDark : T.color.primary;
-          }),
-          borderRadius: 4,
-          barThickness: 18
-        }]
-      },
-      options: {
-        indexAxis: 'y',
-        maintainAspectRatio: false,
-        onHover: function (evt, elementos) { evt.native.target.style.cursor = elementos.length ? 'pointer' : 'default'; },
-        onClick: function (evt, elementos) {
-          if (!elementos.length) return;
-          var nombre = top5[elementos[0].index].nombre;
-          filtroEstado.vehiculo = (filtroEstado.vehiculo === nombre) ? null : nombre;
-          if (filtroEstado.vehiculo) barraFiltrosRefs.mostrarChipVehiculo(nombre);
-          else barraFiltrosRefs.ocultarChipVehiculo();
-          renderizarResultados(contenedor, eventosCompletos);
-        },
-        plugins: { legend: { display: false } },
-        scales: {
-          x: {
-            beginAtZero: true,
-            ticks: { precision: 0, color: T.color.muted, font: { size: 11 } },
-            grid: { color: T.color.border }
-          },
-          y: {
-            ticks: { color: T.color.body, font: { size: 11 } },
-            grid: { display: false }
-          }
-        }
-      }
-    });
-
-    // --- Tabla de detalle, ordenable y con filas expandibles ---
-    var seccionDetalle = crear('div', { padding: '20px 22px 22px 22px' });
-    var panelDetalle = crearPanel({ padding: '18px', overflow: 'hidden' });
-    panelDetalle.appendChild(crearEtiquetaSeccion('📄', 'Detalle de eventos (clic en una fila para ver el cruce con PTO)'));
-
-    var columnasTabla = [
-      { etiqueta: 'Móvil', alineacion: 'left', clave: 'movil' },
-      { etiqueta: 'Placa', alineacion: 'left', clave: 'placa' },
-      { etiqueta: 'Ciudad', alineacion: 'left', clave: 'ciudad' },
-      { etiqueta: 'Marca', alineacion: 'left', clave: 'marca' },
-      { etiqueta: 'Tipología', alineacion: 'left', clave: 'tipologia' },
-      { etiqueta: 'Turno', alineacion: 'left', clave: 'turno' },
-      { etiqueta: 'Fecha/Hora', alineacion: 'left', clave: 'fecha' },
-      { etiqueta: 'Duración', alineacion: 'right', clave: 'duracion' },
-      { etiqueta: 'RPM Pico', alineacion: 'right', clave: 'rpm' },
-      { etiqueta: 'Conductor', alineacion: 'left', clave: null }
-    ];
-
-    panelDetalle.appendChild(construirTabla(
-      columnasTabla,
-      eventos,
-      function (e, clave) {
-        switch (clave) {
-          case 'movil': return e.nombreVehiculo;
-          case 'placa': return e.placa || '—';
-          case 'ciudad': return e.ciudad;
-          case 'marca': return e.marca;
-          case 'tipologia': return e.tipologia;
-          case 'turno': return e.turno;
-          case 'fecha': return formatearFechaHora(e.activeFrom);
-          case 'duracion': return formatearDuracion(e.duracionSeg);
-          case 'rpm': return e.rpmPico !== null ? e.rpmPico.toFixed(0) : 'N/D';
-          default: {
-            var partes = codigoYPlacaDeNombre(e.nombreVehiculo);
-            var resultado = buscarConductor(e.placa || partes.placa, partes.codigo, e.activeFrom);
-            return textoConductorConGrupo(resultado);
-          }
-        }
-      },
-      function () { renderizarResultados(contenedor, eventosCompletos); }
-    ));
-    seccionDetalle.appendChild(panelDetalle);
-    contenedor.appendChild(seccionDetalle);
+    panel.appendChild(cuerpo);
+    contenedor.appendChild(panel);
   }
 
   function mostrarError(contenedor, mensaje) {
-    while (contenedor.firstChild) contenedor.removeChild(contenedor.firstChild);
-    var envoltorio = crear('div', { padding: '22px' });
+    limpiarNodo(contenedor);
     var panel = crear('div', {
-      display: 'flex', alignItems: 'flex-start', gap: '12px',
-      padding: '16px 18px', background: T.color.dangerSoft, color: T.color.danger,
-      borderRadius: T.radius.md, border: '1px solid ' + T.color.dangerBorder
+      display: 'flex', alignItems: 'flex-start', gap: '12px', padding: '16px 18px', color: '#FECACA',
+      background: 'rgba(255,77,79,0.10)', border: '1px solid rgba(255,77,79,0.45)', borderRadius: T.radius.sm
     });
-    panel.appendChild(crear('div', { fontSize: '1.1rem', lineHeight: '1' }, '⚠️'));
-    var textoBloque = crear('div');
-    textoBloque.appendChild(crear('div', { fontWeight: '700', fontSize: '0.85rem', marginBottom: '2px' }, 'No se pudo cargar la información'));
-    textoBloque.appendChild(crear('div', { fontSize: '0.82rem' }, mensaje));
-    panel.appendChild(textoBloque);
-    envoltorio.appendChild(panel);
-    contenedor.appendChild(envoltorio);
+    panel.appendChild(crearIcono('alerta', '20px', D.rojo));
+    var texto = crear('div');
+    texto.appendChild(crear('div', { fontWeight: '700', fontSize: '0.85rem', marginBottom: '2px' }, 'No se pudo cargar la información'));
+    texto.appendChild(crear('div', { fontSize: '0.82rem' }, mensaje));
+    panel.appendChild(texto);
+    contenedor.appendChild(panel);
   }
 
   function mostrarCargando(contenedor) {
-    while (contenedor.firstChild) contenedor.removeChild(contenedor.firstChild);
-    var envoltorio = crear('div', { padding: '40px 22px', textAlign: 'center' });
-    envoltorio.appendChild(crear('div', { fontSize: '0.85rem', color: T.color.body, fontWeight: '600' }, 'Cargando eventos…'));
-    contenedor.appendChild(envoltorio);
-  }
-
-  // Deshabilita "Actualizar"/"Filtrar fechas" mientras hay una carga en
-  // vuelo -- refuerzo visual del candado cargaEnCurso: sin esto el usuario
-  // ve la pantalla pegada en "Cargando eventos..." y sigue haciendo click,
-  // sin saber que cada click ya no dispara nada nuevo (silenciosamente
-  // ignorado por el candado) porque no hay ninguna señal de que el boton
-  // este ocupado.
-  function deshabilitarBotonesCarga() {
-    [elementos.botonActualizar, elementos.botonFiltrar].forEach(function (boton) {
-      if (!boton) return;
-      boton.disabled = true;
-      boton.style.opacity = '0.55';
-      boton.style.cursor = 'not-allowed';
-    });
-  }
-
-  function habilitarBotonesCarga() {
-    [elementos.botonActualizar, elementos.botonFiltrar].forEach(function (boton) {
-      if (!boton) return;
-      boton.disabled = false;
-      boton.style.opacity = '1';
-      boton.style.cursor = 'pointer';
-    });
+    limpiarNodo(contenedor);
+    contenedor.appendChild(crear('div', { padding: '40px 22px', textAlign: 'center', fontSize: '0.85rem', color: D.muted, fontWeight: '600' }, 'Cargando eventos…'));
   }
 
   var contenedorPrincipal = null;
@@ -1518,6 +1646,7 @@ geotab.addin.sobreRevolucionPTO = function () {
       desde = new Date(rango.desde);
       hasta = new Date(rango.hasta);
     }
+    if (barraFiltrosRefs) barraFiltrosRefs.actualizarTextoRango();
     cargarYRenderizar(desde, hasta, true);
   }
 
@@ -1544,9 +1673,10 @@ geotab.addin.sobreRevolucionPTO = function () {
     // asi que un click repetido por impaciencia no vuelve a disparar esto.
     if (cargaEnCurso) return;
     cargaEnCurso = true;
-    deshabilitarBotonesCarga();
+    barraFiltrosRefs.marcarCargando(true);
 
-    mostrarCargando(contenedorResultados);
+    // Solo la primera vez: en los refrescos se queda lo que había mientras llega lo nuevo (como Alertas)
+    if (!eventosCache.length) mostrarCargando(contenedorResultados);
     // El refresco automatico cada 10 min y el boton "Actualizar" solo traen datos
     // nuevos del MISMO vehiculo que ya se estaba mirando -- no tiene sentido
     // quitarle el filtro al usuario en medio de su analisis. Cuando el usuario
@@ -1556,17 +1686,34 @@ geotab.addin.sobreRevolucionPTO = function () {
       filtroEstado.vehiculo = null;
       if (barraFiltrosRefs) barraFiltrosRefs.ocultarChipVehiculo();
     }
-    obtenerIdRegla()
-      .then(function (idRegla) { return obtenerEventosCandidatos(idRegla, desde, hasta); })
-      .then(confirmarPtoCercano)
+    var diag = { sinSenalPto: {}, descartadosRegen: 0 };
+    var eventosListos = null;
+    obtenerReglas()
+      .then(function (reglas) { return obtenerEventosCandidatos(reglas, desde, hasta); })
+      .then(function (c) { return confirmarPtoCercano(c, diag); })
+      .then(function (c) { return descartarRegeneracion(c, diag); })
       .then(agregarPicoRpm)
       .then(resolverVehiculos)
-      .then(filtrarPorUmbralMercedes)
       .then(function (eventos) {
+        eventosListos = eventos;
+        return nombresDeVehiculos(Object.keys(diag.sinSenalPto));
+      })
+      .then(function (nombres) {
+        var eventos = eventosListos;
+        diagnosticoCache = {
+          descartadosRegen: diag.descartadosRegen,
+          sinSenal: Object.keys(diag.sinSenalPto).map(function (id) {
+            var s = diag.sinSenalPto[id];
+            return { nombre: nombres[id] || id, ultimaLectura: s.ultimaLectura, eventos: s.eventos };
+          }).sort(function (a, b) { return b.eventos - a.eventos; })
+        };
         eventosCache = eventos;
-        var ciudadesDisponibles = Array.from(new Set(eventos.map(function (e) { return e.ciudad; }))).sort();
+        var ciudadesDisponibles = Array.from(new Set(eventos.filter(function (e) { return enFiltroGrupos(e.ancestros); })
+          .map(function (e) { return e.ciudad; }))).sort();
         barraFiltrosRefs.actualizarOpcionesCiudad(ciudadesDisponibles);
         renderizarResultados(contenedorResultados, eventosCache);
+        elementos.textoActualizado.textContent = 'Actualizado ' + horaCorta(new Date()) +
+          (modoHistorico ? ' · rango fijo' : ' · cada ' + (INTERVALO_AUTO_REFRESCO_MS / 60000) + ' min');
       })
       .catch(function (err) {
         console.error('Sobre-Revolución PTO:', err);
@@ -1574,7 +1721,7 @@ geotab.addin.sobreRevolucionPTO = function () {
       })
       .then(function () {
         cargaEnCurso = false;
-        habilitarBotonesCarga();
+        barraFiltrosRefs.marcarCargando(false);
       });
   }
 
@@ -1588,18 +1735,19 @@ geotab.addin.sobreRevolucionPTO = function () {
       state = freshState;
 
       contenedorPrincipal = document.getElementById('sobreRevolucionPTORoot');
-      aplicarEstilo(contenedorPrincipal, { fontFamily: T.font, background: T.color.canvas });
-
-      var refs = construirEncabezado(contenedorPrincipal);
-      elementos.inputDesde = refs.inputDesde;
-      elementos.inputHasta = refs.inputHasta;
-      elementos.botonActualizar = refs.botonActualizar;
-      elementos.botonFiltrar = refs.botonFiltrar;
+      // colorScheme: calendario, desplegables y barras de desplazamiento nativos también en oscuro
+      aplicarEstilo(contenedorPrincipal, {
+        fontFamily: T.font, background: D.bg, color: D.text, colorScheme: 'dark', minHeight: '100vh',
+        padding: '20px 22px', boxSizing: 'border-box'
+      });
+      document.body.style.background = D.bg;
+      document.body.style.margin = '0';
 
       cargarTripulacionesGuardadas();
-      construirControlTripulaciones(contenedorPrincipal, actualizarVista);
-
-      barraFiltrosRefs = construirBarraFiltros(contenedorPrincipal, actualizarVista);
+      construirEncabezado(contenedorPrincipal);
+      barraFiltrosRefs = construirBarraControl(contenedorPrincipal, actualizarVista);
+      elementos.inputDesde = barraFiltrosRefs.inputDesde;
+      elementos.inputHasta = barraFiltrosRefs.inputHasta;
 
       contenedorResultados = crear('div');
       contenedorPrincipal.appendChild(contenedorResultados);

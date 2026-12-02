@@ -47,7 +47,7 @@ HTML = """<!DOCTYPE html>
   <div id="{root}"></div>
   <!-- ?v= obliga al navegador a bajar el js nuevo en cada versión (si no, MyGeotab sirve el viejo de caché) -->
   <script src="{archivo}.js?v={version}"></script>
-</body>
+{voz}</body>
 </html>
 """
 
@@ -62,11 +62,16 @@ def armar(nombre):
     (carpeta / f'{archivo}.js').write_text(js, encoding='utf-8', newline='\n')
     config = json.loads((carpeta / 'config.json').read_text(encoding='utf-8'))
     chart = f'  <script src="{CHART_JS}"></script>\n' if usa_chart else ''
-    html = HTML.format(archivo=archivo, root=root, chart=chart, version=config['version'])
+    voz = carpeta / 'vozDora.js'   # voz Dora grabada (herramientas/grabar_voz_dora.py), si el add-in la tiene
+    tiene_voz = voz.exists()
+    if tiene_voz:
+        exigir_sin_bloqueos(voz.read_text(encoding='utf-8'), 'vozDora.js')
+    linea_voz = f'  <script src="vozDora.js?v={config["version"]}"></script>\n' if tiene_voz else ''
+    html = HTML.format(archivo=archivo, root=root, chart=chart, version=config['version'], voz=linea_voz)
     (carpeta / f'{archivo}.html').write_text(html, encoding='utf-8', newline='\n')
     destino = CARPETA_REPO / zip_n
     with zipfile.ZipFile(destino, 'w', zipfile.ZIP_DEFLATED) as z:
-        for f in ('config.json', f'{archivo}.html', f'{archivo}.js'):
+        for f in ('config.json', f'{archivo}.html', f'{archivo}.js') + (('vozDora.js',) if tiene_voz else ()):
             z.write(carpeta / f, f)
     print(f"{config['name']} v{config['version']}: {destino.name} ({destino.stat().st_size // 1024} KB, {len(js.splitlines())} líneas de JS)")
 

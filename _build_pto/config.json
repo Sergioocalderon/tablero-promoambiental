@@ -1,0 +1,14 @@
+{
+    "name": "Sobre-Revolución con PTO",
+    "supportEmail": "sergio.calderon@promoambientaldistrito.com",
+    "version": "2.2",
+    "items": [
+        {
+            "url": "sobreRevolucionPTO.html",
+            "path": "ActivityLink/",
+            "menuName": {
+                "en": "Sobre-Revolución con PTO"
+            }
+        }
+    ]
+}

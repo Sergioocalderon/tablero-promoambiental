@@ -40,6 +40,8 @@ HTML = """<!DOCTYPE html>
   <div id="seguimientoTemperaturaRoot"></div>
   <!-- ?v= obliga al navegador a bajar el js nuevo en cada versión (si no, MyGeotab sirve el viejo de caché) -->
   <script src="seguimientoTemperatura.js?v=__VERSION__"></script>
+  <!-- voz Dora grabada (herramientas/grabar_voz_dora.py); va al final para no frenar la pantalla -->
+  <script src="vozDora.js?v=__VERSION__"></script>
 </body>
 </html>
 """
@@ -54,7 +56,11 @@ def main():
     (CARPETA / f'{ARCHIVO}.html').write_text(HTML.replace('__VERSION__', config['version']), encoding='utf-8', newline='\n')
     destino = CARPETA_REPO / 'SeguimientoTemperatura_addin.zip'
     with zipfile.ZipFile(destino, 'w', zipfile.ZIP_DEFLATED) as z:
-        for f in ('config.json', f'{ARCHIVO}.html', f'{ARCHIVO}.js'):
+        voz = CARPETA / 'vozDora.js'
+        if not voz.exists():
+            raise SystemExit('Falta vozDora.js: correr primero herramientas/grabar_voz_dora.py')
+        exigir_sin_bloqueos(voz.read_text(encoding='utf-8'), 'vozDora.js')
+        for f in ('config.json', f'{ARCHIVO}.html', f'{ARCHIVO}.js', 'vozDora.js'):
             z.write(CARPETA / f, f)
     print(f"{config['name']} v{config['version']}: {destino.name} ({destino.stat().st_size // 1024} KB, {len(js.splitlines())} líneas de JS)")
 

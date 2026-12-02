@@ -464,10 +464,11 @@ geotab.addin.seguimientoRegeneracion = function () {
         if (!(dev.groups || []).some(function (g) { return dentroDeRaiz(idDe(g)); })) return;
         var hasta = dev.activeTo ? Date.parse(dev.activeTo) : NaN;
         if (!isNaN(hasta) && hasta < ahora) return;                       // dado de baja
-        var ciudad = null, marca = null;
+        var ciudad = null, marca = null, ancestros = {};   // ancestros: para el filtro "Grupos" de MyGeotab (enFiltroGrupos en ui.js)
         (dev.groups || []).forEach(function (g) {
           var gid = idDe(g);
           for (var d = 0; gid && d < 30; d++) {
+            ancestros[gid] = true;
             var nombre = ((porId[gid] && porId[gid].name) || '').trim();
             var minus = nombre.toLowerCase();
             if (!ciudad && raizHijos[gid] && GRUPOS_RAIZ_NO_CIUDAD.indexOf(minus) === -1) ciudad = nombre;
@@ -477,7 +478,7 @@ geotab.addin.seguimientoRegeneracion = function () {
         });
         vehiculos.push({
           id: dev.id, nombre: dev.name || dev.id,
-          ciudad: NOMBRE_CIUDAD[ciudad] || ciudad || 'Sin ciudad', marca: marca || 'Sin marca'
+          ciudad: NOMBRE_CIUDAD[ciudad] || ciudad || 'Sin ciudad', marca: marca || 'Sin marca', ancestros: ancestros
         });
       });
       vehiculos.sort(function (a, b) { return a.nombre < b.nombre ? -1 : a.nombre > b.nombre ? 1 : 0; });
@@ -828,6 +829,176 @@ geotab.addin.seguimientoRegeneracion = function () {
     return ok;
   }
 
+  // --- Filtro "Grupos" de MyGeotab (barra negra de arriba) --------------------------------
+  // 2026-12-01: el usuario pidió que los add-ins lo respeten. Un vehículo entra si alguno de sus grupos, o un ancestro,
+  // está entre los elegidos; "todos los grupos" (GroupCompanyId) = sin filtro. Se lee en cada uso, así que el siguiente
+  // refresco ya toma un cambio de filtro. ancestros = { idGrupo: true } con los grupos del vehículo y sus padres.
+  function gruposFiltroGeotab() {
+    var f = null;
+    try { f = state && typeof state.getGroupFilter === 'function' ? state.getGroupFilter() : null; } catch (e) { f = null; }
+    var ids = (f || []).map(function (g) { return (g && g.id) ? g.id : g; });
+    return !ids.length || ids.indexOf('GroupCompanyId') !== -1 ? null : ids;
+  }
+  function enFiltroGrupos(ancestros) {
+    var ids = gruposFiltroGeotab();
+    if (!ids || !ancestros) return true;
+    return ids.some(function (id) { return ancestros[id]; });
+  }
+
+  // --- Voz de las alarmas (2026-11-30: el usuario eligió Salomé, Colombia) -------------------
+  // Voz del navegador: en Edge existe "Microsoft Salomé Online (Natural)"; si no está, otra voz en español; sin voces,
+  // queda solo el pitido. Se puede silenciar con el botón 🔊 (se recuerda por navegador, igual para todos los add-ins).
+  // --- Pantalla encendida (2026-12-02, pedido del usuario: "que la pantalla no se apague en 5 minutos") -----------
+  // Screen Wake Lock del navegador: con el add-in abierto y visible el equipo no apaga ni bloquea la pantalla por
+  // inactividad. El navegador lo suelta solo al ocultar la pestaña o minimizar: se vuelve a pedir al volver.
+  // Sin soporte o sin permiso no hace nada (queda el aviso en la consola).
+  var bloqueoPantalla = null, pidiendoBloqueo = false, quiereBloqueo = false;
+  function pedirBloqueoPantalla() {
+    if (!quiereBloqueo || bloqueoPantalla || pidiendoBloqueo || document.visibilityState !== 'visible' || !navigator.wakeLock) return;
+    pidiendoBloqueo = true;
+    navigator.wakeLock.request('screen').then(function (b) {
+      pidiendoBloqueo = false;
+      bloqueoPantalla = b;
+      b.addEventListener('release', function () { bloqueoPantalla = null; });
+      if (!quiereBloqueo) b.release();   // salieron del add-in mientras se pedía
+    }, function (e) {
+      pidiendoBloqueo = false;
+      console.warn('No se pudo mantener la pantalla encendida:', e && e.message);
+    });
+  }
+  function mantenerPantallaEncendida(activo) {
+    quiereBloqueo = activo;
+    if (activo) {
+      pedirBloqueoPantalla();
+      return;
+    }
+    if (bloqueoPantalla) bloqueoPantalla.release();
+  }
+  document.addEventListener('visibilitychange', pedirBloqueoPantalla);
+
+  var CLAVE_VOZ = 'addinsPromo.vozActiva';
+  var vozActiva = true;
+  try { vozActiva = localStorage.getItem(CLAVE_VOZ) !== '0'; } catch (e) { /* sin localStorage: activa */ }
+
+  // El navegador carga las voces tarde: el primer getVoices() suele venir vacío y la primera alerta salía con la voz
+  // robótica por defecto de Windows. Pedirlas al cargar el add-in las deja listas.
+  try { if (window.speechSynthesis) speechSynthesis.getVoices(); } catch (e) { /* sin voz */ }
+
+  // Salomé; si no, otra voz natural/en línea (Edge "Natural", Chrome "Google"); las de escritorio (Sabina, Helena) al final.
+  function elegirVoz() {
+    var es = speechSynthesis.getVoices().filter(function (v) { return /^es/i.test(v.lang); });
+    function primera(re, campo) { return es.filter(function (v) { return re.test(v[campo]); })[0]; }
+    return primera(/Salom/i, 'name') || primera(/Natural|Online/i, 'name') || primera(/Google/i, 'name') ||
+      primera(/es-CO/i, 'lang') || es[0] || null;
+  }
+
+  // Voz Dora del muro (2026-12-01): frases completas grabadas en vozDora.js (herramientas/grabar_voz_dora.py), que
+  // viaja en el zip del add-in. Lo que no esté grabado (p. ej. un móvil nuevo) lo dice la voz del navegador.
+  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar corta la cola en curso
+
+  function decirConNavegador(texto, seguir) {
+    try {
+      if (!window.speechSynthesis) return seguir();
+      var voz = elegirVoz(), u = new SpeechSynthesisUtterance(texto);
+      u.lang = voz ? voz.lang : 'es-CO';
+      if (voz) u.voice = voz;
+      u.onend = seguir; u.onerror = seguir;
+      speechSynthesis.speak(u);
+    } catch (e) { seguir(); }
+  }
+
+  function decirUna(item, seguir) {
+    var mp3 = window.VOZ_DORA && window.VOZ_DORA[item.clave];
+    if (!mp3) return decirConNavegador(item.texto, seguir);
+    var listo = false;
+    function fin() { if (!listo) { listo = true; seguir(); } }
+    function respaldo() { if (!listo) { listo = true; decirConNavegador(item.texto, seguir); } }
+    try {
+      audioDora = new Audio('data:audio/mpeg;base64,' + mp3);
+      audioDora.onended = fin; audioDora.onerror = respaldo;
+      var p = audioDora.play();
+      if (p && p.catch) p.catch(respaldo);
+    } catch (e) { respaldo(); }
+  }
+
+  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido).
+  function hablar(items, retrasoMs) {
+    if (!vozActiva || !items || !items.length) return;
+    var turno = ++turnoVoz;
+    setTimeout(function () {
+      (function siguiente(i) {
+        if (i >= items.length || turno !== turnoVoz || !vozActiva) return;
+        decirUna(items[i], function () { setTimeout(function () { siguiente(i + 1); }, 150); });
+      })(0);
+    }, retrasoMs || 0);
+  }
+
+  function callarVoz() {
+    turnoVoz++;
+    try { if (audioDora) audioDora.pause(); } catch (e) { /* nada que parar */ }
+    try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* sin voz */ }
+  }
+
+  // El navegador no deja hablar hasta que hay un clic dentro del add-in: llamar esto desde ese clic.
+  function prepararVoz() {
+    try {
+      if (!window.speechSynthesis) return;
+      var u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      speechSynthesis.speak(u);
+    } catch (e) { /* sin voz */ }
+  }
+
+  // "1149-LSX408" -> "Móvil once cuarenta y nueve": sin la placa y por pares, como por radio (2026-12-01, pedido del
+  // usuario: "mil ciento cuarenta y nueve" sonaba feo). Va en palabras para que la voz no lo lea como un número.
+  var UNIDADES = ['cero', 'uno', 'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez', 'once', 'doce', 'trece',
+    'catorce', 'quince', 'dieciséis', 'diecisiete', 'dieciocho', 'diecinueve', 'veinte', 'veintiuno', 'veintidós', 'veintitrés',
+    'veinticuatro', 'veinticinco', 'veintiséis', 'veintisiete', 'veintiocho', 'veintinueve'];
+  var DECENAS = { 3: 'treinta', 4: 'cuarenta', 5: 'cincuenta', 6: 'sesenta', 7: 'setenta', 8: 'ochenta', 9: 'noventa' };
+  function parHablado(p) {   // "08" -> "cero ocho", "49" -> "cuarenta y nueve"
+    if (p.charAt(0) === '0') return 'cero ' + UNIDADES[Number(p.charAt(1))];
+    var x = Number(p);
+    return x < 30 ? UNIDADES[x] : DECENAS[Math.floor(x / 10)] + (x % 10 ? ' y ' + UNIDADES[x % 10] : '');
+  }
+  function movilHablado(nombre) {
+    var m = String(nombre).split(/[-\s]/)[0];
+    return 'Móvil ' + (/^\d{4}$/.test(m) ? parHablado(m.slice(0, 2)) + ' ' + parHablado(m.slice(2)) : m);   // otros largos: tal cual
+  }
+
+  // Clave del móvil en el banco de Dora: igual que clave_movil en grabar_voz_dora.py ("1094-LSX408" -> "1094").
+  function claveMovil(nombre) { return String(nombre).trim().split(/[-\s]/)[0].toUpperCase(); }
+
+  // Frases a decir: hasta 3 alertas y un resumen del resto. Cada alerta es { texto, clave } o una lista de ellas
+  // (varias oraciones, p. ej. móvil + velocidad), que cuenta como una sola.
+  function frasesParaDecir(items) {
+    var r = [].concat.apply([], items.slice(0, 3));
+    var resto = items.length - 3;
+    if (resto > 0) r.push({ texto: resto === 1 ? 'Y una alerta más.' : 'Y ' + resto + ' alertas más.', clave: 'mas|' + resto });
+    return r;
+  }
+
+  function crearBotonVoz(estilos) {
+    var b = crear('button', estilos);
+    b.type = 'button';
+    function pintarBoton() {
+      b.textContent = vozActiva ? '🔊' : '🔇';
+      var voz = null, grabadas = window.VOZ_DORA ? Object.keys(window.VOZ_DORA).length : 0;
+      try { voz = window.speechSynthesis && elegirVoz(); } catch (e) { /* sin voz */ }
+      b.title = (vozActiva ? 'Voz activada: clic para silenciarla' : 'Voz silenciada: clic para activarla') +
+        (grabadas ? '\nVoz: Dora (' + grabadas + ' frases grabadas)' : '') +
+        '\nRespaldo: ' + (voz ? voz.name : 'ninguna voz en español');
+    }
+    b.addEventListener('mouseenter', pintarBoton);   // al pasar el mouse se ve qué voz está usando este navegador
+    b.addEventListener('click', function () {
+      vozActiva = !vozActiva;
+      try { localStorage.setItem(CLAVE_VOZ, vozActiva ? '1' : '0'); } catch (e) { /* sigue en memoria */ }
+      if (!vozActiva) callarVoz();
+      pintarBoton();
+    });
+    pintarBoton();
+    return b;
+  }
+
   // ============================================================================
   // Add-In: Seguimiento de Regeneraciones DPF
   //
@@ -915,6 +1086,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     r.regen = analizarRegeneracionActiva(sen.regen, sen.hollin, sen.interruptor, ahora, sen.ignicion);
     r.lamparaUltima = sen.lampara.length ? sen.lampara[sen.lampara.length - 1] : null;
     r.boton = resultadoBoton(sen.interruptor, sen.hollin, ahora);
+    r.ancestros = v.ancestros;   // filtro "Grupos" de MyGeotab
     return r;
   }
 
@@ -1120,7 +1292,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     try {
       [0, 0.28, 0.56].forEach(function (d) {
         var o = audioCtx.createOscillator(), g = audioCtx.createGain();
-        o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.15;
+        o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.05;   // pitido a un tercio (2026-12-02): que la voz de Dora se oiga por encima
         o.connect(g); g.connect(audioCtx.destination);
         o.start(audioCtx.currentTime + d); o.stop(audioCtx.currentTime + d + 0.18);
       });
@@ -1143,6 +1315,7 @@ geotab.addin.seguimientoRegeneracion = function () {
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
         if (audioCtx.state === 'suspended') audioCtx.resume();
         sonidoActivo = true;
+        prepararVoz();   // este clic también habilita la voz del navegador
         pitar();   // prueba: si no se oye, el navegador o el equipo lo están bloqueando
       } catch (e) { sonidoActivo = false; }
     }
@@ -1152,14 +1325,17 @@ geotab.addin.seguimientoRegeneracion = function () {
   // Suena solo cuando un vehículo ENTRA en "próximos" (de la base elegida), no en cada refresco.
   // La primera carga es la base: lo que ya estaba al abrir no suena.
   function revisarSonidoProximos(resultados) {
-    var ahora = {}, nuevos = [];
+    var ahora = {}, nuevos = [], dichos = [];
     listaProximos(resultados).forEach(function (r) {
-      if (ciudadElegida && r.ciudad !== ciudadElegida) return;
+      if ((ciudadElegida && r.ciudad !== ciudadElegida) || !enFiltroGrupos(r.ancestros)) return;
       ahora[r.id] = true;
-      if (proximosAvisados && !proximosAvisados[r.id]) nuevos.push(r.nombre + ' (' + Math.round(r.hollinActual.valor) + ' %)');
+      if (proximosAvisados && !proximosAvisados[r.id]) {
+        nuevos.push(r.nombre + ' (' + Math.round(r.hollinActual.valor) + ' %)');
+        dichos.push(frasesDpf(r, 'PROXIMO', ', próximo a regenerar.', r.hollinActual.valor));
+      }
     });
     proximosAvisados = ahora;
-    if (!nuevos.length) return;
+    if (!nuevos.length) return dichos;
     pitar();
     // Sin auto-borrado (a diferencia de mostrarAviso): si nadie estaba mirando, el aviso sigue ahí con su hora.
     clearTimeout(temporizadorAviso);
@@ -1167,6 +1343,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       elementos.aviso.textContent = '🔔 ' + fmtFecha(Date.now()) + ' · Próximo a regenerar: ' + nuevos.join(', ');
       elementos.aviso.style.color = D.verde;
     }
+    return dichos;
   }
   // Pitido más grave y largo que el de "próximos", para distinguirlo sin mirar.
   function pitarParar() {
@@ -1174,35 +1351,46 @@ geotab.addin.seguimientoRegeneracion = function () {
     try {
       [0, 0.35, 0.7, 1.05, 1.4].forEach(function (d) {
         var o = audioCtx.createOscillator(), g = audioCtx.createGain();
-        o.type = 'sawtooth'; o.frequency.value = 520; g.gain.value = 0.18;
+        o.type = 'sawtooth'; o.frequency.value = 520; g.gain.value = 0.06;   // pitido a un tercio (2026-12-02): que la voz de Dora se oiga por encima
         o.connect(g); g.connect(audioCtx.destination);
         o.start(audioCtx.currentTime + d); o.stop(audioCtx.currentTime + d + 0.25);
       });
     } catch (e) { /* sin audio: la sección roja sigue en pantalla */ }
   }
-  // Suena cuando un vehículo ENTRA en "Parar el vehículo" (toda la flota, sin importar la base elegida: es la alerta más
+  // Suena cuando un vehículo ENTRA en "Parar el vehículo" (solo la base elegida desde 2026-12-01; antes toda la flota, la alerta más
   // grave). Lo que ya estaba al abrir no suena: se ve en la sección roja.
   function revisarSonidoParar(resultados) {
-    var ahora = {}, nuevos = [];
+    var ahora = {}, nuevos = [], dichos = [];
     listaParar(resultados).forEach(function (r) {
       ahora[r.id] = true;
-      if (pararAvisados && !pararAvisados[r.id]) nuevos.push(r.nombre + ' (' + Math.round(hollinDe(r).valor) + ' %)');
+      // se vigila toda la flota, pero solo suena la ciudad elegida (2026-12-01, pedido del usuario; antes sonaba toda)
+      if (pararAvisados && !pararAvisados[r.id] && (!ciudadElegida || r.ciudad === ciudadElegida) && enFiltroGrupos(r.ancestros)) {
+        nuevos.push(r.nombre + ' (' + Math.round(hollinDe(r).valor) + ' %)');
+        dichos.push(frasesDpf(r, 'PARAR', ', parar el vehículo.', hollinDe(r).valor));
+      }
     });
     pararAvisados = ahora;
-    if (!nuevos.length) return;
+    if (!nuevos.length) return dichos;
     pitarParar();
     clearTimeout(temporizadorAviso);
     if (elementos.aviso) {
       elementos.aviso.textContent = '🛑 ' + fmtFecha(Date.now()) + ' · PARAR EL VEHÍCULO: ' + nuevos.join(', ');
       elementos.aviso.style.color = D.rojo;
     }
+    return dichos;
+  }
+  // Voz Dora (2026-12-01): dos oraciones grabadas completas, igual que herramientas/grabar_voz_dora.py (frases_dpf).
+  function frasesDpf(r, tipo, resto, hollin) {
+    var n = Math.round(hollin);
+    return [{ texto: (tipo === 'PARAR' ? 'Atención. ' : '') + movilHablado(r.nombre) + resto, clave: claveMovil(r.nombre) + '|' + tipo },
+      { texto: 'Hollín en ' + n + ' por ciento.', clave: 'hollin|' + n }];
   }
   function listaParar(resultados) {
     return resultados.filter(function (r) { var h = hollinDe(r); return h && h.valor >= HOLLIN_PARAR; })
       .sort(function (a, b) { return hollinDe(b).valor - hollinDe(a).valor; });
   }
   function delaCiudad(resultados) {
-    return resultados.filter(function (r) { return !ciudadElegida || r.ciudad === ciudadElegida; });
+    return resultados.filter(function (r) { return (!ciudadElegida || r.ciudad === ciudadElegida) && enFiltroGrupos(r.ancestros); });
   }
 
   // --- Mensaje por ciudad (mismo formato que reporte_regeneracion_ciudades.py) ----------
@@ -1910,6 +2098,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     elementos.botonSonido.addEventListener('click', alternarSonido);
     pintarBotonSonido();
     botones.appendChild(elementos.botonSonido);
+    botones.appendChild(crearBotonVoz({ background: 'transparent', color: D.text, border: '1px solid ' + D.border, borderRadius: '8px', padding: '6px 12px', cursor: 'pointer', fontSize: '1.1rem' }));
     elementos.botonCopiar = botonCabecera('Copiar reporte general', 'chat', D.whatsapp);
     aplicarEstilo(elementos.botonCopiar, { color: D.whatsapp, background: 'transparent', border: '1px solid rgba(37,211,102,0.55)' });
     elementos.botonCopiar.addEventListener('mouseenter', function () { elementos.botonCopiar.style.background = 'rgba(37,211,102,0.12)'; });
@@ -3168,8 +3357,9 @@ geotab.addin.seguimientoRegeneracion = function () {
         elementos.textoActualizacion.textContent = 'Actualización: ' + fmtFechaLarga(datos.ahora);
         actualizarFiltros();
         renderizar();
-        revisarSonidoProximos(datos.resultados);
-        revisarSonidoParar(datos.resultados);
+        var dProximos = revisarSonidoProximos(datos.resultados), dParar = revisarSonidoParar(datos.resultados);
+        // la voz dice primero los de parar (lo más grave), después del pitido largo de parar (~1,7 s)
+        if (sonidoActivo) hablar(frasesParaDecir(dParar.concat(dProximos)), 2000);
       })
       .catch(function (err) {
         console.error('Seguimiento de Regeneraciones:', err);
@@ -3225,6 +3415,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     },
 
     focus: function (freshApi, freshState) {
+      mantenerPantallaEncendida(true);
       api = freshApi; state = freshState;
       if (idIntervalo) clearInterval(idIntervalo);
       idIntervalo = setInterval(function () { cargarYRenderizar(true); }, INTERVALO_AUTO_REFRESCO_MS);
@@ -3234,6 +3425,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     },
 
     blur: function () {
+      mantenerPantallaEncendida(false);
       cerrarExpediente();
       window.removeEventListener('resize', ajustarAlturaRaiz);
       if (idIntervalo) { clearInterval(idIntervalo); idIntervalo = null; }
