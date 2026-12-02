@@ -91,12 +91,8 @@ def _muestras_statusdata(api, diagnostico_id, id_veh, desde, hasta):
 LIMITE_PAGINA_LOGRECORD = 50000  # mismo tope real de la API que StatusData/FaultData (ver geotab_comun.LIMITE_PAGINA_STATUSDATA)
 
 
-def _muestras_logrecord_velocidad(api, id_veh, desde, hasta):
-    """Velocidad real del vehículo (GPS) -- ver el CAMBIO documentado junto a las
-    constantes de diagnóstico: NO existe un StatusData de velocidad en esta cuenta,
-    hay que traerla de LogRecord. Denso (puede ser una muestra cada 15-30s por
-    vehículo), así que pagina igual que StatusData -- un vehículo real de prueba dio
-    9,276 registros en solo 2 días."""
+def _logrecords(api, id_veh, desde, hasta):
+    """LogRecord completos (GPS: velocidad + posición) del vehículo en el rango, paginando."""
     fmt = '%Y-%m-%dT%H:%M:%S.%fZ'
     todos = []
     desde_actual = desde
@@ -115,6 +111,16 @@ def _muestras_logrecord_velocidad(api, id_veh, desde, hasta):
             break  # resguardo anti-loop-infinito, mismo patrón que _completar_paginas_statusdata
         desde_actual = nuevo_desde
 
+    return todos
+
+
+def _muestras_logrecord_velocidad(api, id_veh, desde, hasta):
+    """Velocidad real del vehículo (GPS) -- ver el CAMBIO documentado junto a las
+    constantes de diagnóstico: NO existe un StatusData de velocidad en esta cuenta,
+    hay que traerla de LogRecord. Denso (puede ser una muestra cada 15-30s por
+    vehículo), así que pagina igual que StatusData -- un vehículo real de prueba dio
+    9,276 registros en solo 2 días."""
+    todos = _logrecords(api, id_veh, desde, hasta)
     muestras = sorted(
         ((pd.to_datetime(r['dateTime']), r['speed']) for r in todos if r.get('speed') is not None),
         key=lambda par: par[0]
