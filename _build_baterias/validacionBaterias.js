@@ -680,6 +680,202 @@ geotab.addin.validacionBaterias = function () {
     return ok;
   }
 
+  // --- Filtro "Grupos" de MyGeotab (barra negra de arriba) --------------------------------
+  // 2026-12-01: el usuario pidió que los add-ins lo respeten. Un vehículo entra si alguno de sus grupos, o un ancestro,
+  // está entre los elegidos; "todos los grupos" (GroupCompanyId) = sin filtro. Se lee en cada uso, así que el siguiente
+  // refresco ya toma un cambio de filtro. ancestros = { idGrupo: true } con los grupos del vehículo y sus padres.
+  function gruposFiltroGeotab() {
+    var f = null;
+    try { f = state && typeof state.getGroupFilter === 'function' ? state.getGroupFilter() : null; } catch (e) { f = null; }
+    var ids = (f || []).map(function (g) { return (g && g.id) ? g.id : g; });
+    return !ids.length || ids.indexOf('GroupCompanyId') !== -1 ? null : ids;
+  }
+  function enFiltroGrupos(ancestros) {
+    var ids = gruposFiltroGeotab();
+    if (!ids || !ancestros) return true;
+    return ids.some(function (id) { return ancestros[id]; });
+  }
+
+  // --- Voz de las alarmas (2026-11-30: el usuario eligió Salomé, Colombia) -------------------
+  // Voz del navegador: en Edge existe "Microsoft Salomé Online (Natural)"; si no está, otra voz en español; sin voces,
+  // queda solo el pitido. Se puede silenciar con el botón 🔊 (se recuerda por navegador, igual para todos los add-ins).
+  // --- Pantalla encendida (2026-12-02, pedido del usuario: "que la pantalla no se apague en 5 minutos") -----------
+  // Screen Wake Lock del navegador: con el add-in abierto y visible el equipo no apaga ni bloquea la pantalla por
+  // inactividad. El navegador lo suelta solo al ocultar la pestaña o minimizar: se vuelve a pedir al volver.
+  // Sin soporte o sin permiso no hace nada (queda el aviso en la consola).
+  var bloqueoPantalla = null, pidiendoBloqueo = false, quiereBloqueo = false;
+  function pedirBloqueoPantalla() {
+    if (!quiereBloqueo || bloqueoPantalla || pidiendoBloqueo || document.visibilityState !== 'visible' || !navigator.wakeLock) return;
+    pidiendoBloqueo = true;
+    navigator.wakeLock.request('screen').then(function (b) {
+      pidiendoBloqueo = false;
+      bloqueoPantalla = b;
+      b.addEventListener('release', function () { bloqueoPantalla = null; });
+      if (!quiereBloqueo) b.release();   // salieron del add-in mientras se pedía
+    }, function (e) {
+      pidiendoBloqueo = false;
+      console.warn('No se pudo mantener la pantalla encendida:', e && e.message);
+    });
+  }
+  function mantenerPantallaEncendida(activo) {
+    quiereBloqueo = activo;
+    if (activo) {
+      pedirBloqueoPantalla();
+      return;
+    }
+    if (bloqueoPantalla) bloqueoPantalla.release();
+  }
+  document.addEventListener('visibilitychange', pedirBloqueoPantalla);
+
+  var CLAVE_VOZ = 'addinsPromo.vozActiva';
+  var vozActiva = true;
+  try { vozActiva = localStorage.getItem(CLAVE_VOZ) !== '0'; } catch (e) { /* sin localStorage: activa */ }
+
+  // El navegador carga las voces tarde: el primer getVoices() suele venir vacío y la primera alerta salía con la voz
+  // robótica por defecto de Windows. Pedirlas al cargar el add-in las deja listas.
+  try { if (window.speechSynthesis) speechSynthesis.getVoices(); } catch (e) { /* sin voz */ }
+
+  // Salomé; si no, otra voz natural/en línea (Edge "Natural", Chrome "Google"); las de escritorio (Sabina, Helena) al final.
+  function elegirVoz() {
+    var es = speechSynthesis.getVoices().filter(function (v) { return /^es/i.test(v.lang); });
+    function primera(re, campo) { return es.filter(function (v) { return re.test(v[campo]); })[0]; }
+    return primera(/Salom/i, 'name') || primera(/Natural|Online/i, 'name') || primera(/Google/i, 'name') ||
+      primera(/es-CO/i, 'lang') || es[0] || null;
+  }
+
+  // Voz Dora del muro (2026-12-01): frases completas grabadas en vozDora.js (herramientas/grabar_voz_dora.py), que
+  // viaja en el zip del add-in. Lo que no esté grabado (p. ej. un móvil nuevo) lo dice la voz del navegador.
+  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar descarta lo que está en fila
+
+  function decirConNavegador(texto, seguir) {
+    try {
+      if (!window.speechSynthesis) return seguir();
+      var voz = elegirVoz(), u = new SpeechSynthesisUtterance(texto);
+      u.lang = voz ? voz.lang : 'es-CO';
+      if (voz) u.voice = voz;
+      u.onend = seguir; u.onerror = seguir;
+      speechSynthesis.speak(u);
+    } catch (e) { seguir(); }
+  }
+
+  function decirUna(item, seguir) {
+    var mp3 = window.VOZ_DORA && window.VOZ_DORA[item.clave];
+    if (!mp3) return decirConNavegador(item.texto, seguir);
+    var listo = false;
+    function fin() { if (!listo) { listo = true; seguir(); } }
+    function respaldo() { if (!listo) { listo = true; decirConNavegador(item.texto, seguir); } }
+    try {
+      audioDora = new Audio('data:audio/mpeg;base64,' + mp3);
+      audioDora.onended = fin; audioDora.onerror = respaldo;
+      var p = audioDora.play();
+      if (p && p.catch) p.catch(respaldo);
+    } catch (e) { respaldo(); }
+  }
+
+  // Una sola voz a la vez en todo el navegador (2026-12-02, pedido del usuario: que Dora no se cruce ni en el mismo
+  // add-in ni con otro). navigator.locks es común a todas las pestañas y marcos del mismo origen (todos los add-ins de
+  // MyGeotab) y atiende en orden de llegada: cada alerta completa espera a que termine la anterior.
+  // Sin navigator.locks (navegador viejo) queda la fila solo dentro de este add-in.
+  var NOMBRE_FILA_VOZ = 'addinsPromo.voz', filaLocal = Promise.resolve();
+  var MAX_FRASE_MS = 15000;   // una frase que no avisa que terminó no puede tener la fila tomada para siempre
+  var pasoActual = null;      // callarVoz() lo llama para soltar la fila de inmediato
+  function enFilaDeVoz(decir) {
+    function correr() { return new Promise(decir); }
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request(NOMBRE_FILA_VOZ, correr).catch(function (e) { console.warn('Fila de voz:', e && e.message); });
+      return;
+    }
+    filaLocal = filaLocal.then(correr);
+  }
+
+  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido), cuando le llega el turno.
+  function hablar(items, retrasoMs) {
+    if (!vozActiva || !items || !items.length) return;
+    var turno = turnoVoz;   // callarVoz() lo cambia: lo que estaba en fila ya no se dice
+    setTimeout(function () {
+      enFilaDeVoz(function (soltar) {
+        (function siguiente(i) {
+          if (i >= items.length || turno !== turnoVoz || !vozActiva) { pasoActual = null; return soltar(); }
+          var hecho = false, guarda = setTimeout(paso, MAX_FRASE_MS);
+          function paso() {
+            if (hecho) return;
+            hecho = true; clearTimeout(guarda);
+            setTimeout(function () { siguiente(i + 1); }, 150);
+          }
+          pasoActual = paso;
+          decirUna(items[i], paso);
+        })(0);
+      });
+    }, retrasoMs || 0);
+  }
+
+  function callarVoz() {
+    turnoVoz++;
+    if (pasoActual) pasoActual();   // la pausa del audio no dispara onended: soltar la fila aquí
+    try { if (audioDora) audioDora.pause(); } catch (e) { /* nada que parar */ }
+    try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* sin voz */ }
+  }
+
+  // El navegador no deja hablar hasta que hay un clic dentro del add-in: llamar esto desde ese clic.
+  function prepararVoz() {
+    try {
+      if (!window.speechSynthesis) return;
+      var u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      speechSynthesis.speak(u);
+    } catch (e) { /* sin voz */ }
+  }
+
+  // "1149-LSX408" -> "Móvil once cuarenta y nueve": sin la placa y por pares, como por radio (2026-12-01, pedido del
+  // usuario: "mil ciento cuarenta y nueve" sonaba feo). Va en palabras para que la voz no lo lea como un número.
+  var UNIDADES = ['cero', 'uno', 'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez', 'once', 'doce', 'trece',
+    'catorce', 'quince', 'dieciséis', 'diecisiete', 'dieciocho', 'diecinueve', 'veinte', 'veintiuno', 'veintidós', 'veintitrés',
+    'veinticuatro', 'veinticinco', 'veintiséis', 'veintisiete', 'veintiocho', 'veintinueve'];
+  var DECENAS = { 3: 'treinta', 4: 'cuarenta', 5: 'cincuenta', 6: 'sesenta', 7: 'setenta', 8: 'ochenta', 9: 'noventa' };
+  function parHablado(p) {   // "08" -> "cero ocho", "49" -> "cuarenta y nueve"
+    if (p.charAt(0) === '0') return 'cero ' + UNIDADES[Number(p.charAt(1))];
+    var x = Number(p);
+    return x < 30 ? UNIDADES[x] : DECENAS[Math.floor(x / 10)] + (x % 10 ? ' y ' + UNIDADES[x % 10] : '');
+  }
+  function movilHablado(nombre) {
+    var m = String(nombre).split(/[-\s]/)[0];
+    return 'Móvil ' + (/^\d{4}$/.test(m) ? parHablado(m.slice(0, 2)) + ' ' + parHablado(m.slice(2)) : m);   // otros largos: tal cual
+  }
+
+  // Clave del móvil en el banco de Dora: igual que clave_movil en grabar_voz_dora.py ("1094-LSX408" -> "1094").
+  function claveMovil(nombre) { return String(nombre).trim().split(/[-\s]/)[0].toUpperCase(); }
+
+  // Frases a decir: hasta 3 alertas y un resumen del resto. Cada alerta es { texto, clave } o una lista de ellas
+  // (varias oraciones, p. ej. móvil + velocidad), que cuenta como una sola.
+  function frasesParaDecir(items) {
+    var r = [].concat.apply([], items.slice(0, 3));
+    var resto = items.length - 3;
+    if (resto > 0) r.push({ texto: resto === 1 ? 'Y una alerta más.' : 'Y ' + resto + ' alertas más.', clave: 'mas|' + resto });
+    return r;
+  }
+
+  function crearBotonVoz(estilos) {
+    var b = crear('button', estilos);
+    b.type = 'button';
+    function pintarBoton() {
+      b.textContent = vozActiva ? '🔊' : '🔇';
+      var voz = null, grabadas = window.VOZ_DORA ? Object.keys(window.VOZ_DORA).length : 0;
+      try { voz = window.speechSynthesis && elegirVoz(); } catch (e) { /* sin voz */ }
+      b.title = (vozActiva ? 'Voz activada: clic para silenciarla' : 'Voz silenciada: clic para activarla') +
+        (grabadas ? '\nVoz: Dora (' + grabadas + ' frases grabadas)' : '') +
+        '\nRespaldo: ' + (voz ? voz.name : 'ninguna voz en español');
+    }
+    b.addEventListener('mouseenter', pintarBoton);   // al pasar el mouse se ve qué voz está usando este navegador
+    b.addEventListener('click', function () {
+      vozActiva = !vozActiva;
+      try { localStorage.setItem(CLAVE_VOZ, vozActiva ? '1' : '0'); } catch (e) { /* sigue en memoria */ }
+      if (!vozActiva) callarVoz();
+      pintarBoton();
+    });
+    pintarBoton();
+    return b;
+  }
+
   // ============================================================================
   // PANTALLA: Validación de Baterías
   // ============================================================================
@@ -700,14 +896,16 @@ geotab.addin.validacionBaterias = function () {
   var OSCURO = {
     primary: '#00D084', primaryDark: '#00D084', primarySoft: 'rgba(0,208,132,0.14)',
     ink: '#F1F5F9', body: '#CBD5E1', muted: '#94A3B8',
-    surface: '#1E222D', canvas: '#131722', border: '#2A2E39', borderStrong: '#374151',
+    surface: '#152036', canvas: '#0D1526', border: '#2A3A57', borderStrong: '#34476A',   // v1.6: azul marino del estándar (Temperatura v1.9)
     danger: '#FF4D4F', dangerSoft: 'rgba(255,77,79,0.10)', dangerBorder: '#7F1D1D'
   };
   Object.keys(OSCURO).forEach(function (k) { T.color[k] = OSCURO[k]; });
-  T.shadow.card = 'none';
+  T.shadow.card = '0 4px 18px rgba(0,0,0,0.25)';
+  var PANEL_SUAVE = '#1C2A44';
+  function hexA(hex, a) { var n = parseInt(hex.slice(1), 16); return 'rgba(' + (n >> 16) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')'; }
   var AMBAR = '#FBBF24';               // dato viejo (ESR desactualizado)
   // Controles de formulario de ui.js traen fondo blanco fijo: se pasan a oscuro.
-  function oscurecerControl(el) { aplicarEstilo(el, { background: T.color.surface, color: T.color.ink, border: '1px solid ' + T.color.borderStrong, colorScheme: 'dark' }); return el; }
+  function oscurecerControl(el) { aplicarEstilo(el, { background: T.color.surface, color: T.color.ink, border: '1px solid ' + T.color.borderStrong, colorScheme: 'dark', boxShadow: '0 2px 10px rgba(0,0,0,0.25)' }); return el; }
   // MyGeotab deja el resto de la página en blanco: el fondo oscuro llega hasta el borde inferior de la ventana.
   function ajustarAlturaRaiz() {
     var raiz = document.getElementById('validacionBateriasRoot');
@@ -715,6 +913,7 @@ geotab.addin.validacionBaterias = function () {
   }
   // v1.4 (diseño de referencia): color sólido por estado; texto blanco con contraste suficiente en todos.
   var COLOR_ESTADO = { 'Alerta': '#C81E1E', 'Revisar': '#C2410C', 'Vigilar': '#A16207', 'Normal': '#15803D', 'Sin datos': '#64748B' };
+  var COLOR_KPI = { 'Alerta': '#FF4D4F', 'Revisar': '#FB923C', 'Vigilar': '#FBBF24', 'Normal': '#00D084', 'Sin datos': '#94A3B8' };
   var CRITERIO_ESTADO = {
     'Alerta': 'ESR < ' + ESR_ALERTA + ' o falla grave', 'Revisar': 'ESR bajo, caída o sin recuperar',
     'Vigilar': 'Mínimo de arranque bajo', 'Normal': 'Sin novedad', 'Sin datos': 'Sin ESR ni arranques suficientes'
@@ -729,6 +928,8 @@ geotab.addin.validacionBaterias = function () {
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var ICONOS = {
     camion: '<rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/>',
+    bateria: '<rect x="2" y="7" width="18" height="12" rx="2"/><line x1="22" y1="11" x2="22" y2="15"/><line x1="7" y1="13" x2="11" y2="13"/><line x1="9" y1="11" x2="9" y2="15"/>',
+    reloj: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
     triangulo: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>'
   };
   function crearIcono(nombre, lado, color) {
@@ -797,31 +998,39 @@ geotab.addin.validacionBaterias = function () {
     });
   }
 
-  // --- KPIs: recuadros de color (clic = filtrar la tabla por ese estado) ----------------
+  // --- KPIs (v1.6, estándar de Seguimiento de Temperatura): degradado del color del estado, borde, brillo e icono en
+  // cuadro oscuro a la derecha. Clic = filtrar la tabla por ese estado.
+  function tarjetaKpi(etiqueta, valor, sub, color, icono, etiquetaHtml) {
+    var t = crear(etiquetaHtml || 'div', {
+      flex: '1 1 150px', minWidth: '140px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
+      padding: '14px 16px', borderRadius: '10px', textAlign: 'left', fontFamily: T.font, color: T.color.ink,
+      background: 'linear-gradient(135deg, ' + hexA(color, 0.24) + ' 0%, ' + hexA(color, 0.05) + ' 100%), ' + T.color.surface,
+      border: '1px solid ' + hexA(color, 0.55), boxShadow: '0 0 16px ' + hexA(color, 0.12) + ', inset 0 1px 0 rgba(255,255,255,0.04)'
+    });
+    var izq = crear('div', { minWidth: '0' });
+    izq.appendChild(crear('div', { fontSize: '0.72rem', fontWeight: '600', color: T.color.body, textTransform: 'uppercase', letterSpacing: '0.04em' }, etiqueta));
+    izq.appendChild(crear('div', { fontSize: '1.7rem', fontWeight: '800', lineHeight: '1.2', marginTop: '4px', fontVariantNumeric: 'tabular-nums', color: '#FFFFFF' }, valor));
+    izq.appendChild(crear('div', { fontSize: '0.7rem', color: T.color.muted, marginTop: '2px' }, sub));
+    t.appendChild(izq);
+    var caja = crear('div', { flex: 'none', width: '44px', height: '44px', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center',
+      background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', boxShadow: '0 2px 8px rgba(0,0,0,0.3)' });
+    caja.appendChild(crearIcono(icono, '24px', color));
+    t.appendChild(caja);
+    return t;
+  }
+
   function pintarKpis(filas) {
     var cont = vaciar(elementos.kpis);
-    var total = crearPanel({ padding: '16px 18px', flex: '1 1 170px', minWidth: '160px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' });
-    var tt = crear('div');
-    tt.appendChild(crear('div', { fontSize: '0.92rem', color: T.color.ink, fontWeight: '600' }, 'Total vehículos'));
-    tt.appendChild(crear('div', { fontSize: '2.3rem', fontWeight: '800', color: T.color.ink, lineHeight: '1.1', fontVariantNumeric: 'tabular-nums' }, String(filas.length)));
-    tt.appendChild(crear('div', { fontSize: '0.72rem', color: T.color.muted }, 'ESR vigente en ' + filas.filter(function (f) { return f.esrVigente; }).length));
-    total.appendChild(tt);
-    total.appendChild(crearIcono('camion', '42px', T.color.muted));
-    cont.appendChild(total);
+    cont.appendChild(tarjetaKpi('Total vehículos', String(filas.length), 'ESR vigente en ' + filas.filter(function (f) { return f.esrVigente; }).length, '#4EA8FF', 'camion'));
     ORDEN_ESTADOS.forEach(function (est) {
       var n = filas.filter(function (f) { return f.estado === est; }).length;
       var activo = filtros.estado === est;
-      var c = COLOR_ESTADO[est], vacio = n === 0;
-      var t = crear('button', {
-        flex: '1 1 150px', minWidth: '140px', padding: '14px 16px', borderRadius: T.radius.md, cursor: 'pointer', textAlign: 'left', fontFamily: T.font,
-        background: vacio ? c + '33' : c, color: vacio ? T.color.body : '#FFFFFF', border: '1px solid ' + (vacio ? c + '88' : c),
-        boxShadow: activo ? '0 0 0 2px ' + T.color.canvas + ', 0 0 0 4px ' + T.color.ink : 'none'
-      });
+      var t = tarjetaKpi(est, String(n), CRITERIO_ESTADO[est], COLOR_KPI[est], est === 'Normal' ? 'bateria' : est === 'Sin datos' ? 'reloj' : 'triangulo', 'button');
+      t.style.cursor = 'pointer';
+      if (!n) t.style.opacity = '0.6';
+      if (activo) t.style.boxShadow = '0 0 0 2px ' + T.color.canvas + ', 0 0 0 4px ' + COLOR_KPI[est];
       t.title = 'Clic para filtrar la tabla por "' + est + '" (otro clic lo quita)';
       t.setAttribute('aria-pressed', activo ? 'true' : 'false');
-      t.appendChild(crear('div', { fontSize: '0.92rem', fontWeight: '600' }, est));
-      t.appendChild(crear('div', { fontSize: '2.3rem', fontWeight: '800', lineHeight: '1.1', fontVariantNumeric: 'tabular-nums', color: vacio ? '#FF8587' : '#FFFFFF' }, String(n)));
-      t.appendChild(crear('div', { fontSize: '0.72rem', opacity: '0.9' }, CRITERIO_ESTADO[est]));
       t.addEventListener('click', function () {
         filtros.estado = activo ? '' : est;
         elementos.estadoSel.select.value = filtros.estado;
@@ -862,7 +1071,7 @@ geotab.addin.validacionBaterias = function () {
     FILTROS_RAPIDOS.forEach(function (r) {
       var activo = filtros.rapido === r[0], n = base.filter(r[2]).length;
       var c = crear('button', { padding: '6px 12px', borderRadius: T.radius.sm, fontSize: '0.8rem', fontFamily: T.font, cursor: 'pointer', fontWeight: activo ? '700' : '500',
-        background: activo ? T.color.primary : '#2A3448', color: activo ? '#04281C' : T.color.ink, border: '1px solid ' + (activo ? T.color.primary : T.color.borderStrong) }, r[1] + ' (' + n + ')');
+        background: activo ? T.color.primary : PANEL_SUAVE, color: activo ? '#04281C' : T.color.ink, border: '1px solid ' + (activo ? T.color.primary : T.color.borderStrong) }, r[1] + ' (' + n + ')');
       c.setAttribute('aria-pressed', activo ? 'true' : 'false');
       c.addEventListener('click', function () { filtros.rapido = activo ? '' : r[0]; repintar(); });
       chips.appendChild(c);
@@ -903,7 +1112,7 @@ geotab.addin.validacionBaterias = function () {
           return crear('div', { fontSize: '0.75rem', color: T.color.body, minWidth: '220px', maxWidth: '360px' }, f.motivos.join(' · ') || (f.sinReferencia ? 'Sin novedad (sin ESR de referencia)' : 'Sin novedad'));
         } },
       { titulo: 'Acciones', valor: function (f) {
-          return crear('button', { padding: '6px 12px', borderRadius: T.radius.sm, border: '1px solid ' + T.color.borderStrong, background: '#262B36', color: T.color.ink,
+          return crear('button', { padding: '6px 12px', borderRadius: T.radius.sm, border: '1px solid ' + T.color.borderStrong, background: PANEL_SUAVE, color: T.color.ink,
             fontWeight: '600', fontSize: '0.78rem', fontFamily: T.font, cursor: 'pointer', whiteSpace: 'nowrap' }, 'Ver detalle');
         } }
     ];
@@ -1108,6 +1317,7 @@ geotab.addin.validacionBaterias = function () {
 
       elementos.botonActualizar = crearBoton('Actualizar', true);
       elementos.botonActualizar.style.color = '#04281C';   // texto oscuro sobre el verde (el blanco no se lee)
+      aplicarEstilo(elementos.botonActualizar, { background: 'linear-gradient(180deg, #19E39A 0%, #00B873 100%)', border: '1px solid #19E39A', boxShadow: '0 0 18px rgba(0,208,132,0.45)', fontWeight: '700' });
       elementos.botonActualizar.addEventListener('click', cargar);
       var botonCsv = crearBoton('Descargar CSV', false), botonMsg = crearBoton('Copiar mensaje WhatsApp', false);
       botonCsv.addEventListener('click', function () {

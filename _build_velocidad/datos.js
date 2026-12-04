@@ -15,6 +15,8 @@
   var ID_DIAG_VELOCIDAD = 'DiagnosticEngineRoadSpeedId';   // "Velocidad del motor en carretera" (km/h), la de la regla de 50 km/h
   var NOMBRE_GRUPO_RAIZ = '*Promoambiental';   // la base de Geotab se comparte con otras cuentas: se acota por este grupo
   var LIMITE_PAGINA_STATUSDATA = 50000;
+  var ID_REGLA_VELOCIDAD = 'aY_X-HaqiSEmrNe8vpPlFFA';   // V_VELOCIDAD MAYOR A 50 KM/H: sus eventos de hoy dan el "lleva N excesos hoy"
+  var excesos = {}, diaExcesos = null;  // eventos de la regla de hoy por id; la 1.ª carga trae desde medianoche, luego solo 15 min
   var TIMEOUT_LLAMADA_MS = 60000;
 
   var NOMBRE_CIUDAD = {
@@ -102,6 +104,35 @@
     });
   }
 
+  // Medianoche de Bogotá (UTC-5, sin horario de verano) del instante dado
+  function medianocheBogota(ms) { var d = new Date(ms - 5 * 3600000); d.setUTCHours(0, 0, 0, 0); return d.getTime() + 5 * 3600000; }
+
+  // Eventos de la regla de hoy. Si falla, el tablero sigue y la voz solo omite el conteo (excesosHoy da null).
+  function cargarExcesos(ahora) {
+    var dia = medianocheBogota(ahora), primera = diaExcesos !== dia;
+    return apiCall('Get', { typeName: 'ExceptionEvent', search: { ruleSearch: { id: ID_REGLA_VELOCIDAD },
+      fromDate: new Date(primera ? dia : ahora - 15 * 60000).toISOString(), toDate: new Date(ahora).toISOString() } })
+      .then(function (evs) {
+        if (primera) { excesos = {}; diaExcesos = dia; }
+        (evs || []).forEach(function (e) {
+          var desde = Date.parse(e.activeFrom);
+          if (desde >= dia) excesos[e.id] = { device: idDe(e.device), desde: desde, hasta: Date.parse(e.activeTo) };
+        });
+      }, function () { diaExcesos = null; });
+  }
+
+  // Excesos de hoy del vehículo contando el que está en curso: los eventos que tocan la racha actual (o terminan
+  // menos de 1 min antes) son ese mismo exceso, así no se cuenta doble esté o no registrado ya en Geotab.
+  function excesosHoy(idVehiculo, desdeRacha) {
+    if (diaExcesos === null) return null;
+    var n = 1;
+    Object.keys(excesos).forEach(function (k) {
+      var e = excesos[k];
+      if (e.device === idVehiculo && e.hasta < desdeRacha - 60000) n++;
+    });
+    return n;
+  }
+
   // --- Velocidad: últimos VENTANA_MIN minutos de toda la flota + estado de comunicación ---
   function cargarVelocidades() {
     var ahora = Date.now();
@@ -111,7 +142,8 @@
         search: { diagnosticSearch: { id: ID_DIAG_VELOCIDAD }, fromDate: new Date(ahora - VENTANA_MIN * 60000).toISOString(), toDate: new Date(ahora).toISOString() },
         resultsLimit: LIMITE_PAGINA_STATUSDATA
       }),
-      apiCall('Get', { typeName: 'DeviceStatusInfo' })
+      apiCall('Get', { typeName: 'DeviceStatusInfo' }),
+      cargarExcesos(ahora)
     ]).then(function (r) {
       var filas = r[0] || [], lecturas = {}, info = {};
       filas.forEach(function (f) {

@@ -321,7 +321,7 @@
 
   // Voz Dora del muro (2026-12-01): frases completas grabadas en vozDora.js (herramientas/grabar_voz_dora.py), que
   // viaja en el zip del add-in. Lo que no esté grabado (p. ej. un móvil nuevo) lo dice la voz del navegador.
-  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar corta la cola en curso
+  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar descarta lo que está en fila
 
   function decirConNavegador(texto, seguir) {
     try {
@@ -348,20 +348,46 @@
     } catch (e) { respaldo(); }
   }
 
-  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido).
+  // Una sola voz a la vez en todo el navegador (2026-12-02, pedido del usuario: que Dora no se cruce ni en el mismo
+  // add-in ni con otro). navigator.locks es común a todas las pestañas y marcos del mismo origen (todos los add-ins de
+  // MyGeotab) y atiende en orden de llegada: cada alerta completa espera a que termine la anterior.
+  // Sin navigator.locks (navegador viejo) queda la fila solo dentro de este add-in.
+  var NOMBRE_FILA_VOZ = 'addinsPromo.voz', filaLocal = Promise.resolve();
+  var MAX_FRASE_MS = 15000;   // una frase que no avisa que terminó no puede tener la fila tomada para siempre
+  var pasoActual = null;      // callarVoz() lo llama para soltar la fila de inmediato
+  function enFilaDeVoz(decir) {
+    function correr() { return new Promise(decir); }
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request(NOMBRE_FILA_VOZ, correr).catch(function (e) { console.warn('Fila de voz:', e && e.message); });
+      return;
+    }
+    filaLocal = filaLocal.then(correr);
+  }
+
+  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido), cuando le llega el turno.
   function hablar(items, retrasoMs) {
     if (!vozActiva || !items || !items.length) return;
-    var turno = ++turnoVoz;
+    var turno = turnoVoz;   // callarVoz() lo cambia: lo que estaba en fila ya no se dice
     setTimeout(function () {
-      (function siguiente(i) {
-        if (i >= items.length || turno !== turnoVoz || !vozActiva) return;
-        decirUna(items[i], function () { setTimeout(function () { siguiente(i + 1); }, 150); });
-      })(0);
+      enFilaDeVoz(function (soltar) {
+        (function siguiente(i) {
+          if (i >= items.length || turno !== turnoVoz || !vozActiva) { pasoActual = null; return soltar(); }
+          var hecho = false, guarda = setTimeout(paso, MAX_FRASE_MS);
+          function paso() {
+            if (hecho) return;
+            hecho = true; clearTimeout(guarda);
+            setTimeout(function () { siguiente(i + 1); }, 150);
+          }
+          pasoActual = paso;
+          decirUna(items[i], paso);
+        })(0);
+      });
     }, retrasoMs || 0);
   }
 
   function callarVoz() {
     turnoVoz++;
+    if (pasoActual) pasoActual();   // la pausa del audio no dispara onended: soltar la fila aquí
     try { if (audioDora) audioDora.pause(); } catch (e) { /* nada que parar */ }
     try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* sin voz */ }
   }

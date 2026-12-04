@@ -619,7 +619,7 @@ geotab.addin.seguimientoTemperatura = function () {
 
   // Voz Dora del muro (2026-12-01): frases completas grabadas en vozDora.js (herramientas/grabar_voz_dora.py), que
   // viaja en el zip del add-in. Lo que no esté grabado (p. ej. un móvil nuevo) lo dice la voz del navegador.
-  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar corta la cola en curso
+  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar descarta lo que está en fila
 
   function decirConNavegador(texto, seguir) {
     try {
@@ -646,20 +646,46 @@ geotab.addin.seguimientoTemperatura = function () {
     } catch (e) { respaldo(); }
   }
 
-  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido).
+  // Una sola voz a la vez en todo el navegador (2026-12-02, pedido del usuario: que Dora no se cruce ni en el mismo
+  // add-in ni con otro). navigator.locks es común a todas las pestañas y marcos del mismo origen (todos los add-ins de
+  // MyGeotab) y atiende en orden de llegada: cada alerta completa espera a que termine la anterior.
+  // Sin navigator.locks (navegador viejo) queda la fila solo dentro de este add-in.
+  var NOMBRE_FILA_VOZ = 'addinsPromo.voz', filaLocal = Promise.resolve();
+  var MAX_FRASE_MS = 15000;   // una frase que no avisa que terminó no puede tener la fila tomada para siempre
+  var pasoActual = null;      // callarVoz() lo llama para soltar la fila de inmediato
+  function enFilaDeVoz(decir) {
+    function correr() { return new Promise(decir); }
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request(NOMBRE_FILA_VOZ, correr).catch(function (e) { console.warn('Fila de voz:', e && e.message); });
+      return;
+    }
+    filaLocal = filaLocal.then(correr);
+  }
+
+  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido), cuando le llega el turno.
   function hablar(items, retrasoMs) {
     if (!vozActiva || !items || !items.length) return;
-    var turno = ++turnoVoz;
+    var turno = turnoVoz;   // callarVoz() lo cambia: lo que estaba en fila ya no se dice
     setTimeout(function () {
-      (function siguiente(i) {
-        if (i >= items.length || turno !== turnoVoz || !vozActiva) return;
-        decirUna(items[i], function () { setTimeout(function () { siguiente(i + 1); }, 150); });
-      })(0);
+      enFilaDeVoz(function (soltar) {
+        (function siguiente(i) {
+          if (i >= items.length || turno !== turnoVoz || !vozActiva) { pasoActual = null; return soltar(); }
+          var hecho = false, guarda = setTimeout(paso, MAX_FRASE_MS);
+          function paso() {
+            if (hecho) return;
+            hecho = true; clearTimeout(guarda);
+            setTimeout(function () { siguiente(i + 1); }, 150);
+          }
+          pasoActual = paso;
+          decirUna(items[i], paso);
+        })(0);
+      });
     }, retrasoMs || 0);
   }
 
   function callarVoz() {
     turnoVoz++;
+    if (pasoActual) pasoActual();   // la pausa del audio no dispara onended: soltar la fila aquí
     try { if (audioDora) audioDora.pause(); } catch (e) { /* nada que parar */ }
     try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* sin voz */ }
   }
@@ -952,6 +978,19 @@ geotab.addin.seguimientoTemperatura = function () {
     }, REPETIR_ALARMA_MS);
   }
 
+  // Cuántos eventos de temperatura lleva hoy (2026-12-03): episodios que tocan el día de Bogotá (UTC-5). El periodo más
+  // corto (24 h) siempre cubre desde medianoche, así que no hace falta otra consulta.
+  function eventosHoy(f) {
+    var d = new Date(datos.ahora - 5 * MS_HORA);
+    d.setUTCHours(0, 0, 0, 0);
+    var dia = d.getTime() + 5 * MS_HORA;
+    return f.episodios.filter(function (ep) { return ep.fin >= dia; }).length;
+  }
+  function conteoHablado(n) {
+    if (!n) return [];   // evento ALTA de ayer (la alarma mira 24 h): no hay conteo de hoy que decir
+    return [{ texto: n === 1 ? 'Es su primer evento de temperatura hoy.' : 'Lleva ' + n + ' eventos de temperatura hoy.', clave: 'hoy|' + n }];
+  }
+
   // Vigila TODA la flota (así, al volver a "Todas", no suena de golpe lo ya visto), pero solo suena y se muestra lo de
   // la ciudad elegida (2026-12-01, pedido del usuario).
   function revisarAlarma(todas) {
@@ -976,14 +1015,14 @@ geotab.addin.seguimientoTemperatura = function () {
           // misma frase que graba herramientas/grabar_voz_dora.py (frases_temperatura): la clave elige el audio de Dora
           [{ texto: movilHablado(f.v.nombre) + ', temperatura del motor en nivel ' + (alta ? 'alto.' : 'medio.'), clave: claveMovil(f.v.nombre) + '|' + (alta ? 'ALTA' : 'MEDIA') },
            { texto: 'Está en ' + Math.round(f.actual[1]) + ' grados.', clave: 'esta|' + Math.round(f.actual[1]) }]   // segunda oración con el número
-            .concat(lugarHablado(epCurso) || []));
+            .concat(lugarHablado(epCurso) || []).concat(conteoHablado(eventosHoy(f) + (epCurso ? 0 : 1))));
       }
       f.episodios.forEach(function (ep) {
         // solo eventos de las últimas 24 h: al pasar de 7 a 30 días no deben sonar los viejos
         if (ep.nivel === 'ALTA' && ep.fin >= datos.ahora - MS_DIA) anotar('ev|' + ep.clave, conLugar(f.v.nombre + ' — evento ALTA ' + fmtFechaCorta(ep.ini) + (ep.max ? ', máx ' + fmtC(ep.max[1]) : ''), ep), 'ALTA',
           [{ texto: movilHablado(f.v.nombre) + ', evento de temperatura alta.', clave: claveMovil(f.v.nombre) + '|EVENTO' }]
             .concat(ep.max ? [{ texto: 'Llegó a ' + Math.round(ep.max[1]) + ' grados.', clave: 'llego|' + Math.round(ep.max[1]) }] : [])
-            .concat(lugarHablado(ep) || []));
+            .concat(lugarHablado(ep) || []).concat(conteoHablado(eventosHoy(f))));
       });
     });
     Object.keys(alertados).forEach(function (k) {

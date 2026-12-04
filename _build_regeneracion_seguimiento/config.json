@@ -1,7 +1,7 @@
 {
     "name": "Seguimiento de Regeneraciones DPF",
     "supportEmail": "sergio.calderon@promoambientaldistrito.com",
-    "version": "1.38",
+    "version": "1.44",
     "enableViewSecurityId": true,
     "items": [
         {

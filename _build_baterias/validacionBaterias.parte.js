@@ -19,14 +19,16 @@
   var OSCURO = {
     primary: '#00D084', primaryDark: '#00D084', primarySoft: 'rgba(0,208,132,0.14)',
     ink: '#F1F5F9', body: '#CBD5E1', muted: '#94A3B8',
-    surface: '#1E222D', canvas: '#131722', border: '#2A2E39', borderStrong: '#374151',
+    surface: '#152036', canvas: '#0D1526', border: '#2A3A57', borderStrong: '#34476A',   // v1.6: azul marino del estándar (Temperatura v1.9)
     danger: '#FF4D4F', dangerSoft: 'rgba(255,77,79,0.10)', dangerBorder: '#7F1D1D'
   };
   Object.keys(OSCURO).forEach(function (k) { T.color[k] = OSCURO[k]; });
-  T.shadow.card = 'none';
+  T.shadow.card = '0 4px 18px rgba(0,0,0,0.25)';
+  var PANEL_SUAVE = '#1C2A44';
+  function hexA(hex, a) { var n = parseInt(hex.slice(1), 16); return 'rgba(' + (n >> 16) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')'; }
   var AMBAR = '#FBBF24';               // dato viejo (ESR desactualizado)
   // Controles de formulario de ui.js traen fondo blanco fijo: se pasan a oscuro.
-  function oscurecerControl(el) { aplicarEstilo(el, { background: T.color.surface, color: T.color.ink, border: '1px solid ' + T.color.borderStrong, colorScheme: 'dark' }); return el; }
+  function oscurecerControl(el) { aplicarEstilo(el, { background: T.color.surface, color: T.color.ink, border: '1px solid ' + T.color.borderStrong, colorScheme: 'dark', boxShadow: '0 2px 10px rgba(0,0,0,0.25)' }); return el; }
   // MyGeotab deja el resto de la página en blanco: el fondo oscuro llega hasta el borde inferior de la ventana.
   function ajustarAlturaRaiz() {
     var raiz = document.getElementById('validacionBateriasRoot');
@@ -34,6 +36,7 @@
   }
   // v1.4 (diseño de referencia): color sólido por estado; texto blanco con contraste suficiente en todos.
   var COLOR_ESTADO = { 'Alerta': '#C81E1E', 'Revisar': '#C2410C', 'Vigilar': '#A16207', 'Normal': '#15803D', 'Sin datos': '#64748B' };
+  var COLOR_KPI = { 'Alerta': '#FF4D4F', 'Revisar': '#FB923C', 'Vigilar': '#FBBF24', 'Normal': '#00D084', 'Sin datos': '#94A3B8' };
   var CRITERIO_ESTADO = {
     'Alerta': 'ESR < ' + ESR_ALERTA + ' o falla grave', 'Revisar': 'ESR bajo, caída o sin recuperar',
     'Vigilar': 'Mínimo de arranque bajo', 'Normal': 'Sin novedad', 'Sin datos': 'Sin ESR ni arranques suficientes'
@@ -48,6 +51,8 @@
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var ICONOS = {
     camion: '<rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/>',
+    bateria: '<rect x="2" y="7" width="18" height="12" rx="2"/><line x1="22" y1="11" x2="22" y2="15"/><line x1="7" y1="13" x2="11" y2="13"/><line x1="9" y1="11" x2="9" y2="15"/>',
+    reloj: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
     triangulo: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>'
   };
   function crearIcono(nombre, lado, color) {
@@ -116,31 +121,39 @@
     });
   }
 
-  // --- KPIs: recuadros de color (clic = filtrar la tabla por ese estado) ----------------
+  // --- KPIs (v1.6, estándar de Seguimiento de Temperatura): degradado del color del estado, borde, brillo e icono en
+  // cuadro oscuro a la derecha. Clic = filtrar la tabla por ese estado.
+  function tarjetaKpi(etiqueta, valor, sub, color, icono, etiquetaHtml) {
+    var t = crear(etiquetaHtml || 'div', {
+      flex: '1 1 150px', minWidth: '140px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
+      padding: '14px 16px', borderRadius: '10px', textAlign: 'left', fontFamily: T.font, color: T.color.ink,
+      background: 'linear-gradient(135deg, ' + hexA(color, 0.24) + ' 0%, ' + hexA(color, 0.05) + ' 100%), ' + T.color.surface,
+      border: '1px solid ' + hexA(color, 0.55), boxShadow: '0 0 16px ' + hexA(color, 0.12) + ', inset 0 1px 0 rgba(255,255,255,0.04)'
+    });
+    var izq = crear('div', { minWidth: '0' });
+    izq.appendChild(crear('div', { fontSize: '0.72rem', fontWeight: '600', color: T.color.body, textTransform: 'uppercase', letterSpacing: '0.04em' }, etiqueta));
+    izq.appendChild(crear('div', { fontSize: '1.7rem', fontWeight: '800', lineHeight: '1.2', marginTop: '4px', fontVariantNumeric: 'tabular-nums', color: '#FFFFFF' }, valor));
+    izq.appendChild(crear('div', { fontSize: '0.7rem', color: T.color.muted, marginTop: '2px' }, sub));
+    t.appendChild(izq);
+    var caja = crear('div', { flex: 'none', width: '44px', height: '44px', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center',
+      background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', boxShadow: '0 2px 8px rgba(0,0,0,0.3)' });
+    caja.appendChild(crearIcono(icono, '24px', color));
+    t.appendChild(caja);
+    return t;
+  }
+
   function pintarKpis(filas) {
     var cont = vaciar(elementos.kpis);
-    var total = crearPanel({ padding: '16px 18px', flex: '1 1 170px', minWidth: '160px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' });
-    var tt = crear('div');
-    tt.appendChild(crear('div', { fontSize: '0.92rem', color: T.color.ink, fontWeight: '600' }, 'Total vehículos'));
-    tt.appendChild(crear('div', { fontSize: '2.3rem', fontWeight: '800', color: T.color.ink, lineHeight: '1.1', fontVariantNumeric: 'tabular-nums' }, String(filas.length)));
-    tt.appendChild(crear('div', { fontSize: '0.72rem', color: T.color.muted }, 'ESR vigente en ' + filas.filter(function (f) { return f.esrVigente; }).length));
-    total.appendChild(tt);
-    total.appendChild(crearIcono('camion', '42px', T.color.muted));
-    cont.appendChild(total);
+    cont.appendChild(tarjetaKpi('Total vehículos', String(filas.length), 'ESR vigente en ' + filas.filter(function (f) { return f.esrVigente; }).length, '#4EA8FF', 'camion'));
     ORDEN_ESTADOS.forEach(function (est) {
       var n = filas.filter(function (f) { return f.estado === est; }).length;
       var activo = filtros.estado === est;
-      var c = COLOR_ESTADO[est], vacio = n === 0;
-      var t = crear('button', {
-        flex: '1 1 150px', minWidth: '140px', padding: '14px 16px', borderRadius: T.radius.md, cursor: 'pointer', textAlign: 'left', fontFamily: T.font,
-        background: vacio ? c + '33' : c, color: vacio ? T.color.body : '#FFFFFF', border: '1px solid ' + (vacio ? c + '88' : c),
-        boxShadow: activo ? '0 0 0 2px ' + T.color.canvas + ', 0 0 0 4px ' + T.color.ink : 'none'
-      });
+      var t = tarjetaKpi(est, String(n), CRITERIO_ESTADO[est], COLOR_KPI[est], est === 'Normal' ? 'bateria' : est === 'Sin datos' ? 'reloj' : 'triangulo', 'button');
+      t.style.cursor = 'pointer';
+      if (!n) t.style.opacity = '0.6';
+      if (activo) t.style.boxShadow = '0 0 0 2px ' + T.color.canvas + ', 0 0 0 4px ' + COLOR_KPI[est];
       t.title = 'Clic para filtrar la tabla por "' + est + '" (otro clic lo quita)';
       t.setAttribute('aria-pressed', activo ? 'true' : 'false');
-      t.appendChild(crear('div', { fontSize: '0.92rem', fontWeight: '600' }, est));
-      t.appendChild(crear('div', { fontSize: '2.3rem', fontWeight: '800', lineHeight: '1.1', fontVariantNumeric: 'tabular-nums', color: vacio ? '#FF8587' : '#FFFFFF' }, String(n)));
-      t.appendChild(crear('div', { fontSize: '0.72rem', opacity: '0.9' }, CRITERIO_ESTADO[est]));
       t.addEventListener('click', function () {
         filtros.estado = activo ? '' : est;
         elementos.estadoSel.select.value = filtros.estado;
@@ -181,7 +194,7 @@
     FILTROS_RAPIDOS.forEach(function (r) {
       var activo = filtros.rapido === r[0], n = base.filter(r[2]).length;
       var c = crear('button', { padding: '6px 12px', borderRadius: T.radius.sm, fontSize: '0.8rem', fontFamily: T.font, cursor: 'pointer', fontWeight: activo ? '700' : '500',
-        background: activo ? T.color.primary : '#2A3448', color: activo ? '#04281C' : T.color.ink, border: '1px solid ' + (activo ? T.color.primary : T.color.borderStrong) }, r[1] + ' (' + n + ')');
+        background: activo ? T.color.primary : PANEL_SUAVE, color: activo ? '#04281C' : T.color.ink, border: '1px solid ' + (activo ? T.color.primary : T.color.borderStrong) }, r[1] + ' (' + n + ')');
       c.setAttribute('aria-pressed', activo ? 'true' : 'false');
       c.addEventListener('click', function () { filtros.rapido = activo ? '' : r[0]; repintar(); });
       chips.appendChild(c);
@@ -222,7 +235,7 @@
           return crear('div', { fontSize: '0.75rem', color: T.color.body, minWidth: '220px', maxWidth: '360px' }, f.motivos.join(' · ') || (f.sinReferencia ? 'Sin novedad (sin ESR de referencia)' : 'Sin novedad'));
         } },
       { titulo: 'Acciones', valor: function (f) {
-          return crear('button', { padding: '6px 12px', borderRadius: T.radius.sm, border: '1px solid ' + T.color.borderStrong, background: '#262B36', color: T.color.ink,
+          return crear('button', { padding: '6px 12px', borderRadius: T.radius.sm, border: '1px solid ' + T.color.borderStrong, background: PANEL_SUAVE, color: T.color.ink,
             fontWeight: '600', fontSize: '0.78rem', fontFamily: T.font, cursor: 'pointer', whiteSpace: 'nowrap' }, 'Ver detalle');
         } }
     ];
@@ -427,6 +440,7 @@
 
       elementos.botonActualizar = crearBoton('Actualizar', true);
       elementos.botonActualizar.style.color = '#04281C';   // texto oscuro sobre el verde (el blanco no se lee)
+      aplicarEstilo(elementos.botonActualizar, { background: 'linear-gradient(180deg, #19E39A 0%, #00B873 100%)', border: '1px solid #19E39A', boxShadow: '0 0 18px rgba(0,208,132,0.45)', fontWeight: '700' });
       elementos.botonActualizar.addEventListener('click', cargar);
       var botonCsv = crearBoton('Descargar CSV', false), botonMsg = crearBoton('Copiar mensaje WhatsApp', false);
       botonCsv.addEventListener('click', function () {

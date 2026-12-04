@@ -894,7 +894,7 @@ geotab.addin.seguimientoRegeneracion = function () {
 
   // Voz Dora del muro (2026-12-01): frases completas grabadas en vozDora.js (herramientas/grabar_voz_dora.py), que
   // viaja en el zip del add-in. Lo que no esté grabado (p. ej. un móvil nuevo) lo dice la voz del navegador.
-  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar corta la cola en curso
+  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar descarta lo que está en fila
 
   function decirConNavegador(texto, seguir) {
     try {
@@ -921,20 +921,46 @@ geotab.addin.seguimientoRegeneracion = function () {
     } catch (e) { respaldo(); }
   }
 
-  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido).
+  // Una sola voz a la vez en todo el navegador (2026-12-02, pedido del usuario: que Dora no se cruce ni en el mismo
+  // add-in ni con otro). navigator.locks es común a todas las pestañas y marcos del mismo origen (todos los add-ins de
+  // MyGeotab) y atiende en orden de llegada: cada alerta completa espera a que termine la anterior.
+  // Sin navigator.locks (navegador viejo) queda la fila solo dentro de este add-in.
+  var NOMBRE_FILA_VOZ = 'addinsPromo.voz', filaLocal = Promise.resolve();
+  var MAX_FRASE_MS = 15000;   // una frase que no avisa que terminó no puede tener la fila tomada para siempre
+  var pasoActual = null;      // callarVoz() lo llama para soltar la fila de inmediato
+  function enFilaDeVoz(decir) {
+    function correr() { return new Promise(decir); }
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request(NOMBRE_FILA_VOZ, correr).catch(function (e) { console.warn('Fila de voz:', e && e.message); });
+      return;
+    }
+    filaLocal = filaLocal.then(correr);
+  }
+
+  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido), cuando le llega el turno.
   function hablar(items, retrasoMs) {
     if (!vozActiva || !items || !items.length) return;
-    var turno = ++turnoVoz;
+    var turno = turnoVoz;   // callarVoz() lo cambia: lo que estaba en fila ya no se dice
     setTimeout(function () {
-      (function siguiente(i) {
-        if (i >= items.length || turno !== turnoVoz || !vozActiva) return;
-        decirUna(items[i], function () { setTimeout(function () { siguiente(i + 1); }, 150); });
-      })(0);
+      enFilaDeVoz(function (soltar) {
+        (function siguiente(i) {
+          if (i >= items.length || turno !== turnoVoz || !vozActiva) { pasoActual = null; return soltar(); }
+          var hecho = false, guarda = setTimeout(paso, MAX_FRASE_MS);
+          function paso() {
+            if (hecho) return;
+            hecho = true; clearTimeout(guarda);
+            setTimeout(function () { siguiente(i + 1); }, 150);
+          }
+          pasoActual = paso;
+          decirUna(items[i], paso);
+        })(0);
+      });
     }, retrasoMs || 0);
   }
 
   function callarVoz() {
     turnoVoz++;
+    if (pasoActual) pasoActual();   // la pausa del audio no dispara onended: soltar la fila aquí
     try { if (audioDora) audioDora.pause(); } catch (e) { /* nada que parar */ }
     try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* sin voz */ }
   }
@@ -1033,9 +1059,10 @@ geotab.addin.seguimientoRegeneracion = function () {
 
   // --- Tema oscuro (el mismo del expediente y de Alertas por Severidad) -------------------------
   var D = {
-    bg: '#131722', panel: '#1E222D', panelAlt: '#1A1D24', panelSoft: '#262B36', border: '#374151', borde2: '#2A2E39',
-    text: '#E2E8F0', textSoft: '#CBD5E1', muted: '#94A3B8', faint: '#64748B',
-    verde: '#00D084', whatsapp: '#25D366', rojo: '#FF4D4F', naranja: '#FB923C', amarillo: '#FACC15'
+    // azul marino, el mismo de Seguimiento de Temperatura (estándar desde 2026-12-02)
+    bg: '#0D1526', panel: '#152036', panelAlt: '#121B2E', panelSoft: '#1C2A44', border: '#2A3A57', borde2: '#22304A',
+    text: '#F1F5F9', textSoft: '#CBD5E1', muted: '#94A3B8', faint: '#64748B',
+    verde: '#00D084', whatsapp: '#25D366', rojo: '#FF4D4F', rojoTxt: '#FF8587', naranja: '#FB923C', amarillo: '#FACC15', azul: '#4EA8FF'
   };
 
   // Iconos en SVG propio (no hay librerías de iconos disponibles dentro de MyGeotab).
@@ -1048,8 +1075,17 @@ geotab.addin.seguimientoRegeneracion = function () {
     info: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
     campana: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
     campanaOff: '<path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/>',
-    alerta: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>'
+    alerta: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    parar: '<polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
+    telefono: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
+    llave: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+    reloj: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    llama: '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.07-2.14-.22-4.05 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.15.43-2.29 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
+    ok: '<polyline points="20 6 9 17 4 12"/>'
   };
+  // Tono de cada tarjeta KPI: [r,g,b] para el degradado, el borde y el brillo (igual que Seguimiento de Temperatura)
+  var TONO = { verde: [0, 208, 132], gris: [148, 163, 184], azul: [78, 168, 255], rojo: [255, 77, 79], naranja: [251, 146, 60], amarillo: [250, 204, 21] };
+  function rgba(t, a) { return 'rgba(' + TONO[t].join(',') + ',' + a + ')'; }
 
   function crearIcono(nombre, lado, color) {
     var el = crear('span', { display: 'inline-flex', width: lado, height: lado, flex: 'none' });
@@ -1058,6 +1094,27 @@ geotab.addin.seguimientoRegeneracion = function () {
     el.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="100%" height="100%" fill="none" ' +
       'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICONOS[nombre] + '</svg>';
     return el;
+  }
+
+  // Tarjeta KPI: degradado del tono, borde, brillo e icono en cuadro oscuro a la derecha.
+  function kpi(valor, etiqueta, tono, icono, colorValor) {
+    var c = crear('div', {
+      flex: '1 1 190px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+      background: 'linear-gradient(135deg, ' + rgba(tono, 0.24) + ' 0%, ' + rgba(tono, 0.05) + ' 100%), ' + D.panel,
+      border: '1px solid ' + rgba(tono, 0.55), borderRadius: '10px', padding: '14px 16px',
+      boxShadow: '0 0 16px ' + rgba(tono, 0.12) + ', inset 0 1px 0 rgba(255,255,255,0.04)'
+    });
+    var izq = crear('div', { minWidth: '0' });
+    izq.appendChild(crear('div', { fontSize: '0.72rem', fontWeight: '600', color: D.textSoft, textTransform: 'uppercase', letterSpacing: '0.04em' }, etiqueta));
+    izq.appendChild(crear('div', { fontSize: '1.7rem', fontWeight: '800', color: colorValor || '#FFFFFF', marginTop: '4px', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }, valor));
+    c.appendChild(izq);
+    var caja = crear('div', {
+      flex: 'none', width: '44px', height: '44px', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center',
+      background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', boxShadow: '0 2px 8px rgba(0,0,0,0.3)'
+    });
+    caja.appendChild(crearIcono(icono, '24px', tono === 'gris' ? '#E2E8F0' : 'rgb(' + TONO[tono].join(',') + ')'));
+    c.appendChild(caja);
+    return c;
   }
 
   function calcular() {
@@ -1084,10 +1141,32 @@ geotab.addin.seguimientoRegeneracion = function () {
     var r = analizarVehiculo(v, sen, ahora - DIAS_HISTORIA_LAMPARA * MS_DIA, ahora, ahora);
     r.tieneRegen = sen.regen.length > 0;
     r.regen = analizarRegeneracionActiva(sen.regen, sen.hollin, sen.interruptor, ahora, sen.ignicion);
+    r.regenHoy = r.tieneRegen ? regeneracionesHoy(sen.regen, ahora) : null;
     r.lamparaUltima = sen.lampara.length ? sen.lampara[sen.lampara.length - 1] : null;
     r.boton = resultadoBoton(sen.interruptor, sen.hollin, ahora);
     r.ancestros = v.ancestros;   // filtro "Grupos" de MyGeotab
     return r;
+  }
+
+  // Regeneraciones de hoy (Bogotá, UTC-5) para la voz (2026-12-03): tramos del testigo en 1 (el 2 solo la pide) que terminan
+  // hoy; cortes de hasta 15 min son la misma regeneración (medido en 48 h de la flota: 190 tramos sueltos -> 161 unidos,
+  // casi igual uniendo 30 min). El tramo termina en la lectura siguiente al último 1, o sigue abierto si es la última.
+  var REGEN_UNIR_MIN = 15;
+  function regeneracionesHoy(regen, ahoraMs) {
+    var d = new Date(ahoraMs - 5 * MS_HORA);
+    d.setUTCHours(0, 0, 0, 0);
+    var dia = d.getTime() + 5 * MS_HORA, tramos = [];
+    regen.forEach(function (m, i) {
+      if (m[1] !== 1) return;
+      var fin = i + 1 < regen.length ? regen[i + 1][0] : m[0], ult = tramos[tramos.length - 1];
+      if (ult && m[0] - ult[1] <= REGEN_UNIR_MIN * MS_MIN) ult[1] = Math.max(ult[1], fin);
+      else tramos.push([m[0], fin]);
+    });
+    return tramos.filter(function (t) { return t[1] >= dia; }).length;
+  }
+  function conteoRegenHablado(n) {
+    if (n === null || n === undefined) return [];   // no reporta el testigo: no se sabe
+    return [{ texto: n === 0 ? 'No ha regenerado hoy.' : n === 1 ? 'Lleva una regeneración hoy.' : 'Lleva ' + n + ' regeneraciones hoy.', clave: 'hoy|' + n }];
   }
 
   // --- Regeneración activa (testigo) -------------------------------------------------------------
@@ -1188,10 +1267,10 @@ geotab.addin.seguimientoRegeneracion = function () {
     var desdeAntes = i === 0 && (regen[0][0] - (ahoraMs - HORAS_REGEN_ACTIVA * MS_HORA)) < 45 * MS_MIN;
 
     var limpias = limpiarLecturasHollin(hollin).filter(function (p) { return p[0] <= ahoraMs; });
-    var antes = null, minimo = null, pico = null;
+    var antes = null, minimo = null, tMinimo = null, pico = null;
     limpias.forEach(function (p) {
       if (p[0] <= inicio) antes = p[1];
-      if (p[0] >= inicio && (minimo === null || p[1] < minimo)) minimo = p[1];
+      if (p[0] >= inicio && (minimo === null || p[1] < minimo)) { minimo = p[1]; tMinimo = p[0]; }
       if (p[0] >= inicio && (pico === null || p[1] > pico)) pico = p[1];
     });
     var apagado = motorApagadoDesde(ignicion, inicio);
@@ -1209,6 +1288,10 @@ geotab.addin.seguimientoRegeneracion = function () {
     var testigoDesde = regen[regen.length - 1][0];
     for (var q = regen.length - 2; q >= 0 && regen[q][1] === testigo; q--) testigoDesde = regen[q][0];
     var caida = antes !== null && minimo !== null ? antes - minimo : null;
+    // v1.42 (caso 3094-GVT509, 03/12): testigo 18 h seguido, el hollín bajó y subió 4 veces (200 → 69 → 63 → 147 %). Comparar
+    // con el inicio o con el pico decía "▼ bajó 51 pts" en verde mientras subía 63 pts. Si ya bajó y volvió a subir, la
+    // tendencia se mide desde ese valle.
+    var rebote = actual && tMinimo !== null && tMinimo < actual[0] && actual[1] - minimo >= REGEN_CAIDA_MIN_PP ? { valor: minimo, t: tMinimo } : null;
     var edad = (ahoraMs - regen[regen.length - 1][0]) / MS_MIN;
     // Con el testigo mudo, la duración observada llega hasta su última lectura (no se inventan horas sin dato).
     var minutos = ((edad > REGEN_SIN_LECTURAS_MIN ? regen[regen.length - 1][0] : ahoraMs) - inicio) / MS_MIN;
@@ -1249,6 +1332,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       estado = { codigo: 'EN_CURSO', nivel: 1, tono: 'regen', etiqueta: testigo >= 2 ? 'Pendiente' : 'En curso',
         texto: testigo >= 2 ? 'El motor pide la regeneración (estado "necesaria") desde ' + fmtFecha(testigoDesde) + ' pero no la está ejecutando: mientras tanto el hollín no baja.'
           : apagado !== null ? 'El motor se apagó ' + fmtFecha(apagado) + ' en medio de la regeneración: quedó cortada hasta que vuelva a encender.'
+          : rebote ? 'El hollín bajó a ' + Math.round(rebote.valor) + ' % (' + fmtFecha(rebote.t) + ') y volvió a subir ' + Math.round(actual[1] - rebote.valor) + ' puntos.'
           : (caida !== null && caida >= REGEN_CAIDA_MIN_PP ? 'Regenerando: el hollín ya bajó ' + Math.round(caida) + ' puntos.'
             : (!actual ? 'Regeneración en marcha; este vehículo no reporta hollín, así que no se puede medir cuánto bajó.'
               : 'Regeneración en marcha: se espera que baje el hollín (llega cada ~30 min).')) };
@@ -1268,14 +1352,14 @@ geotab.addin.seguimientoRegeneracion = function () {
       consejo = 'Conviene revisar el vehículo: más de ' + REGEN_PROLONGADA_H + ' h con el testigo activo.';
     } else if (estado.codigo === 'EN_CURSO') {
       if (manual) consejo = 'El conductor activó la regeneración manual (' + fmtFecha(tipo.primera) + (tipo.veces > 1 ? ', ' + tipo.veces + ' veces' : '') + ').';
-      else if (caida !== null && caida >= REGEN_CAIDA_MIN_PP) consejo = 'No hace falta llamar: regenera sola y el hollín baja.';
+      else if (!rebote && caida !== null && caida >= REGEN_CAIDA_MIN_PP) consejo = 'No hace falta llamar: regenera sola y el hollín baja.';
       else consejo = 'Esperar: regenera sola. Se pide la manual si el hollín llega a ' + REGEN_HOLLIN_VALIDAR + ' %, o si a los ' + REGEN_ATENCION_MIN + ' min sigue en ' + REGEN_HOLLIN_ATENCION + ' % o más sin bajar.';
     }
     return {
       inicio: inicio, minutos: minutos, desdeAntes: desdeAntes, hollinAntes: antes, hollinMin: minimo, caida: caida,
-      hollinActual: actual ? { valor: actual[1], t: actual[0] } : null, motorApagado: apagado,
-      // Pico solo si el hollín subió sobre el inicio y ya bajó al menos REGEN_BAJA_DESDE_PICO_PP desde ahí.
-      hollinPico: pico !== null && actual && pico > (antes === null ? actual[1] : Math.max(antes, actual[1])) && pico - actual[1] >= REGEN_BAJA_DESDE_PICO_PP ? pico : null,
+      hollinActual: actual ? { valor: actual[1], t: actual[0] } : null, motorApagado: apagado, rebote: rebote,
+      // Pico solo si el hollín subió sobre el inicio y ya bajó al menos REGEN_BAJA_DESDE_PICO_PP desde ahí (y no volvió a subir).
+      hollinPico: !rebote && pico !== null && actual && pico > (antes === null ? actual[1] : Math.max(antes, actual[1])) && pico - actual[1] >= REGEN_BAJA_DESDE_PICO_PP ? pico : null,
       ultima: regen[regen.length - 1][0], edad: edad, estado: estado, tipo: tipo, consejo: consejo, llamar: llamar
     };
   }
@@ -1304,8 +1388,8 @@ geotab.addin.seguimientoRegeneracion = function () {
     while (b.firstChild) b.removeChild(b.firstChild);
     b.appendChild(crearIcono(sonidoActivo ? 'campana' : 'campanaOff', '16px', sonidoActivo ? D.verde : D.amarillo));
     b.appendChild(crear('span', {}, sonidoActivo ? 'Sonido de alertas: activado' : 'Sonido de alertas: apagado'));
-    aplicarEstilo(b, { color: sonidoActivo ? D.verde : D.amarillo, background: sonidoActivo ? 'rgba(0,208,132,0.14)' : 'transparent',
-      border: '1px solid ' + (sonidoActivo ? 'rgba(0,208,132,0.55)' : 'rgba(250,204,21,0.55)') });
+    aplicarEstilo(b, { color: sonidoActivo ? D.verde : D.amarillo, background: sonidoActivo ? 'rgba(0,208,132,0.14)' : D.panel,
+      border: '1px solid ' + (sonidoActivo ? 'rgba(0,208,132,0.55)' : 'rgba(250,204,21,0.55)'), borderRadius: '8px', boxShadow: '0 2px 10px rgba(0,0,0,0.3)' });
   }
 
   function alternarSonido() {
@@ -1379,11 +1463,76 @@ geotab.addin.seguimientoRegeneracion = function () {
     }
     return dichos;
   }
+  // --- Cambios de estado por vehículo (v1.40, pedido del usuario 2026-12-02) ------------------------------------------
+  // "Que Dora avise los cambios de estado de cada vehículo, pero solo cosas puntuales: de 79 a 78 % no es relevante".
+  // Se compara cada refresco con el anterior y se avisa solo de HECHOS, nunca de un cambio de porcentaje:
+  // se encendió la lámpara, empezó o terminó una regeneración, oprimieron el botón, el botón no regeneró, o el vehículo
+  // pasó a "Llamar" o "Revisar". La primera carga es la base (no suena). Un mismo aviso del mismo vehículo no se repite
+  // en CAMBIO_REPETIR_MIN: el testigo y los grupos pueden ir y volver entre lecturas.
+  var CAMBIO_REPETIR_MIN = 60;
+  // De mayor a menor importancia: si a un vehículo le pasan varias cosas en el mismo refresco, se dice solo la primera.
+  var CAMBIO_ORDEN = ['REVISAR', 'LLAMAR', 'BOTON_NO', 'LAMPARA', 'REGENERA_MANUAL', 'BOTON', 'REGENERA_AUTO', 'TERMINO'];
+  var CAMBIO_TEXTO = {
+    REVISAR: 'Necesita revisión.', LLAMAR: 'Hay que llamar al conductor.', BOTON_NO: 'Oprimió el botón y no regeneró.',
+    LAMPARA: 'Se encendió la lámpara del filtro.', REGENERA_MANUAL: 'Empezó la regeneración manual.',
+    BOTON: 'Oprimieron el botón de regeneración.', REGENERA_AUTO: 'Empezó a regenerar sola.', TERMINO: 'Terminó la regeneración.'
+  };
+  var estadosPrevios = null, cambiosDichos = {};   // id -> foto del refresco anterior; 'id|codigo' -> ms del último aviso
+
+  function fotoEstado(r) {
+    var grupo = r.abierto || r.regen ? accionDe(r).grupo : null;
+    return {
+      grupo: grupo, regenInicio: r.regen ? r.regen.inicio : null, regenManual: !!(r.regen && r.regen.tipo.codigo === 'MANUAL'),
+      lampDesde: r.abierto ? r.abierto.desde : null, botonT: r.boton ? r.boton.t : null,
+      botonNo: !!(r.boton && r.boton.estado.codigo === 'NO_REGENERO')
+    };
+  }
+  function cambiosDe(antes, ahora) {
+    var c = [];
+    if (ahora.grupo === 'REVISAR' && antes.grupo !== 'REVISAR') c.push('REVISAR');
+    if (ahora.grupo === 'LLAMAR' && antes.grupo !== 'LLAMAR') c.push('LLAMAR');
+    if (ahora.botonNo && !(antes.botonNo && antes.botonT === ahora.botonT)) c.push('BOTON_NO');
+    if (ahora.lampDesde !== null && ahora.lampDesde !== antes.lampDesde) c.push('LAMPARA');
+    if (ahora.regenInicio !== null && ahora.regenInicio !== antes.regenInicio) c.push(ahora.regenManual ? 'REGENERA_MANUAL' : 'REGENERA_AUTO');
+    if (ahora.botonT !== null && ahora.botonT !== antes.botonT) c.push('BOTON');
+    if (ahora.regenInicio === null && antes.regenInicio !== null) c.push('TERMINO');
+    return c.sort(function (a, b) { return CAMBIO_ORDEN.indexOf(a) - CAMBIO_ORDEN.indexOf(b); });
+  }
+
+  // yaDichos: ids que ya habló "Parar" en este refresco (no se dicen dos veces). Devuelve las frases para hablar().
+  function revisarCambiosEstado(resultados, yaDichos, avisoOcupado) {
+    var fotos = {}, dichos = [], nuevos = [], ahoraMs = Date.now();
+    resultados.forEach(function (r) { fotos[r.id] = fotoEstado(r); });
+    var previos = estadosPrevios;
+    estadosPrevios = fotos;
+    if (!previos) return dichos;
+    resultados.forEach(function (r) {
+      if (!previos[r.id] || yaDichos[r.id] || (ciudadElegida && r.ciudad !== ciudadElegida) || !enFiltroGrupos(r.ancestros)) return;
+      var codigo = cambiosDe(previos[r.id], fotos[r.id]).filter(function (k) {
+        var t = cambiosDichos[r.id + '|' + k];
+        return !t || ahoraMs - t >= CAMBIO_REPETIR_MIN * MS_MIN;
+      })[0];
+      if (!codigo) return;
+      cambiosDichos[r.id + '|' + codigo] = ahoraMs;
+      var h = hollinDe(r), frase = [{ texto: movilHablado(r.nombre) + '.', clave: claveMovil(r.nombre) + '|MOVIL' },
+        { texto: CAMBIO_TEXTO[codigo], clave: 'dpf|' + codigo }];
+      if (h) frase.push({ texto: 'Hollín en ' + Math.round(h.valor) + ' por ciento.', clave: 'hollin|' + Math.round(h.valor) });
+      dichos.push(frase.concat(conteoRegenHablado(r.regenHoy)));
+      nuevos.push(r.nombre + ': ' + CAMBIO_TEXTO[codigo].replace(/\.$/, '').toLowerCase());
+    });
+    if (nuevos.length && elementos.aviso && !avisoOcupado) {   // el aviso de parar o próximos manda
+      clearTimeout(temporizadorAviso);
+      elementos.aviso.textContent = '🔔 ' + fmtFecha(ahoraMs) + ' · ' + nuevos.join(' · ');
+      elementos.aviso.style.color = D.textSoft;
+    }
+    return dichos;
+  }
+
   // Voz Dora (2026-12-01): dos oraciones grabadas completas, igual que herramientas/grabar_voz_dora.py (frases_dpf).
   function frasesDpf(r, tipo, resto, hollin) {
     var n = Math.round(hollin);
     return [{ texto: (tipo === 'PARAR' ? 'Atención. ' : '') + movilHablado(r.nombre) + resto, clave: claveMovil(r.nombre) + '|' + tipo },
-      { texto: 'Hollín en ' + n + ' por ciento.', clave: 'hollin|' + n }];
+      { texto: 'Hollín en ' + n + ' por ciento.', clave: 'hollin|' + n }].concat(conteoRegenHablado(r.regenHoy));
   }
   function listaParar(resultados) {
     return resultados.filter(function (r) { var h = hollinDe(r); return h && h.valor >= HOLLIN_PARAR; })
@@ -1588,7 +1737,7 @@ geotab.addin.seguimientoRegeneracion = function () {
         var est = (opciones.estiloFila && opciones.estiloFila(fila)) || {};
         var tr = crear('tr', { background: est.fondo || 'transparent', cursor: opciones.alClicFila ? 'pointer' : 'default', transition: 'background 0.15s' });
         if (opciones.alClicFila) tr.addEventListener('click', function () { opciones.alClicFila(fila); });
-        tr.addEventListener('mouseenter', function () { tr.style.background = est.hover || 'rgba(255,255,255,0.03)'; });
+        tr.addEventListener('mouseenter', function () { tr.style.background = est.hover || 'rgba(0,208,132,0.06)'; });
         tr.addEventListener('mouseleave', function () { tr.style.background = est.fondo || 'transparent'; });
         columnas.forEach(function (col, i) {
           var td = crear('td', {
@@ -1607,7 +1756,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     columnas.forEach(function (col, i) {
       var th = crear('th', {
         padding: '9px 12px', textAlign: col.alinear || 'left', fontSize: '0.66rem', fontWeight: '700', textTransform: 'uppercase',
-        letterSpacing: '0.05em', whiteSpace: 'nowrap', background: D.panelAlt, borderBottom: '1px solid ' + D.border,
+        letterSpacing: '0.05em', whiteSpace: 'nowrap', background: D.panelSoft, borderBottom: '1px solid ' + D.border,
         color: col.colorTitulo || D.muted, cursor: col.orden ? 'pointer' : 'default'
       });
       if (col.orden) th.addEventListener('click', function () {
@@ -1628,7 +1777,7 @@ geotab.addin.seguimientoRegeneracion = function () {
 
   // Panel con cabecera (punto de color + título + detalle) y una acción opcional a la derecha.
   function seccionPanel(color, titulo, detalle, subtitulo, accion) {
-    var panel = crear('div', { background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px', marginBottom: '16px', overflow: 'hidden' });
+    var panel = crear('div', { background: D.panel, border: '1px solid ' + D.border, borderRadius: '10px', marginBottom: '16px', overflow: 'hidden', boxShadow: '0 4px 18px rgba(0,0,0,0.25)' });
     var cab = crear('div', {
       display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', padding: '14px 16px 12px 16px',
       borderBottom: '1px solid ' + D.borde2
@@ -1659,7 +1808,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       ayuda: 'Hay que llamar al conductor o escalar con el supervisor ahora. Clic en una fila para abrir el expediente.' },
     { codigo: 'REVISAR', titulo: 'Revisar el vehículo', unidad: 'por revisar', color: D.naranja, fondo: 'rgba(251,146,60,0.12)', hover: 'rgba(251,146,60,0.20)',
       ayuda: 'La regeneración no está resolviendo el hollín o la lámpara sigue encendida tras la manual: conviene revisión o taller.' },
-    { codigo: 'ESPERAR', titulo: 'Esperar y volver a mirar', unidad: 'en espera', color: '#4EA8FF', fondo: 'rgba(78,168,255,0.06)', hover: 'rgba(78,168,255,0.14)',
+    { codigo: 'ESPERAR', titulo: 'Esperar y volver a mirar', unidad: 'en espera', color: D.azul, fondo: 'rgba(78,168,255,0.06)', hover: 'rgba(78,168,255,0.14)',
       ayuda: 'Regenerando o con la lámpara recién encendida: todavía no piden acción.' }
   ];
 
@@ -1706,7 +1855,7 @@ geotab.addin.seguimientoRegeneracion = function () {
   function celdaSituacion(r) {
     var caja = crear('div', { fontSize: '0.74rem', color: D.textSoft, lineHeight: '1.5', minWidth: '210px' });
     if (r.abierto) {
-      caja.appendChild(crear('div', { color: '#FF8587' }, 'Lámpara DPF encendida desde ' + fmtFecha(r.abierto.desde) + ' · ' + fmtHoras(r.abierto.horasMotor) + ' h de motor' +
+      caja.appendChild(crear('div', { color: D.rojoTxt }, 'Lámpara DPF encendida desde ' + fmtFecha(r.abierto.desde) + ' · ' + fmtHoras(r.abierto.horasMotor) + ' h de motor' +
         (r.abierto.interruptorDesde !== null ? ' · manual activada ' + fmtFecha(r.abierto.interruptorDesde) : '')));
     } else {
       caja.appendChild(crear('div', {}, textoLamparaCerrada(r)));
@@ -1718,7 +1867,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       if (g.motorApagado !== null) caja.appendChild(crear('div', { color: '#FAAD14' }, 'Motor apagado desde ' + fmtFecha(g.motorApagado) + ': la regeneración quedó cortada'));
     }
     var b = r.boton;
-    caja.appendChild(crear('div', { color: !b ? D.muted : b.estado.codigo === 'REGENERO' ? D.verde : b.estado.codigo === 'NO_REGENERO' ? '#FF8587' : D.textSoft },
+    caja.appendChild(crear('div', { color: !b ? D.muted : b.estado.codigo === 'REGENERO' ? D.verde : b.estado.codigo === 'NO_REGENERO' ? D.rojoTxt : D.textSoft },
       b ? 'Botón oprimido ' + fmtFecha(b.t) + ' → ' + b.estado.etiqueta.toLowerCase() : 'Botón manual sin oprimir en ' + HORAS_BOTON + ' h'));
     return caja;
   }
@@ -1748,11 +1897,18 @@ geotab.addin.seguimientoRegeneracion = function () {
   function celdaHollin(r) {
     var g = r.regen, h = g && g.hollinActual ? g.hollinActual : r.hollinActual;
     if (!h) return '—';
+    if (g && g.rebote) {
+      var subio = Math.round(h.valor - g.rebote.valor);
+      var c = crear('div');
+      c.appendChild(crear('b', { fontSize: '0.9rem', color: D.rojoTxt }, Math.round(g.rebote.valor) + ' % → ' + Math.round(h.valor) + ' %'));
+      c.appendChild(crear('div', { fontSize: '0.7rem', color: D.rojoTxt }, '▲ subió ' + subio + ' pts desde ' + fmtFecha(g.rebote.t)));
+      return c;
+    }
     var antes = g && g.hollinAntes !== null && Math.round(g.hollinAntes) !== Math.round(h.valor) ? g.hollinAntes : null;
     var caja = crear('div');
-    caja.appendChild(crear('b', { fontSize: '0.9rem', color: antes === null ? D.text : (h.valor > antes ? '#FF8587' : D.verde) },
+    caja.appendChild(crear('b', { fontSize: '0.9rem', color: antes === null ? D.text : (h.valor > antes ? D.rojoTxt : D.verde) },
       (antes !== null ? Math.round(antes) + ' % → ' : '') + Math.round(h.valor) + ' %'));
-    if (antes !== null) caja.appendChild(crear('div', { fontSize: '0.7rem', color: h.valor > antes ? '#FF8587' : D.verde },
+    if (antes !== null) caja.appendChild(crear('div', { fontSize: '0.7rem', color: h.valor > antes ? D.rojoTxt : D.verde },
       (h.valor > antes ? '▲ subió ' : '▼ bajó ') + Math.abs(Math.round(h.valor - antes)) + ' pts'));
     if (g && g.hollinPico !== null) caja.appendChild(crear('div', { fontSize: '0.7rem', color: D.verde },
       '▼ pico ' + Math.round(g.hollinPico) + ' %, ya bajó ' + Math.round(g.hollinPico - h.valor) + ' pts'));
@@ -1800,7 +1956,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     });
     var enlace = crear('button', {
       display: 'inline-flex', alignItems: 'center', gap: '6px', background: 'transparent', border: 'none', cursor: 'pointer',
-      color: '#4EA8FF', fontFamily: T.font, fontSize: '0.8rem', padding: '4px 0'
+      color: D.azul, fontFamily: T.font, fontSize: '0.8rem', padding: '4px 0'
     });
     enlace.type = 'button';
     enlace.setAttribute('aria-expanded', 'false');
@@ -1834,7 +1990,7 @@ geotab.addin.seguimientoRegeneracion = function () {
 
   // Aviso de vehículos que este tablero no puede vigilar, con el listado desplegable.
   function avisoSinSenal(sinSenal) {
-    var caja = crear('div', { background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px', marginBottom: '16px', overflow: 'hidden' });
+    var caja = crear('div', { background: D.panel, border: '1px solid ' + D.border, borderRadius: '10px', marginBottom: '16px', overflow: 'hidden', boxShadow: '0 4px 18px rgba(0,0,0,0.25)' });
     var fila = crear('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', padding: '12px 16px' });
     var texto = crear('div', { display: 'flex', alignItems: 'center', gap: '12px', color: D.textSoft, fontSize: '0.9rem' });
     texto.appendChild(crearIcono('alerta', '20px', D.amarillo));
@@ -1844,7 +2000,7 @@ geotab.addin.seguimientoRegeneracion = function () {
 
     var boton = crear('button', {
       padding: '7px 14px', borderRadius: '6px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem',
-      background: 'transparent', color: '#4EA8FF', border: '1px solid rgba(78,168,255,0.5)'
+      background: 'transparent', color: D.azul, border: '1px solid rgba(78,168,255,0.5)'
     }, 'Ver listado de placas');
     boton.type = 'button';
     boton.setAttribute('aria-expanded', 'false');
@@ -1922,15 +2078,12 @@ geotab.addin.seguimientoRegeneracion = function () {
     });
     var cuenta = { ALTO: 0, UMBRAL: 0, BAJO: 0, SIN: 0 };
     lista.forEach(function (r) { cuenta[nivelBarrido(r).codigo]++; });
-    var panel = seccionPanel('#4EA8FF', 'Barrido de hollín', '(' + sustantivo(lista.length, 'vehículo', 'vehículos') + ')',
+    var panel = seccionPanel(D.azul, 'Barrido de hollín', '(' + sustantivo(lista.length, 'vehículo', 'vehículos') + ')',
       'Hollín actual de cada vehículo, de mayor a menor. La raya blanca de la barra es el umbral de su marca. Clic en una fila con lectura para ver su expediente.');
-    var resumen = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '10px', padding: '12px 16px', borderBottom: '1px solid ' + D.borde2 });
-    [['ALTO', 'Zona de lámpara (≥ ' + HOLLIN_LAMPARA_APROX + ' %)', D.rojo], ['UMBRAL', 'Sobre el umbral de la marca', D.amarillo],
-      ['BAJO', 'Bajo el umbral', D.verde], ['SIN', 'Sin lectura en ' + HORAS_HOLLIN_RECIENTE + ' h', D.faint]].forEach(function (c) {
-      var chip = crear('div', { display: 'flex', alignItems: 'baseline', gap: '8px', padding: '8px 14px', borderRadius: '8px', background: D.panelAlt, border: '1px solid ' + D.border });
-      chip.appendChild(crear('b', { fontSize: '1.3rem', color: c[2], fontVariantNumeric: 'tabular-nums' }, String(cuenta[c[0]])));
-      chip.appendChild(crear('span', { fontSize: '0.78rem', color: D.textSoft }, c[1]));
-      resumen.appendChild(chip);
+    var resumen = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '12px', padding: '14px 16px', borderBottom: '1px solid ' + D.borde2 });
+    [['ALTO', 'Zona de lámpara (≥ ' + HOLLIN_LAMPARA_APROX + ' %)', 'rojo', 'llama', D.rojoTxt], ['UMBRAL', 'Sobre el umbral de la marca', 'amarillo', 'alerta', D.amarillo],
+      ['BAJO', 'Bajo el umbral', 'verde', 'ok', D.verde], ['SIN', 'Sin lectura en ' + HORAS_HOLLIN_RECIENTE + ' h', 'gris', 'reloj', null]].forEach(function (c) {
+      resumen.appendChild(kpi(String(cuenta[c[0]]), c[1], c[2], c[3], c[4]));
     });
     panel.appendChild(resumen);
 
@@ -1938,7 +2091,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     // campo no pierde el foco mientras se escribe; lo escrito se conserva en busquedaBarrido entre refrescos.
     var barra = crear('div', { display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', borderBottom: '1px solid ' + D.borde2, flexWrap: 'wrap' });
     var buscador = crear('input', {
-      padding: '8px 12px', background: D.bg, border: '1px solid ' + (busquedaBarrido ? D.verde : D.border), borderRadius: T.radius.sm, fontSize: '0.86rem',
+      padding: '8px 12px', background: D.panelSoft, border: '1px solid ' + (busquedaBarrido ? D.verde : D.border), borderRadius: '8px', boxShadow: '0 2px 10px rgba(0,0,0,0.25)', fontSize: '0.86rem',
       fontFamily: T.font, color: D.text, outline: 'none', colorScheme: 'dark', width: '260px', maxWidth: '100%'
     });
     buscador.type = 'search';
@@ -1984,7 +2137,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     var panel = seccionPanel(D.rojo, 'Parar el vehículo', '(' + sustantivo(lista.length, 'vehículo', 'vehículos') + ')',
       'Hollín de ' + HOLLIN_PARAR + ' % o más (dos lecturas seguidas): el filtro de partículas está muy cargado y hay que detener el carro. ' +
       'Si la lectura es vieja, el carro puede estar parqueado: detenerlo antes de que vuelva a operar.');
-    aplicarEstilo(panel, { border: '1.5px solid ' + D.rojo, boxShadow: '0 0 18px rgba(255,77,79,0.25)' });
+    aplicarEstilo(panel, { border: '1.5px solid ' + D.rojo, boxShadow: '0 0 18px rgba(255,77,79,0.25), inset 0 1px 0 rgba(255,255,255,0.04)' });
     panel.appendChild(crearTablaOscura([
       { titulo: 'Vehículo', valor: celdaVehiculo, orden: function (r) { return r.nombre; } },
       { titulo: 'Ciudad', valor: function (r) { return r.ciudad; }, orden: function (r) { return r.ciudad; } },
@@ -2041,6 +2194,14 @@ geotab.addin.seguimientoRegeneracion = function () {
 
     // v1.31: la sección "Parar el vehículo" va arriba de todo (salvo que el filtro de estado pida otro grupo).
     var parar = listaParar(resultados);
+    var proxSinParar = prox.filter(function (r) { return parar.indexOf(r) === -1; });
+    var kpis = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '12px', marginBottom: '18px' });
+    kpis.appendChild(kpi(String(parar.length), 'Parar el vehículo', parar.length ? 'rojo' : 'verde', 'parar', parar.length ? D.rojoTxt : D.verde));
+    kpis.appendChild(kpi(String(por.LLAMAR.length), 'Llamar ya', por.LLAMAR.length ? 'rojo' : 'verde', 'telefono', por.LLAMAR.length ? D.rojoTxt : D.verde));
+    kpis.appendChild(kpi(String(por.REVISAR.length), 'Revisar el vehículo', por.REVISAR.length ? 'naranja' : 'gris', 'llave', por.REVISAR.length ? D.naranja : null));
+    kpis.appendChild(kpi(String(por.ESPERAR.length), 'Esperar y volver a mirar', por.ESPERAR.length ? 'azul' : 'gris', 'reloj', por.ESPERAR.length ? D.azul : null));
+    kpis.appendChild(kpi(String(proxSinParar.length), 'Próximos al umbral', proxSinParar.length ? 'amarillo' : 'gris', 'llama', proxSinParar.length ? D.amarillo : null));
+    cont.appendChild(kpis);
     if (parar.length && (estadoElegido === '' || estadoElegido === 'PARAR')) cont.appendChild(seccionParar(parar));
     if (estadoElegido === 'PARAR') return;
 
@@ -2054,7 +2215,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       cont.appendChild(seccionBoton(resultados.filter(function (r) { return r.boton; }).sort(function (a, b) { return b.boton.t - a.boton.t; })));
     }
     // Los que ya están en "Parar el vehículo" no se repiten en próximos.
-    if (estadoElegido === '' || estadoElegido === 'PROXIMO') cont.appendChild(seccionProximos(prox.filter(function (r) { return parar.indexOf(r) === -1; })));
+    if (estadoElegido === '' || estadoElegido === 'PROXIMO') cont.appendChild(seccionProximos(proxSinParar));
     if (sinSenal.length) cont.appendChild(avisoSinSenal(sinSenal));
     cont.appendChild(crear('div', { fontSize: '0.7rem', color: D.faint, padding: '0 2px 14px 2px', lineHeight: '1.45' },
       'Horas de motor = tiempo con la ignición encendida y la lámpara prendida. Se actualiza solo cada 5 min mientras el tablero está abierto.'));
@@ -2075,13 +2236,13 @@ geotab.addin.seguimientoRegeneracion = function () {
   function construirEncabezadoPanel(raiz) {
     var cab = crear('header', {
       display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '14px',
-      padding: '18px 22px 16px 22px', background: D.panelAlt, borderBottom: '1px solid ' + D.border
+      padding: '22px 28px 18px 28px', background: D.bg, borderBottom: '1px solid ' + D.border
     });
 
     var izq = crear('div');
     // Solo el nombre: el logo no está disponible como archivo y no se improvisa uno.
     izq.appendChild(crear('div', { fontSize: '0.95rem', fontWeight: '700', color: '#FFFFFF', marginBottom: '10px' }, 'Promoambiental'));
-    izq.appendChild(crear('h1', { margin: '0', fontSize: '1.7rem', fontWeight: '800', color: '#FFFFFF', letterSpacing: '-0.01em' }, 'Seguimiento de Regeneraciones DPF'));
+    izq.appendChild(crear('h1', { margin: '0', fontSize: '1.9rem', fontWeight: '800', color: '#FFFFFF', textTransform: 'uppercase' }, 'Seguimiento de Regeneraciones DPF'));
     izq.appendChild(crear('p', { margin: '6px 0 0 0', fontSize: '0.84rem', color: D.muted },
       'Estado en vivo · priorización de lámparas DPF y alertas de hollín preventivas.'));
     cab.appendChild(izq);
@@ -2098,11 +2259,11 @@ geotab.addin.seguimientoRegeneracion = function () {
     elementos.botonSonido.addEventListener('click', alternarSonido);
     pintarBotonSonido();
     botones.appendChild(elementos.botonSonido);
-    botones.appendChild(crearBotonVoz({ background: 'transparent', color: D.text, border: '1px solid ' + D.border, borderRadius: '8px', padding: '6px 12px', cursor: 'pointer', fontSize: '1.1rem' }));
+    botones.appendChild(crearBotonVoz({ background: D.panel, color: D.text, border: '1px solid ' + D.border, borderRadius: '8px', padding: '6px 10px', cursor: 'pointer', fontSize: '1.1rem', boxShadow: '0 2px 10px rgba(0,0,0,0.3)' }));
     elementos.botonCopiar = botonCabecera('Copiar reporte general', 'chat', D.whatsapp);
-    aplicarEstilo(elementos.botonCopiar, { color: D.whatsapp, background: 'transparent', border: '1px solid rgba(37,211,102,0.55)' });
-    elementos.botonCopiar.addEventListener('mouseenter', function () { elementos.botonCopiar.style.background = 'rgba(37,211,102,0.12)'; });
-    elementos.botonCopiar.addEventListener('mouseleave', function () { elementos.botonCopiar.style.background = 'transparent'; });
+    aplicarEstilo(elementos.botonCopiar, { color: D.whatsapp, background: D.panel, border: '1px solid rgba(37,211,102,0.55)', borderRadius: '8px', boxShadow: '0 2px 10px rgba(0,0,0,0.3)' });
+    elementos.botonCopiar.addEventListener('mouseenter', function () { elementos.botonCopiar.style.background = 'rgba(37,211,102,0.18)'; });
+    elementos.botonCopiar.addEventListener('mouseleave', function () { elementos.botonCopiar.style.background = D.panel; });
     elementos.botonCopiar.addEventListener('click', function () {
       if (!datosCache) return;
       Promise.resolve(copiarTexto(textoParaCopiar())).then(function (ok) {
@@ -2112,9 +2273,10 @@ geotab.addin.seguimientoRegeneracion = function () {
     botones.appendChild(elementos.botonCopiar);
 
     elementos.botonActualizar = botonCabecera('Actualizar ahora', 'actualizar');
-    aplicarEstilo(elementos.botonActualizar, { color: '#FFFFFF', background: '#374151', border: 'none' });
-    elementos.botonActualizar.addEventListener('mouseenter', function () { if (!elementos.botonActualizar.disabled) elementos.botonActualizar.style.background = '#4B5563'; });
-    elementos.botonActualizar.addEventListener('mouseleave', function () { elementos.botonActualizar.style.background = '#374151'; });
+    aplicarEstilo(elementos.botonActualizar, {
+      color: '#04281C', fontWeight: '600', borderRadius: '8px', border: '1px solid rgba(94,234,176,0.6)',
+      background: 'linear-gradient(180deg, #19E39A 0%, #00B873 100%)', boxShadow: '0 0 18px rgba(0,208,132,0.45)'
+    });
     elementos.botonActualizar.addEventListener('click', function () { cargarYRenderizar(false); });
     botones.appendChild(elementos.botonActualizar);
     der.appendChild(botones);
@@ -2128,8 +2290,8 @@ geotab.addin.seguimientoRegeneracion = function () {
   // Select oscuro: el borde se pone verde cuando tiene un filtro puesto.
   function selectOscuro(nombreAccesible, onChange) {
     var select = crear('select', {
-      padding: '8px 12px', background: D.bg, border: '1px solid ' + D.border, borderRadius: T.radius.sm,
-      fontSize: '0.82rem', fontFamily: T.font, color: D.textSoft, cursor: 'pointer', outline: 'none', colorScheme: 'dark', minWidth: '190px'
+      padding: '8px 12px', background: D.panelSoft, border: '1px solid ' + D.border, borderRadius: '8px', boxShadow: '0 2px 10px rgba(0,0,0,0.25)',
+      fontSize: '0.82rem', fontFamily: T.font, color: D.text, cursor: 'pointer', outline: 'none', colorScheme: 'dark', minWidth: '190px'
     });
     select.setAttribute('aria-label', nombreAccesible);
     select.addEventListener('change', function () {
@@ -2153,7 +2315,7 @@ geotab.addin.seguimientoRegeneracion = function () {
   function construirFiltros(contenedor) {
     var panel = crear('div', {
       display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '12px', padding: '12px 16px', marginBottom: '18px',
-      background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px'
+      background: D.panel, border: '1px solid ' + D.border, borderRadius: '10px', boxShadow: '0 4px 18px rgba(0,0,0,0.25)'
     });
     panel.appendChild(crear('span', { fontSize: '0.82rem', fontWeight: '600', color: D.muted }, 'Filtros:'));
     elementos.selectBase = selectOscuro('Base', function (v) { ciudadElegida = v; actualizarFiltros(); renderizar(); });
@@ -2196,7 +2358,7 @@ geotab.addin.seguimientoRegeneracion = function () {
 
   function cargandoOscuro(contenedor, texto) {
     vaciar(contenedor);
-    var caja = crear('div', { padding: '40px 22px', textAlign: 'center', background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px' });
+    var caja = crear('div', { padding: '40px 22px', textAlign: 'center', background: D.panel, border: '1px solid ' + D.border, borderRadius: '10px' });
     var linea = crear('div', { fontSize: '0.85rem', color: D.textSoft, fontWeight: '600' }, texto);
     caja.appendChild(linea);
     contenedor.appendChild(caja);
@@ -2206,7 +2368,7 @@ geotab.addin.seguimientoRegeneracion = function () {
   function errorOscuro(contenedor, mensaje) {
     vaciar(contenedor);
     var caja = crear('div', { padding: '22px 24px', background: 'rgba(255,77,79,0.10)', border: '1px solid rgba(255,77,79,0.45)', borderLeft: '4px solid ' + D.rojo, borderRadius: '8px' });
-    caja.appendChild(crear('div', { color: '#FF8587', fontWeight: '700', marginBottom: '4px' }, 'No se pudo cargar la información'));
+    caja.appendChild(crear('div', { color: D.rojoTxt, fontWeight: '700', marginBottom: '4px' }, 'No se pudo cargar la información'));
     caja.appendChild(crear('div', { color: D.textSoft, fontSize: '0.82rem' }, mensaje));
     contenedor.appendChild(caja);
   }
@@ -2222,12 +2384,12 @@ geotab.addin.seguimientoRegeneracion = function () {
 
   // Chip de estado sobre fondo oscuro. nivel = el de clasificarEstadoLampara; 'prox' = próximo a regenerar.
   var CHIP_OSCURO = {
-    3: { fondo: 'rgba(255,77,79,0.15)', texto: '#FF8587', borde: 'rgba(255,77,79,0.45)' },
+    3: { fondo: 'rgba(255,77,79,0.15)', texto: D.rojoTxt, borde: 'rgba(255,77,79,0.45)' },
     2: { fondo: 'rgba(249,115,22,0.16)', texto: '#FB923C', borde: 'rgba(249,115,22,0.5)' },
     1: { fondo: 'rgba(245,158,11,0.15)', texto: '#FBBF24', borde: 'rgba(245,158,11,0.45)' },
     0: { fondo: 'rgba(148,163,184,0.15)', texto: '#CBD5E1', borde: 'rgba(148,163,184,0.35)' },
     prox: { fondo: 'rgba(250,204,21,0.14)', texto: '#FACC15', borde: 'rgba(250,204,21,0.45)' },
-    regen: { fondo: 'rgba(78,168,255,0.15)', texto: '#4EA8FF', borde: 'rgba(78,168,255,0.45)' }
+    regen: { fondo: 'rgba(78,168,255,0.15)', texto: D.azul, borde: 'rgba(78,168,255,0.45)' }
   };
 
   // Hacia este hollín se enciende la lámpara (mismo dato del aviso de Telegram): solo para
@@ -2320,9 +2482,10 @@ geotab.addin.seguimientoRegeneracion = function () {
         sub: rg.tipo.codigo === 'MANUAL' ? 'manual: activó el interruptor ' + fmtFecha(rg.tipo.primera) : 'automática: no se vio el interruptor', icono: 'calendario'
       });
       m.tarjetas.push({
-        titulo: 'Hollín', valor: rg.hollinActual ? (rg.hollinAntes !== null && Math.round(rg.hollinAntes) !== Math.round(rg.hollinActual.valor) ? fmtPct(rg.hollinAntes) + ' → ' : '') +
+        titulo: 'Hollín', valor: rg.rebote ? fmtPct(rg.rebote.valor) + ' → ' + fmtPct(rg.hollinActual.valor) : rg.hollinActual ? (rg.hollinAntes !== null && Math.round(rg.hollinAntes) !== Math.round(rg.hollinActual.valor) ? fmtPct(rg.hollinAntes) + ' → ' : '') +
           (rg.hollinPico !== null ? fmtPct(rg.hollinPico) + ' → ' : '') + fmtPct(rg.hollinActual.valor) : '—',
-        sub: rg.hollinPico !== null ? 'subió hasta ' + fmtPct(rg.hollinPico) + ' y ya bajó ' + Math.round(rg.hollinPico - rg.hollinActual.valor) + ' puntos desde ese pico'
+        sub: rg.rebote ? 'bajó a ' + fmtPct(rg.rebote.valor) + ' el ' + fmtFecha(rg.rebote.t) + ' y volvió a subir ' + Math.round(rg.hollinActual.valor - rg.rebote.valor) + ' puntos'
+          : rg.hollinPico !== null ? 'subió hasta ' + fmtPct(rg.hollinPico) + ' y ya bajó ' + Math.round(rg.hollinPico - rg.hollinActual.valor) + ' puntos desde ese pico'
           : rg.caida === null ? (rg.hollinActual && rg.hollinAntes === null ? 'sin lectura de hollín antes del inicio: no se mide la caída' : 'aún sin lecturas para medir la caída')
           // Se compara el valor ACTUAL con el inicio; el mínimo solo como dato (caso 1148: 93 → 165 % decía "bajó 3 puntos").
           : Math.round(rg.hollinActual.valor - rg.hollinAntes) > 0 ? 'subió ' + Math.round(rg.hollinActual.valor - rg.hollinAntes) + ' puntos' +
@@ -2369,11 +2532,11 @@ geotab.addin.seguimientoRegeneracion = function () {
   var GRAF = { W: 960, H: 270, ml: 46, mr: 16, mt: 14, mb: 30 };
 
   var TEMA_GRAFICA = {
-    texto: '#94A3B8', rejilla: '#2A2E39', eje: '#64748B', linea: '#4EA8FF', hueco: '#8FA3BF',
+    texto: '#94A3B8', rejilla: D.borde2, eje: '#64748B', linea: D.azul, hueco: '#8FA3BF',
     baja: 'rgba(255,255,255,0.03)', media: 'rgba(250,173,20,0.07)', alta: 'rgba(255,77,79,0.09)',
-    txtBaja: '#6B7280', txtMedia: '#F59E0B', txtAlta: '#FF6B6D',
-    lampara: 'rgba(255,77,79,0.16)', lamparaTxt: '#FF8587', regen: '#00D084', interruptor: '#FAAD14', fondo: '#131722',
-    regenActiva: 'rgba(78,168,255,0.14)', regenActivaTxt: '#4EA8FF'
+    txtBaja: D.muted, txtMedia: '#F59E0B', txtAlta: '#FF6B6D',
+    lampara: 'rgba(255,77,79,0.16)', lamparaTxt: D.rojoTxt, regen: '#00D084', interruptor: '#FAAD14', fondo: D.bg,
+    regenActiva: 'rgba(78,168,255,0.14)', regenActivaTxt: D.azul
   };
 
   function svgHollin(g) {
@@ -2479,7 +2642,7 @@ geotab.addin.seguimientoRegeneracion = function () {
         .sort(function (a, b) { return b.p - a.p; })
         .forEach(function (o) {
           var tr = o.tr, sube = tr.v1 > tr.v0, d = Math.round(o.d);
-          var px = x(tr.t1), py = y(tr.v1), color = sube ? '#FF8587' : C.regen;
+          var px = x(tr.t1), py = y(tr.v1), color = sube ? D.rojoTxt : C.regen;
           // El último extremo pegado a la lectura más reciente (caso 1151: 164 % a las 01:10, 163 % a las 01:15) no repite valor.
           var esUltimo = o.i === tramos.length - 1 && ux - px < 60;
           var txtV = Math.round(tr.v1) + ' %', txtD = (sube ? '▲ +' : '▼ −') + d;
@@ -2539,7 +2702,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     var guia = svg.querySelector('#hv-guia'), punto = svg.querySelector('#hv-punto');
     var tip = crear('div', {
       position: 'absolute', display: 'none', pointerEvents: 'none', zIndex: '2', whiteSpace: 'nowrap', padding: '4px 8px',
-      background: '#0B0E14', border: '1px solid ' + D.border, borderRadius: '6px', fontSize: '0.74rem', color: '#FFFFFF'
+      background: D.panelSoft, border: '1px solid ' + D.border, borderRadius: '6px', fontSize: '0.74rem', color: '#FFFFFF'
     });
     caja.style.position = 'relative';
     caja.appendChild(tip);
@@ -2591,7 +2754,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     SIN_CALENTAR: { etiqueta: 'No calentó el filtro', color: D.muted },
     ABORTADA: { etiqueta: 'Abortada (menos de 2 min)', color: D.muted },
     SIN_DATO: { etiqueta: 'Sin hollín para medir', color: D.muted },
-    EN_CURSO: { etiqueta: 'En curso', color: '#4EA8FF' }
+    EN_CURSO: { etiqueta: 'En curso', color: D.azul }
   };
 
   function senalDeVehiculo(idDiag, idVeh, desdeMs, hastaMs) {
@@ -2908,7 +3071,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     ctx.beginPath(); ctx.arc(gx + 17, gy + 19, 4.5, 0, Math.PI * 2); ctx.fillStyle = chip.texto; ctx.fill();
     texto(m.chipTexto, gx + 30, gy + 26, '700 17px ' + F, chip.texto);
     rectRedondeado(ctx, gx + wChip + 12, gy + 2, wMarca, 34, 6);
-    ctx.fillStyle = '#374151'; ctx.fill();
+    ctx.fillStyle = D.border; ctx.fill();
     texto(r.marca, gx + wChip + 24, gy + 25, '600 19px ' + F, '#E2E8F0');
     y += altoBanda + 30;
 
@@ -2973,7 +3136,7 @@ geotab.addin.seguimientoRegeneracion = function () {
         });
         if (c.nivel) {   // barra del hollín sobre 0-200 %, con la marca del umbral de la marca
           var bx = x + 16, by = altoFila + y - 26, bw = wTarjeta - 32, frac = Math.max(0, Math.min(1, c.nivel.valor / 200));
-          rectRedondeado(ctx, bx, by, bw, 10, 5); ctx.fillStyle = '#374151'; ctx.fill();
+          rectRedondeado(ctx, bx, by, bw, 10, 5); ctx.fillStyle = D.border; ctx.fill();
           if (frac > 0) { rectRedondeado(ctx, bx, by, Math.max(10, bw * frac), 10, 5); ctx.fillStyle = sobre ? '#FF6B6D' : D.verde; ctx.fill(); }
           ctx.fillStyle = '#FFFFFF'; ctx.fillRect(bx + bw * Math.min(1, c.nivel.umbral / 200) - 1, by - 3, 2, 16);
         }
@@ -3164,8 +3327,8 @@ geotab.addin.seguimientoRegeneracion = function () {
   function botonExpediente(texto, icono, variante) {
     var ESTILOS = {
       verde: { fondo: D.verde, hover: '#00E699', color: '#06210F', borde: 'none' },
-      gris: { fondo: '#374151', hover: '#4B5563', color: '#FFFFFF', borde: 'none' },
-      borde: { fondo: 'transparent', hover: 'rgba(255,255,255,0.06)', color: D.muted, borde: '1px solid #4B5563' }
+      gris: { fondo: D.panelSoft, hover: D.border, color: '#FFFFFF', borde: '1px solid ' + D.border },
+      borde: { fondo: 'transparent', hover: 'rgba(255,255,255,0.06)', color: D.muted, borde: '1px solid ' + D.border }
     };
     var e = ESTILOS[variante];
     var b = crear('button', {
@@ -3249,7 +3412,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     var chip = CHIP_OSCURO[m.chipNivel];
     var banda = crear('div', {
       display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '16px',
-      background: D.panelSoft, border: '1px solid rgba(75,85,99,0.5)', borderRadius: '6px', padding: '12px 16px'
+      background: D.panelSoft, border: '1px solid ' + D.border, borderRadius: '6px', padding: '12px 16px'
     });
     banda.appendChild(crear('div', { fontSize: '1.5rem', fontWeight: '700', color: '#FFFFFF', letterSpacing: '0.02em' },
       'MÓVIL ' + m.codigo + (m.placa ? ' · ' + m.placa : '')));
@@ -3329,7 +3492,7 @@ geotab.addin.seguimientoRegeneracion = function () {
   function celdaVehiculo(r) {
     var b = crear('button', {
       background: 'transparent', border: 'none', padding: '0', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem',
-      fontWeight: '700', color: '#FFFFFF', textDecoration: 'underline', textDecorationStyle: 'dotted', whiteSpace: 'nowrap'
+      fontWeight: '700', color: D.azul, textDecoration: 'underline', textDecorationStyle: 'dotted', whiteSpace: 'nowrap'
     }, r.nombre);
     b.type = 'button';
     b.title = 'Ver el expediente de ' + r.nombre;
@@ -3358,8 +3521,13 @@ geotab.addin.seguimientoRegeneracion = function () {
         actualizarFiltros();
         renderizar();
         var dProximos = revisarSonidoProximos(datos.resultados), dParar = revisarSonidoParar(datos.resultados);
-        // la voz dice primero los de parar (lo más grave), después del pitido largo de parar (~1,7 s)
-        if (sonidoActivo) hablar(frasesParaDecir(dParar.concat(dProximos)), 2000);
+        var parados = {};
+        listaParar(datos.resultados).forEach(function (r) { parados[r.id] = true; });
+        var dCambios = revisarCambiosEstado(datos.resultados, parados, dParar.length > 0 || dProximos.length > 0);
+        if (dCambios.length && !dParar.length && !dProximos.length) pitar();   // los otros ya pitaron
+        // la voz dice primero los de parar (lo más grave), después los cambios de estado y al final los próximos,
+        // tras el pitido largo de parar (~1,7 s)
+        if (sonidoActivo) hablar(frasesParaDecir(dParar.concat(dCambios, dProximos)), 2000);
       })
       .catch(function (err) {
         console.error('Seguimiento de Regeneraciones:', err);

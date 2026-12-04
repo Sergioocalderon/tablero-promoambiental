@@ -93,16 +93,19 @@ geotab.addin.dashboardAnalisisPTO = function () {
   // --- Sistema de diseño: misma paleta que el resto del ecosistema (dashboardAnalisisFallas.js) ---
   var T = {
     color: {
-      primary: '#73B828', primaryDark: '#59901D', primarySoft: '#EAF4DF',
-      ink: '#1A2235', body: '#475569', muted: '#88929A',
-      surface: '#FFFFFF', canvas: '#F4F5F8', border: '#E5E9F0', borderStrong: '#CBD5E1',
-      danger: '#B91C1C', dangerSoft: '#FEF2F2', dangerBorder: '#FCA5A5',
-      textoOscuro: '#1F2937', textoGris: '#6B7280',
-      alertaFondo: '#F7E8E8', alertaTexto: '#BA3B3B',
-      medioFondo: '#FFFBEB', medioTexto: '#B45309'
+      // v1.19 (2026-12-03): azul marino del estándar de los add-ins (Seguimiento de Temperatura v1.9); antes, tema claro.
+      // v1.20: el verde neón #00D084 era muy chillón (pedido del usuario): el acento pasa al azul del estándar y el verde,
+      // ya apagado, queda solo para lo que está bien (criticidad Bajo, "bajo control").
+      primary: '#4EA8FF', primaryDark: '#8CC4FF', primarySoft: 'rgba(78,168,255,0.14)', ok: '#5FBF8F',
+      ink: '#F1F5F9', body: '#CBD5E1', muted: '#94A3B8',
+      surface: '#152036', canvas: '#0D1526', border: '#2A3A57', borderStrong: '#34476A', panelSoft: '#1C2A44',
+      danger: '#FF4D4F', dangerSoft: 'rgba(255,77,79,0.12)', dangerBorder: 'rgba(255,77,79,0.45)',
+      textoOscuro: '#F1F5F9', textoGris: '#94A3B8',
+      alertaFondo: 'rgba(255,77,79,0.15)', alertaTexto: '#FF8587',
+      medioFondo: 'rgba(249,115,22,0.16)', medioTexto: '#FB923C'
     },
     radius: { sm: '8px', md: '12px', lg: '16px', pill: '999px' },
-    shadow: { card: '0 1px 2px rgba(15,23,42,0.04), 0 1px 10px rgba(15,23,42,0.05)' },
+    shadow: { card: '0 4px 18px rgba(0,0,0,0.25)' },
     font: "'Inter', -apple-system, 'Segoe UI', Roboto, Arial, sans-serif"
   };
 
@@ -118,7 +121,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
     CRITICO: { nivel: 'Crítico', color: '#BA3B3B', orden: 4 },
     ALTO: { nivel: 'Alto', color: '#D97736', orden: 3 },
     MEDIO: { nivel: 'Medio', color: '#E5A93B', orden: 2 },
-    BAJO: { nivel: 'Bajo', color: T.color.primary, orden: 1 }
+    BAJO: { nivel: 'Bajo', color: T.color.ok, orden: 1 }
   };
   var ORDEN_CRITICIDAD_LEYENDA = [CRITICIDAD.CRITICO, CRITICIDAD.ALTO, CRITICIDAD.MEDIO, CRITICIDAD.BAJO];
 
@@ -181,13 +184,13 @@ geotab.addin.dashboardAnalisisPTO = function () {
     var lado = tamano || '38px';
     var contenedor = crear('div', { position: 'relative', width: lado, height: lado, minWidth: lado });
     contenedor.appendChild(crear('div', {
-      width: lado, height: lado, borderRadius: '50%', background: '#FFFFFF',
+      width: lado, height: lado, borderRadius: '50%', background: T.color.panelSoft,
       border: '2px solid ' + T.color.ink, boxSizing: 'border-box',
       display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1rem'
     }, simbolo));
     contenedor.appendChild(crear('div', {
       position: 'absolute', bottom: '-2px', right: '-2px', width: '11px', height: '11px',
-      borderRadius: '50%', background: T.color.primary, border: '2px solid #FFFFFF', boxSizing: 'border-box'
+      borderRadius: '50%', background: T.color.primary, border: '2px solid ' + T.color.surface, boxSizing: 'border-box'
     }));
     return contenedor;
   }
@@ -861,9 +864,9 @@ geotab.addin.dashboardAnalisisPTO = function () {
 
     var lineas = [];
     if (vehiculosOrdenados.length === 0) {
-      lineas.push({ icono: '✅', texto: 'No se registraron eventos de sobre-revolución con PTO' + descripcionFiltroCriticidad() + ' en el rango seleccionado.', color: T.color.primaryDark });
+      lineas.push({ icono: '✅', texto: 'No se registraron eventos de sobre-revolución con PTO' + descripcionFiltroCriticidad() + ' en el rango seleccionado.', color: T.color.ok });
     } else if (criticos === 0) {
-      lineas.push({ icono: '🟢', texto: 'Ningún vehículo en estado crítico — situación bajo control.', color: T.color.primaryDark });
+      lineas.push({ icono: '🟢', texto: 'Ningún vehículo en estado crítico — situación bajo control.', color: T.color.ok });
     } else {
       lineas.push({ icono: '🔴', texto: criticos + ' vehículo' + (criticos === 1 ? '' : 's') + ' en estado crítico' + (criticos === 1 ? ' requiere' : ' requieren') + ' atención inmediata.', color: T.color.alertaTexto });
     }
@@ -878,7 +881,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
         lineas.push({
           icono: subio ? '▲' : '▼',
           texto: 'Los eventos ' + (subio ? 'aumentaron' : 'bajaron') + ' ' + Math.abs(cambioPct) + '% frente al periodo anterior' + (subio ? '.' : ' — la gestión está funcionando.'),
-          color: subio ? T.color.alertaTexto : T.color.primaryDark
+          color: subio ? T.color.alertaTexto : T.color.ok
         });
       }
     }
@@ -888,7 +891,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
       lineas.push({ icono: '🔁', texto: 'El vehículo con más eventos es "' + top.claveVehiculo + '" (' + top.eventos + ' eventos, ' + formatearDuracionTotal(top.duracionTotalSeg) + ' acumulados).', color: T.color.ink });
     }
 
-    var colorBorde = criticos > 0 ? T.color.alertaTexto : T.color.primary;
+    var colorBorde = criticos > 0 ? T.color.alertaTexto : T.color.ok;
     var panel = crearPanel({ padding: '16px 18px', marginBottom: '16px', borderLeft: '4px solid ' + colorBorde, display: 'flex', flexDirection: 'column', gap: '8px' });
     panel.appendChild(crear('div', { fontSize: '0.72rem', fontWeight: '800', color: T.color.textoGris, textTransform: 'uppercase', letterSpacing: '0.03em' }, '📌 Resumen'));
     lineas.forEach(function (linea) {
@@ -915,23 +918,31 @@ geotab.addin.dashboardAnalisisPTO = function () {
   // dispara ese callback. Se usa en la tarjeta "Más reincidente" para
   // filtrar por ese vehículo con un solo clic, mismo CF.vehiculo que ya
   // escriben el buscador, la fila de la tabla y el gráfico de Top vehículos.
-  function crearTarjetaKpi(icono, valor, etiqueta, nodoTendencia, alHacerClic, elegido) {
-    var estilo = { padding: '12px 14px', flex: '1 1 170px', minWidth: '160px', display: 'flex', alignItems: 'center', gap: '10px' };
+  // v1.19: tarjeta del estándar (Seguimiento de Temperatura): degradado del tono, borde, brillo e icono en cuadro oscuro a la derecha.
+  var TONO_KPI = { azul: [78, 168, 255], verde: [95, 191, 143], rojo: [255, 77, 79], naranja: [251, 146, 60], gris: [148, 163, 184] };
+  function tonoKpi(t, a) { return 'rgba(' + TONO_KPI[t].join(',') + ',' + a + ')'; }
+  function crearTarjetaKpi(icono, valor, etiqueta, nodoTendencia, alHacerClic, elegido, tono) {
+    tono = tono || 'azul';
+    var tarjeta = crear('div', {
+      flex: '1 1 190px', minWidth: '170px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+      background: 'linear-gradient(135deg, ' + tonoKpi(tono, 0.24) + ' 0%, ' + tonoKpi(tono, 0.05) + ' 100%), ' + T.color.surface,
+      border: '1px solid ' + tonoKpi(tono, 0.55), borderRadius: '10px', padding: '14px 16px',
+      boxShadow: elegido ? '0 0 0 2px ' + T.color.canvas + ', 0 0 0 4px ' + T.color.primary : '0 0 16px ' + tonoKpi(tono, 0.12) + ', inset 0 1px 0 rgba(255,255,255,0.04)'
+    });
     if (alHacerClic) {
-      estilo.cursor = 'pointer';
-      if (elegido) { estilo.background = T.color.primarySoft; estilo.border = '1px solid ' + T.color.primary; }
-    }
-    var tarjeta = crearPanel(estilo);
-    if (alHacerClic) {
+      tarjeta.style.cursor = 'pointer';
       tarjeta.title = 'Clic para filtrar por este vehículo';
       tarjeta.addEventListener('click', alHacerClic);
     }
-    tarjeta.appendChild(crearChipMarca(icono, '38px'));
     var bloque = crear('div', { minWidth: '0' });
-    bloque.appendChild(crear('div', { fontSize: '1.35rem', fontWeight: '800', color: T.color.ink, lineHeight: '1.1' }, String(valor)));
-    bloque.appendChild(crear('div', { fontSize: '0.7rem', color: T.color.textoGris, fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.02em' }, etiqueta));
+    bloque.appendChild(crear('div', { fontSize: '0.72rem', color: T.color.body, fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.04em' }, etiqueta));
+    bloque.appendChild(crear('div', { fontSize: '1.7rem', fontWeight: '800', color: '#FFFFFF', marginTop: '4px', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }, String(valor)));
     if (nodoTendencia) bloque.appendChild(nodoTendencia);
     tarjeta.appendChild(bloque);
+    tarjeta.appendChild(crear('div', {
+      flex: 'none', width: '44px', height: '44px', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.3rem',
+      background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', boxShadow: '0 2px 8px rgba(0,0,0,0.3)'
+    }, icono));
     return tarjeta;
   }
 
@@ -941,7 +952,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
     var subio = actual > anterior;
     var esMalo = subio ? subeEsMalo : !subeEsMalo;
     var cambioPct = anterior === 0 ? 100 : Math.round(((actual - anterior) / anterior) * 100);
-    var color = esMalo ? CRITICIDAD.CRITICO.color : T.color.primaryDark;
+    var color = esMalo ? CRITICIDAD.CRITICO.color : T.color.ok;
     return crear('div', { fontSize: '0.68rem', fontWeight: '700', color: color, marginTop: '2px' }, (subio ? '▲ ' : '▼ ') + Math.abs(cambioPct) + '% vs. periodo anterior');
   }
 
@@ -954,19 +965,19 @@ geotab.addin.dashboardAnalisisPTO = function () {
 
     var confirmados = eventos.filter(function (e) { return e.nivelPto === NIVEL_PTO.CONFIRMADO; }).length;
     fila.appendChild(crearTarjetaKpi('📋', eventos.length, 'Eventos con PTO', periodoAnterior && crearIndicadorTendencia(eventos.length, periodoAnterior.totalEventos, true)));
-    var kpiConfirmados = crearTarjetaKpi('🎯', confirmados + ' / ' + (eventos.length - confirmados), 'Confirmados / probables');
+    var kpiConfirmados = crearTarjetaKpi('🎯', confirmados + ' / ' + (eventos.length - confirmados), 'Confirmados / probables', null, null, false, 'rojo');
     kpiConfirmados.title = AYUDA_NIVEL_PTO.Confirmado + ' Probable: ' + AYUDA_NIVEL_PTO.Probable.toLowerCase();
     fila.appendChild(kpiConfirmados);
     fila.appendChild(crearTarjetaKpi('🚚', vehiculosOrdenados.length, 'Vehículos afectados', periodoAnterior && crearIndicadorTendencia(vehiculosOrdenados.length, periodoAnterior.vehiculosAfectados, true)));
-    fila.appendChild(crearTarjetaKpi('⚡', rpmPicoMax !== null ? rpmPicoMax.toFixed(0) : 'N/D', 'RPM pico máximo'));
-    fila.appendChild(crearTarjetaKpi('⏱️', formatearDuracionTotal(duracionTotalSeg), 'Tiempo total en sobre-revolución'));
+    fila.appendChild(crearTarjetaKpi('⚡', rpmPicoMax !== null ? rpmPicoMax.toFixed(0) : 'N/D', 'RPM pico máximo', null, null, false, 'naranja'));
+    fila.appendChild(crearTarjetaKpi('⏱️', formatearDuracionTotal(duracionTotalSeg), 'Tiempo total en sobre-revolución', null, null, false, 'gris'));
     if (vehiculosOrdenados.length > 0) {
       var top = vehiculosOrdenados[0];
       var vehiculosSeleccionados = CF.vehiculo || [];
       fila.appendChild(crearTarjetaKpi(
         '🔁', top.eventos, 'Más reincidente: ' + top.claveVehiculo, null,
         function () { cfToggle('vehiculo', top.idVehiculo); },
-        vehiculosSeleccionados.indexOf(top.idVehiculo) !== -1
+        vehiculosSeleccionados.indexOf(top.idVehiculo) !== -1, 'verde'
       ));
     }
     contenedor.appendChild(fila);
@@ -1091,7 +1102,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
 
     if (nota) {
       nota.style.display = 'block';
-      nota.textContent = '🟩 Barras = eventos del periodo   —   Línea = tendencia (promedio móvil)';
+      nota.textContent = '🟦 Barras = eventos del periodo   —   Línea = tendencia (promedio móvil)';
     }
 
     // Misma ventana de media móvil que dashboardAnalisisFallas.js: 7 puntos
@@ -1112,8 +1123,8 @@ geotab.addin.dashboardAnalisisPTO = function () {
             label: 'Eventos con PTO',
             data: serie.valores,
             backgroundColor: serie.claves.map(function (clave) {
-              if (!diasSeleccionados.length) return T.color.primary;
-              return diasSeleccionados.indexOf(clave) !== -1 ? T.color.primaryDark : 'rgba(115,184,40,0.3)';
+              if (!diasSeleccionados.length) return 'rgba(78,168,255,0.7)';   // v1.20: azul un poco apagado, que el rojo/naranja manden
+              return diasSeleccionados.indexOf(clave) !== -1 ? T.color.primary : 'rgba(78,168,255,0.22)';
             }),
             borderRadius: 4,
             order: 2
@@ -1133,8 +1144,25 @@ geotab.addin.dashboardAnalisisPTO = function () {
           }
         ]
       },
+      // v1.21 (pedido del usuario): el número de eventos encima de cada barra, sin tener que pasar el mouse
+      plugins: [{
+        id: 'valoresBarras',
+        afterDatasetsDraw: function (chart) {
+          var c = chart.ctx, meta = chart.getDatasetMeta(0);
+          c.save();
+          c.font = '700 12px ' + T.font;
+          c.fillStyle = T.color.ink;
+          c.textAlign = 'center';
+          c.textBaseline = 'bottom';
+          meta.data.forEach(function (barra, i) {
+            if (serie.valores[i]) c.fillText(String(serie.valores[i]), barra.x, barra.y - 4);
+          });
+          c.restore();
+        }
+      }],
       options: {
         maintainAspectRatio: false,
+        layout: { padding: { top: 18 } },   // espacio para el número de la barra más alta
         interaction: { mode: 'index', intersect: false },
         onClick: function (evt, elementosClic) {
           if (!elementosClic || elementosClic.length === 0) return;
@@ -1448,13 +1476,13 @@ geotab.addin.dashboardAnalisisPTO = function () {
       Object.keys(chipsPorNivel).forEach(function (clave) {
         var c = CRITICIDAD[clave];
         var activo = !criticidadesActivas.length || criticidadesActivas.indexOf(c.nivel) !== -1;
-        chipsPorNivel[clave].style.background = activo ? c.color : '#FFFFFF';
+        chipsPorNivel[clave].style.background = activo ? c.color : T.color.surface;
         chipsPorNivel[clave].style.color = activo ? '#FFFFFF' : c.color;
       });
       var nivelesActivos = CF.nivel || [];
       Object.keys(chipsPorNivelPto).forEach(function (nivel) {
         var activo = !nivelesActivos.length || nivelesActivos.indexOf(nivel) !== -1;
-        chipsPorNivelPto[nivel].style.background = activo ? COLOR_NIVEL_PTO[nivel] : '#FFFFFF';
+        chipsPorNivelPto[nivel].style.background = activo ? COLOR_NIVEL_PTO[nivel] : T.color.surface;
         chipsPorNivelPto[nivel].style.color = activo ? '#FFFFFF' : COLOR_NIVEL_PTO[nivel];
       });
     }
@@ -1523,7 +1551,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
   function crearCampoFecha(etiqueta, valorInicial) {
     var envoltorio = crear('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
     envoltorio.appendChild(crear('label', { fontSize: '0.75rem', color: T.color.muted, fontWeight: '600' }, etiqueta));
-    var input = crear('input', { padding: '7px 10px', border: '1px solid ' + T.color.borderStrong, borderRadius: T.radius.sm, fontSize: '0.82rem', fontFamily: T.font, color: T.color.ink, background: '#FFFFFF' });
+    var input = crear('input', { padding: '7px 10px', border: '1px solid ' + T.color.borderStrong, borderRadius: T.radius.sm, fontSize: '0.82rem', fontFamily: T.font, color: T.color.ink, background: T.color.surface, colorScheme: 'dark', boxShadow: '0 2px 10px rgba(0,0,0,0.25)' });
     input.type = 'datetime-local';
     input.value = valorInicial;
     envoltorio.appendChild(input);
@@ -1546,8 +1574,9 @@ geotab.addin.dashboardAnalisisPTO = function () {
 
     function crearBoton(texto, primario) {
       return crear('button', {
-        alignSelf: 'flex-end', padding: '9px 18px', background: primario ? T.color.primary : T.color.surface,
-        color: primario ? '#FFFFFF' : T.color.primaryDark, border: primario ? 'none' : '1px solid ' + T.color.primary,
+        alignSelf: 'flex-end', padding: '9px 18px', background: primario ? '#2F80D8' : T.color.surface,
+        color: primario ? '#FFFFFF' : T.color.primaryDark, border: primario ? '1px solid #4EA8FF' : '1px solid ' + T.color.border,
+        boxShadow: '0 2px 10px rgba(0,0,0,0.25)',
         borderRadius: T.radius.sm, fontWeight: '700', fontSize: '0.85rem', cursor: 'pointer', transition: 'background 0.15s ease, transform 0.1s ease'
       }, texto);
     }
@@ -1636,12 +1665,12 @@ geotab.addin.dashboardAnalisisPTO = function () {
     claves.forEach(function (clave) {
       CF[clave].forEach(function (valor) {
         var chip = crear('span', {
-          display: 'inline-flex', alignItems: 'center', gap: '6px', background: T.color.primary, color: '#FFFFFF',
+          display: 'inline-flex', alignItems: 'center', gap: '6px', background: T.color.primary, color: '#0B1A33',
           borderRadius: T.radius.pill, padding: '3px 6px 3px 12px', fontSize: '0.76rem', fontWeight: '700'
         });
         chip.appendChild(document.createTextNode(CF_LABELS[clave] + ': ' + etiquetaValorCf(clave, valor)));
         var boton = crear('button', {
-          border: 'none', background: 'rgba(255,255,255,0.35)', color: '#FFFFFF', borderRadius: '50%',
+          border: 'none', background: 'rgba(0,0,0,0.2)', color: '#0B1A33', borderRadius: '50%',
           width: '16px', height: '16px', lineHeight: '1', cursor: 'pointer', fontSize: '11px', fontWeight: '800', padding: '0'
         }, '×');
         boton.title = 'Quitar este filtro';
@@ -1659,7 +1688,7 @@ geotab.addin.dashboardAnalisisPTO = function () {
     banner.appendChild(filaChips);
 
     var botonLimpiarTodo = crear('button', {
-      alignSelf: 'flex-start', border: '1px solid ' + T.color.primary, background: '#FFFFFF', color: T.color.primaryDark,
+      alignSelf: 'flex-start', border: '1px solid ' + T.color.primary, background: T.color.surface, color: T.color.primaryDark,
       borderRadius: T.radius.sm, padding: '4px 10px', fontSize: '0.74rem', fontWeight: '700', cursor: 'pointer'
     }, 'Quitar todos los filtros cruzados');
     botonLimpiarTodo.addEventListener('click', function () {
@@ -1912,7 +1941,8 @@ geotab.addin.dashboardAnalisisPTO = function () {
       api = freshApi; state = freshState;
 
       contenedorPrincipal = document.getElementById('dashboardPTORoot');
-      aplicarEstilo(contenedorPrincipal, { fontFamily: T.font, background: T.color.canvas, padding: '4px' });
+      aplicarEstilo(contenedorPrincipal, { fontFamily: T.font, background: T.color.canvas, color: T.color.ink, colorScheme: 'dark', padding: '4px', minHeight: '100vh', boxSizing: 'border-box' });
+      if (typeof Chart !== 'undefined' && Chart.defaults) { Chart.defaults.color = T.color.muted; Chart.defaults.borderColor = T.color.border; }
 
       var refs = construirEncabezado(contenedorPrincipal);
       elementos.inputDesde = refs.inputDesde;

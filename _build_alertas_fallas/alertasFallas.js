@@ -513,7 +513,7 @@ geotab.addin.alertasFallas = function () {
     var desdeReal = desde < minimoDesde ? desde : minimoDesde;
 
     return obtenerFaultDataPaginado(desdeReal, hasta).then(function (registros) {
-      var porClave = {}, ultimoActivo = {};
+      var porClave = {}, ultimoActivo = {}, primerActivo = {};
       (registros || []).forEach(function (r) {
         if (!r.device || !r.dateTime) return;
         var clave = idDeRef(r.device) + '|' + idDeRef(r.diagnostic) + '|' + idDeRef(r.failureMode);
@@ -521,6 +521,8 @@ geotab.addin.alertasFallas = function () {
         if (!actual || new Date(r.dateTime) > new Date(actual.dateTime)) porClave[clave] = r;
         var act = ultimoActivo[clave];
         if (r.faultState === 'Active' && (!act || new Date(r.dateTime) > new Date(act.dateTime))) ultimoActivo[clave] = r;
+        var t = new Date(r.dateTime).getTime();
+        if (r.faultState === 'Active' && !(primerActivo[clave] <= t)) primerActivo[clave] = t;   // para "lleva N códigos nuevos hoy"
       });
       var limiteIntermitente = hasta.getTime() - CONFIRMACION_HORAS * 60 * 60 * 1000;
 
@@ -550,9 +552,12 @@ geotab.addin.alertasFallas = function () {
           idDiagnostico: idDeRef(r.diagnostic),
           idFailureMode: idDeRef(r.failureMode),
           fecha: new Date(r.dateTime),
+          primerActivo: primerActivo[clave] || null,
           redStopLamp: !!r.redStopLamp,
           amberWarningLamp: !!r.amberWarningLamp,
-          protectWarningLamp: !!r.protectWarningLamp
+          protectWarningLamp: !!r.protectWarningLamp,
+          malfunctionLamp: !!r.malfunctionLamp,
+          idControlador: idDeRef(r.controller)
         });
       });
       return activas;
@@ -704,7 +709,12 @@ geotab.addin.alertasFallas = function () {
         var fmInfo = catalogos.dicFm[f.idFailureMode] || { nombre: '', codigo: null };
         var porLuces = clasificarCriticidadEvento(f);
         var porDiccionario = criticidadDiccionario(dicCriticidad, diagInfo.codigo, fmInfo.codigo, f.marca, f.referenciaMotor);
-        f.criticidad = (ORDEN_CRITICIDAD[porDiccionario] || 0) > ORDEN_CRITICIDAD[porLuces] ? porDiccionario : porLuces;
+        var subePorDiccionario = (ORDEN_CRITICIDAD[porDiccionario] || 0) > ORDEN_CRITICIDAD[porLuces];
+        f.criticidad = subePorDiccionario ? porDiccionario : porLuces;
+        // de dónde sale el nivel, para el reporte de falla (v1.34)
+        f.origenCriticidad = subePorDiccionario ? 'Por diccionario de fallas' + (f.malfunctionLamp ? ' (MIL encendida)' : '')
+          : f.redStopLamp ? 'Por lámpara roja de parada' : f.protectWarningLamp ? 'Por lámpara de protección'
+          : f.amberWarningLamp ? 'Por lámpara ámbar' : 'Sin lámparas de advertencia';
         f.spn = valorODesconocido(diagInfo.codigo);
         f.fmi = valorODesconocido(fmInfo.codigo);
         // Testigos del tablero (Geotab les pone código 168/175 sin FMI): NO son el SPN 168 (batería) ni el 175 (temp. aceite).
@@ -996,7 +1006,7 @@ geotab.addin.alertasFallas = function () {
 
   // Voz Dora del muro (2026-12-01): frases completas grabadas en vozDora.js (herramientas/grabar_voz_dora.py), que
   // viaja en el zip del add-in. Lo que no esté grabado (p. ej. un móvil nuevo) lo dice la voz del navegador.
-  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar corta la cola en curso
+  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar descarta lo que está en fila
 
   function decirConNavegador(texto, seguir) {
     try {
@@ -1023,20 +1033,46 @@ geotab.addin.alertasFallas = function () {
     } catch (e) { respaldo(); }
   }
 
-  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido).
+  // Una sola voz a la vez en todo el navegador (2026-12-02, pedido del usuario: que Dora no se cruce ni en el mismo
+  // add-in ni con otro). navigator.locks es común a todas las pestañas y marcos del mismo origen (todos los add-ins de
+  // MyGeotab) y atiende en orden de llegada: cada alerta completa espera a que termine la anterior.
+  // Sin navigator.locks (navegador viejo) queda la fila solo dentro de este add-in.
+  var NOMBRE_FILA_VOZ = 'addinsPromo.voz', filaLocal = Promise.resolve();
+  var MAX_FRASE_MS = 15000;   // una frase que no avisa que terminó no puede tener la fila tomada para siempre
+  var pasoActual = null;      // callarVoz() lo llama para soltar la fila de inmediato
+  function enFilaDeVoz(decir) {
+    function correr() { return new Promise(decir); }
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request(NOMBRE_FILA_VOZ, correr).catch(function (e) { console.warn('Fila de voz:', e && e.message); });
+      return;
+    }
+    filaLocal = filaLocal.then(correr);
+  }
+
+  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido), cuando le llega el turno.
   function hablar(items, retrasoMs) {
     if (!vozActiva || !items || !items.length) return;
-    var turno = ++turnoVoz;
+    var turno = turnoVoz;   // callarVoz() lo cambia: lo que estaba en fila ya no se dice
     setTimeout(function () {
-      (function siguiente(i) {
-        if (i >= items.length || turno !== turnoVoz || !vozActiva) return;
-        decirUna(items[i], function () { setTimeout(function () { siguiente(i + 1); }, 150); });
-      })(0);
+      enFilaDeVoz(function (soltar) {
+        (function siguiente(i) {
+          if (i >= items.length || turno !== turnoVoz || !vozActiva) { pasoActual = null; return soltar(); }
+          var hecho = false, guarda = setTimeout(paso, MAX_FRASE_MS);
+          function paso() {
+            if (hecho) return;
+            hecho = true; clearTimeout(guarda);
+            setTimeout(function () { siguiente(i + 1); }, 150);
+          }
+          pasoActual = paso;
+          decirUna(items[i], paso);
+        })(0);
+      });
     }, retrasoMs || 0);
   }
 
   function callarVoz() {
     turnoVoz++;
+    if (pasoActual) pasoActual();   // la pausa del audio no dispara onended: soltar la fila aquí
     try { if (audioDora) audioDora.pause(); } catch (e) { /* nada que parar */ }
     try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* sin voz */ }
   }
@@ -1196,10 +1232,30 @@ geotab.addin.alertasFallas = function () {
     'Dirección': 'Falla de dirección', 'Telemática/GPS': 'Falla del equipo de telemática', 'General': 'Falla general',
     'Testigo del tablero': 'Testigo del tablero encendido'
   };
-  function frasesFalla(it) {
+  // Códigos nuevos de hoy del móvil (2026-12-03): los que sonarían (ALTA/MEDIA confirmados) cuyo primer registro activo
+  // en los 30 días leídos es de hoy (Bogotá, UTC-5). Los intermitentes siguen listados 24 h, así que entran también los
+  // que aparecieron hoy y ya se apagaron. Un código que ya había salido antes en los 30 días y volvió hoy no cuenta.
+  function codigosNuevosHoy(vehiculos) {
+    var d = new Date(Date.now() - 5 * 3600000);
+    d.setUTCHours(0, 0, 0, 0);
+    var dia = d.getTime() + 5 * 3600000, n = {};
+    vehiculos.forEach(function (v) {
+      v.items.forEach(function (it) {
+        if (NIVELES_ALARMA[it.criticidad] && !it.sinConfirmar && it.primerActivo >= dia) n[it.idVehiculo] = (n[it.idVehiculo] || 0) + 1;
+      });
+    });
+    return n;
+  }
+  function conteoHablado(n) {
+    if (!n) return [];
+    return [{ texto: n === 1 ? 'Es su primer código nuevo hoy.' : 'Lleva ' + n + ' códigos nuevos hoy.', clave: 'hoy|' + n }];
+  }
+
+  function frasesFalla(it, nuevosHoy) {
     var cat = FALLA_HABLADA[it.categoria] ? it.categoria : 'General', crit = it.criticidad === 'ALTA' ? 'alta' : 'media';
     return [{ texto: movilHablado(it.claveVehiculo) + ', código nuevo.', clave: claveMovil(it.claveVehiculo) + '|FALLA' },
-      { texto: FALLA_HABLADA[cat] + ', criticidad ' + crit + '.', clave: 'cat|' + cat + '|' + it.criticidad }];
+      { texto: FALLA_HABLADA[cat] + ', criticidad ' + crit + '.', clave: 'cat|' + cat + '|' + it.criticidad }]
+      .concat(conteoHablado(nuevosHoy[it.idVehiculo]));
   }
 
   function revisarAlarma(vehiculos) {
@@ -1235,7 +1291,8 @@ geotab.addin.alertasFallas = function () {
         var criticidadAlarma = anunciar.some(function (c) { return c.item.criticidad === 'ALTA'; }) ? 'ALTA' : 'MEDIA';
         reproducirAlarmaSonora(criticidadAlarma);
         // voz después de la sirena (~1,2 s); la repetición cada 5 min solo suena, no habla
-        hablar(frasesParaDecir(anunciar.map(function (c) { return frasesFalla(c.item); })), 1500);
+        var nuevosHoy = codigosNuevosHoy(vehiculos);
+        hablar(frasesParaDecir(anunciar.map(function (c) { return frasesFalla(c.item, nuevosHoy); })), 1500);
         mostrarBannerAlarma(anunciar.map(function (c) { return c.item; }));
         iniciarRepeticionAlarma(criticidadAlarma);
       }
@@ -2220,7 +2277,7 @@ geotab.addin.alertasFallas = function () {
   // y se captura con html2canvas a una imagen PNG nítida (scale:2) lista
   // para compartir por WhatsApp -- este es un add-in de ALERTAS, el objetivo
   // es algo que se pueda reenviar de inmediato, no un documento para abrir.
-  function capturarYDescargarImagen(contenidoHtml, nombreArchivo) {
+  function capturarYDescargarImagen(contenidoHtml, nombreArchivo, ancho) {
     return new Promise(function (resolve, reject) {
       if (typeof html2canvas === 'undefined') {
         reject(new Error('No se pudo generar la imagen: la librería html2canvas no cargó (revisa la conexión a internet).'));
@@ -2230,7 +2287,7 @@ geotab.addin.alertasFallas = function () {
       // Fuera de la vista (no display:none / visibility:hidden -- algunos
       // navegadores no renderizan del todo un elemento oculto así, y el mapa
       // necesita pintarse de verdad para que html2canvas lo capture bien).
-      aplicarEstilo(iframe, { position: 'fixed', left: '-9999px', top: '0', width: '480px', height: '1200px', border: 'none' });
+      aplicarEstilo(iframe, { position: 'fixed', left: '-9999px', top: '0', width: (ancho || 480) + 'px', height: '1200px', border: 'none' });
       document.body.appendChild(iframe);
 
       var yaResuelto = false;
@@ -2304,7 +2361,7 @@ geotab.addin.alertasFallas = function () {
   }
 
   // Normaliza una fila de fallas activas (de agruparPorVehiculo) al formato de
-  // "caso" que espera ensamblarYDescargarExpediente.
+  // "caso" que espera armarReporteDeFalla.
   function resolverCasoDesdeFila(it) {
     var claveEpisodio = it.idVehiculo + '|' + it.idDiagnostico + '|' + (it.idFailureMode || 'undefined');
     return {
@@ -2313,6 +2370,7 @@ geotab.addin.alertasFallas = function () {
       momento: it.fecha, idDiagnostico: it.idDiagnostico, idFailureMode: it.idFailureMode,
       nombreDiagnostico: it.nombreFalla,
       spn: it.spn, fmi: it.fmi, categoria: it.categoria, activo: it.activo !== false,
+      esTestigo: !!it.esTestigo, idControlador: it.idControlador, origenCriticidad: it.origenCriticidad,
       codigo: textoCodigo(it),
       descripcion: it.nombreFalla,
       criticidad: it.criticidad, sinConfirmar: !!it.sinConfirmar, estadoConf: it.estadoConf, horasSinReporte: it.horasSinReporte, kmDesde: it.kmDesde, motivo: it.motivo,
@@ -2506,268 +2564,527 @@ geotab.addin.alertasFallas = function () {
       });
   }
 
-  // --- Mini Expediente: tiempo relativo ("hace N min"/"hace N h") -----------
-  function tiempoRelativoTexto(momento, ahora) {
-    var diffMs = ahora - momento;
-    if (diffMs < 0) diffMs = 0;
-    var minutos = Math.floor(diffMs / 60000);
-    if (minutos < 1) return 'hace instantes';
-    if (minutos < 60) return 'hace ' + minutos + ' min';
-    return 'hace ' + Math.floor(minutos / 60) + ' h';
+  // --- Reporte de falla: datos que no vienen en la fila ------------------------
+  // v1.34: el expediente de UNA falla pasa al formato "REPORTE DE FALLA" (ver cambios/2026-12-02_reporte-de-falla.md).
+  // Nada se rellena: lo que no se pudo leer de Geotab sale como "Sin dato".
+  var COLOR_REPORTE = { ALTA: '#B91C1C', MEDIA: '#B45309', BAJA: '#64748B' };
+  var ANCHO_REPORTE_PX = 1560;               // ancho del iframe al capturar la imagen (tarjeta de ~1500 px)
+  var VENTANA_HISTORIAL_REPORTE_DIAS = 30;   // cuánto atrás se busca el inicio del episodio actual
+  var VENTANA_ACTIVACIONES_DIAS = 7;
+  var VENTANA_LECTURA_HORAS = 24;            // la lectura de odómetro/horas es la última dentro de este rango antes del inicio
+  var DEBOUNCE_REACTIVACION_MIN = 10;        // None -> Active en menos de esto = pulso, mismo episodio (igual que Mantenimiento)
+  var ID_DIAG_ODOMETRO = 'DiagnosticOdometerId';        // metros
+  var ID_DIAG_HORAS_MOTOR = 'DiagnosticEngineHoursId';  // segundos
+
+  function partesBogota(fecha, extra) {
+    var opciones = { timeZone: 'America/Bogota', hourCycle: 'h23', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' };
+    for (var k in extra) opciones[k] = extra[k];
+    var p = {};
+    new Intl.DateTimeFormat('es-CO', opciones).formatToParts(fecha).forEach(function (x) { p[x.type] = x.value; });
+    p.day = ('0' + p.day).slice(-2);   // es-CO ignora '2-digit' y devuelve "2/12"
+    p.month = ('0' + p.month).slice(-2);
+    return p;
   }
 
-  // --- Mini Expediente: piezas de HTML del layout nuevo (tarjeta angosta) ---
-  // Las dos píldoras reusan EXACTAMENTE los mismos colores/tamaños que
-  // crearPildoraCriticidad/crearPildoraEstadoActivo (arriba, usadas en vivo en
-  // la tabla del add-in) -- acá van como <span style="..."> inline porque este
-  // HTML se descarga y se abre fuera de la página del add-in, así que no hay
-  // DOM del add-in disponible para llamar a esas funciones directamente.
-  function construirPildorasHtml(criticidad, activo, sinConfirmar) {
-    var colorCrit = sinConfirmar ? '#94A3B8' : (COLOR_POR_CRITICIDAD[criticidad] || '#94A3B8');
-    var pildoraCrit = '<span style="display:inline-block;min-width:46px;text-align:center;padding:3px 10px;' +
-      'border-radius:999px;background:' + colorCrit + ';color:#FFFFFF;font-weight:700;font-size:11.5px;' +
-      'letter-spacing:.02em">CRITICIDAD ' + escapeHtml(criticidad) + (sinConfirmar ? ' · SIN CONFIRMAR' : '') + '</span>';
-    var bgActivo = activo ? '#DCFCE7' : '#F1F5F9';
-    var colorActivo = activo ? '#15803D' : '#64748B';
-    var pildoraActivo = '<span style="display:inline-block;padding:2px 10px;border-radius:999px;' +
-      'background:' + bgActivo + ';color:' + colorActivo + ';font-weight:700;font-size:11px">' +
-      (activo ? 'ACTIVO' : 'INACTIVO') + '</span>';
-    return pildoraCrit + pildoraActivo;
+  function fechaHoraSegundos(fecha) {   // 02/12 14:05:33
+    var p = partesBogota(fecha, { second: '2-digit' });
+    return p.day + '/' + p.month + ' ' + p.hour + ':' + p.minute + ':' + p.second;
   }
 
-  function construirCuandoHtml(momento, ahora) {
-    return '<div class="field-label">Cuándo</div>' +
-      '<div class="field-value">' + escapeHtml(formatearFechaHora(momento)) + '</div>' +
-      '<div class="field-sub">' + escapeHtml(tiempoRelativoTexto(momento, ahora)) + '</div>';
+  function fechaHoraCompleta(fecha) {   // 02/12/2026 14:05
+    var p = partesBogota(fecha, { year: 'numeric' });
+    return p.day + '/' + p.month + '/' + p.year + ' ' + p.hour + ':' + p.minute;
   }
 
-  function construirEmpresaHtml(ciudad, tipologia) {
-    return '<div class="field-label">Empresa</div>' +
-      '<div class="field-value">' + escapeHtml(ciudad) + '</div>' +
-      '<div class="field-sub">' + escapeHtml(tipologia) + '</div>';
+  function textoDuracion(ms) {
+    var s = Math.max(0, Math.floor(ms / 1000));
+    var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+    if (d) return d + ' d ' + h + ' h';
+    if (h) return h + ' h ' + m + ' min';
+    if (m) return m + ' min ' + (s % 60) + ' s';
+    return s + ' s';
   }
 
-  function construirConductorHtml(conductor, turno) {
-    return '<div class="field-label">Conductor</div>' +
-      '<div class="field-value">' + escapeHtml(conductor) + '</div>' +
-      '<div class="field-sub">Turno ' + escapeHtml(turno) + '</div>';
+  function textoNumero(v) {
+    return v.toLocaleString('es-CO', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   }
 
-  // Script inline que corre en el navegador de QUIEN ABRE el expediente (no en
-  // el add-in) -- inicializa el mapa Leaflet con los datos ya resueltos en
-  // #mapa-datos (JSON, solo números/arrays, sin necesidad de escapar). Si
-  // Leaflet no cargó (sin internet), deja un aviso en el div del mapa sin
-  // romper el resto de la tarjeta.
-  // CAMBIO (2026-10-01, pedido explícito del usuario): la descarga ahora es
-  // una IMAGEN (capturarYDescargarImagen), no el HTML -- el script de abajo
-  // corre dentro del iframe oculto donde se renderiza la tarjeta antes de
-  // capturarla, y por eso marca `window.__mapaListo = true` en TODA salida
-  // posible (con datos, sin datos, con error, tras cargar las teselas) --
-  // es la señal que espera el código del add-in antes de tomar la captura,
-  // para no fotografiar un mapa a medio cargar.
-  // CAMBIO (2026-10-02, bug real visto en campo): el mapa cargaba solo un
-  // recuadro chico de teselas en una esquina, con el resto del contenedor
-  // gris vacío y sin marcador/polígono visibles -- síntoma clásico de
-  // Leaflet midiendo el tamaño del contenedor #mapa ANTES de que el
-  // navegador terminara de calcular el layout del documento recién insertado
-  // en el iframe (el <script> corre inline, durante el parseo del HTML, no
-  // necesariamente después de que el motor de layout ya "asentó" el tamaño
-  // real del div). Fix: todo el init se corre un tick despues
-  // (setTimeout 0, deja que el navegador haga el layout primero) y se llama
-  // mapa.invalidateSize() tanto apenas se crea el mapa como justo antes de
-  // avisar que está listo -- invalidateSize() obliga a Leaflet a remedir el
-  // contenedor y recalcular las teselas visibles, re-centrando la vista
-  // después porque invalidateSize puede correr el encuadre.
-  var SCRIPT_INIT_MAPA = "(function () {\n" +
-    "  function avisoError() {\n" +
-    "    var el = document.getElementById('mapa');\n" +
-    "    if (el) el.innerHTML = '<div style=\"padding:28px 10px;text-align:center;font-size:12px;color:#64748b\">No se pudo cargar el mapa (sin conexión a internet).</div>';\n" +
-    "    window.__mapaListo = true;\n" +
-    "  }\n" +
-    "  setTimeout(function () {\n" +
-    "  try {\n" +
-    "    var datosEl = document.getElementById('mapa-datos');\n" +
-    "    var datos = datosEl ? JSON.parse(datosEl.textContent) : null;\n" +
-    "    if (!datos || datos.lat == null || datos.lon == null) { window.__mapaListo = true; return; }\n" +
-    "    if (typeof L === 'undefined') { avisoError(); return; }\n" +
-    "    var mapa = L.map('mapa', { zoomControl: false }).setView([datos.lat, datos.lon], datos.zoom || 15);\n" +
-    "    mapa.invalidateSize();\n" +
-    "    mapa.setView([datos.lat, datos.lon], datos.zoom || 15);\n" +
-    // CAMBIO (2026-10-01, 2 bugs reales en campo seguidos): primero el
-    // servidor gratuito de OpenStreetMap bloqueó las solicitudes ("Access
-    // blocked -- App is not following the tile usage policy"). Se cambió a
-    // CARTO (Voyager), pero CARTO también resultó requerir API key -- sin
-    // una, tapa el mapa con una marca de agua "API KEY REQUIRED" en vez de
-    // servir las teselas reales. Se cambia a las teselas de Esri
-    // (World_Street_Map, server.arcgisonline.com), que SÍ siguen siendo
-    // gratuitas sin API key para este volumen de uso y confirmaron traer
-    // 'Access-Control-Allow-Origin: *' (verificado en vivo con curl) --
-    // necesario para que html2canvas pueda leer los píxeles sin que el
-    // canvas quede "tainted". OJO: el esquema de URL de Esri es {z}/{y}/{x}
-    // (orden invertido respecto a OSM/CARTO, que usan {z}/{x}/{y}).
-    // crossOrigin: true -- hace que Leaflet pida las teselas con el atributo
-    // crossorigin="anonymous", requisito del navegador para que html2canvas
-    // (useCORS:true) pueda leer esos pixeles al capturar el iframe sin que
-    // el canvas quede "tainted" (bloqueado por seguridad).
-    "    var capaTiles = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {\n" +
-    "      maxZoom: 19, crossOrigin: true,\n" +
-    "      attribution: 'Tiles &copy; Esri'\n" +
-    "    }).addTo(mapa);\n" +
-    // CAMBIO (2026-10-02, pedido explícito): se quitó el contorno de la
-    // geocerca de localidad del mapa -- el usuario lo vio y decidió que no
-    // aporta. El marcador de la posición se queda.
-    "    L.circleMarker([datos.lat, datos.lon], {\n" +
-    "      radius: 8, color: '#1d4ed8', weight: 2, fillColor: '#3b82f6', fillOpacity: 0.9\n" +
-    "    }).addTo(mapa);\n" +
-    "    var yaListo = false;\n" +
-    "    function marcarListo() {\n" +
-    "      if (yaListo) return;\n" +
-    "      yaListo = true;\n" +
-    "      mapa.invalidateSize();\n" + // segunda remedición justo antes de capturar, por si el layout cambió entre la creación y ahora
-    "      window.__mapaListo = true;\n" +
-    "    }\n" +
-    "    capaTiles.on('load', marcarListo);\n" +
-    "    setTimeout(marcarListo, 5000);\n" + // respaldo si 'load' nunca dispara (ej. tesela parcial fallida)
-    "  } catch (e) { avisoError(); }\n" +
-    "  }, 0);\n" +
-    "})();";
+  // `regs` ordenados por fecha. Un episodio empieza en la transición hacia Active; si vuelve a Active a los pocos minutos
+  // de apagarse sigue siendo el mismo (pulsos). Los Active repetidos sin un None en medio son UN solo episodio.
+  function episodiosDeFalla(regs) {
+    var episodios = [], actual = null, activoAntes = false, finUltimo = null;
+    regs.forEach(function (r, i) {
+      var t = new Date(r.dateTime).getTime();
+      var activo = r.faultState === 'Active' && r.dismiss !== true;
+      if (activo && !activoAntes) {
+        var pulso = actual && finUltimo !== null && (t - finUltimo) <= DEBOUNCE_REACTIVACION_MIN * 60000;
+        if (!pulso) { actual = { inicio: new Date(t), truncado: i === 0 }; episodios.push(actual); }
+      } else if (!activo && activoAntes) {
+        finUltimo = t;
+      }
+      activoAntes = activo;
+    });
+    return episodios;
+  }
+
+  // { inicio, truncado, activaciones7 } del episodio actual de esa falla, o null si no se pudo leer.
+  function obtenerEpisodiosReporte(caso, ahora) {
+    var desde = new Date(ahora.getTime() - VENTANA_HISTORIAL_REPORTE_DIAS * 86400000);
+    return apiCall('Get', {
+      typeName: 'FaultData',
+      search: { deviceSearch: { id: caso.idVehiculo }, diagnosticSearch: { id: caso.idDiagnostico }, fromDate: desde.toISOString(), toDate: ahora.toISOString() }
+    }).then(function (registros) {
+      var regs = (registros || []).filter(function (r) { return idDeRef(r.failureMode) === caso.idFailureMode; })
+        .sort(function (a, b) { return new Date(a.dateTime) - new Date(b.dateTime); });
+      var episodios = episodiosDeFalla(regs);
+      if (!episodios.length) return null;
+      var actual = episodios[episodios.length - 1];
+      var limite7 = ahora.getTime() - VENTANA_ACTIVACIONES_DIAS * 86400000;
+      return {
+        inicio: actual.inicio,
+        // el primer registro de la ventana ya era Active y está pegado al borde: el inicio real puede ser anterior
+        truncado: actual.truncado && (actual.inicio - desde) < CONFIRMACION_HORAS * 3600000,
+        activaciones7: episodios.filter(function (e) { return e.inicio.getTime() >= limite7; }).length
+      };
+    }).catch(function (e) {
+      console.warn('Alertas (reporte de falla): no se pudo leer el historial de la falla: ' + ((e && e.message) || e));
+      return null;
+    });
+  }
+
+  // Última lectura de odómetro (m -> km) y horas de motor (s -> h) justo antes de `momento`; null si no hay.
+  function obtenerLecturasMotor(caso, momento) {
+    var desde = new Date(momento.getTime() - VENTANA_LECTURA_HORAS * 3600000);
+    function llamada(idDiag) {
+      return ['Get', { typeName: 'StatusData', search: { deviceSearch: { id: caso.idVehiculo }, diagnosticSearch: { id: idDiag }, fromDate: desde.toISOString(), toDate: momento.toISOString() } }];
+    }
+    function ultimo(lista) {
+      var m = null;
+      (lista || []).forEach(function (r) { if (r.data !== null && r.data !== undefined && (!m || new Date(r.dateTime) > new Date(m.dateTime))) m = r; });
+      return m ? m.data : null;
+    }
+    return apiMultiCall([llamada(ID_DIAG_ODOMETRO), llamada(ID_DIAG_HORAS_MOTOR)]).then(function (res) {
+      var m = ultimo(res[0]), s = ultimo(res[1]);
+      return { km: m === null ? null : m / 1000, horas: s === null ? null : s / 3600 };
+    }).catch(function (e) {
+      console.warn('Alertas (reporte de falla): no se pudo leer odómetro/horas: ' + ((e && e.message) || e));
+      return { km: null, horas: null };
+    });
+  }
+
+  var controladoresCache = {};
+  function obtenerNombreControlador(id) {
+    if (!id) return Promise.resolve(null);
+    if (!controladoresCache[id]) {
+      controladoresCache[id] = apiCall('Get', { typeName: 'Controller', search: { id: id } }).then(function (lista) {
+        var n = lista && lista[0] && lista[0].name;
+        return n ? (/^(\*|controller)/i.test(n) ? n : 'ECU ' + n) : null;   // "Engine #1" -> "ECU Engine #1"
+      }).catch(function () { return null; });
+    }
+    return controladoresCache[id];
+  }
+
+  function cajaHtml(etiqueta, valorHtml, resaltada) {
+    return '<div class="caja' + (resaltada ? ' res' : '') + '"><div class="et">' + etiqueta + '</div><div class="v">' + valorHtml + '</div></div>';
+  }
+
+  function valorOSinDato(texto) {
+    return texto === null ? '<span class="sin">Sin dato</span>' : escapeHtml(texto);
+  }
+
+  function valorConUnidad(numero, unidad) {
+    return numero === null ? valorOSinDato(null) : escapeHtml(textoNumero(numero)) + ' <span class="unidad">' + unidad + '</span>';
+  }
+
+  // Mapa del REPORTE DE FALLA (punto rojo + contorno azul de la geocerca de la localidad). Corre dentro del iframe del reporte
+  // (el del modal y el de la captura), no en el add-in.
+  // v1.34: sin Leaflet. Con la tarjeta ancha (1500 px) Leaflet + html2canvas dejó el mapa a medias (un recuadro chico de teselas
+  // y sin marcador ni contorno), el mismo problema que ya había obligado a quitar Leaflet del mapa del Expediente Consolidado
+  // (2026-10-10). Aquí también se calcula todo con una sola fórmula (Web Mercator): cada tesela es un <img> en posición
+  // absoluta, el contorno es un <svg> del tamaño del recuadro y el punto es un <div>; sin transform ni animaciones.
+  // Marca window.__mapaListo en toda salida posible (con datos, sin datos, con error) para que la captura espere.
+  function scriptMapaReporte() {
+    var TESELA = 256, MARGEN = 40, RADIO = 11;
+    var el = document.getElementById('mapa');
+    function listo() { window.__mapaListo = true; }
+    function aviso(texto) {
+      if (el) el.innerHTML = '<div style="padding:40px 10px;text-align:center;font-size:18px;color:#64748b">' + texto + '</div>';
+      listo();
+    }
+    try {
+      var datosEl = document.getElementById('mapa-datos');
+      var datos = datosEl ? JSON.parse(datosEl.textContent) : null;
+      if (!el || !datos || datos.lat == null || datos.lon == null) { listo(); return; }
+      var W = el.clientWidth || 1400, H = el.clientHeight || 430;
+      var contorno = (datos.poligono && datos.poligono.length > 2) ? datos.poligono : null;
+      var puntos = contorno ? contorno.concat([[datos.lat, datos.lon]]) : [[datos.lat, datos.lon]];
+
+      function mundoPx(lat, lon, z) {
+        var tam = TESELA * Math.pow(2, z);
+        var s = Math.sin(lat * Math.PI / 180);
+        return { x: (lon + 180) / 360 * tam, y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * tam };
+      }
+      function limites(z) {
+        var b = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+        puntos.forEach(function (p) {
+          var m = mundoPx(p[0], p[1], z);
+          b.minX = Math.min(b.minX, m.x); b.maxX = Math.max(b.maxX, m.x); b.minY = Math.min(b.minY, m.y); b.maxY = Math.max(b.maxY, m.y);
+        });
+        return b;
+      }
+
+      // Con contorno: el mayor zoom (hasta 16) en el que entra completo con margen. Sin contorno: zoom 15 centrado en el punto.
+      var z = datos.zoom || 15;
+      if (contorno) {
+        for (z = 16; z > 2; z--) {
+          var b0 = limites(z);
+          if ((b0.maxX - b0.minX) <= W - 2 * MARGEN && (b0.maxY - b0.minY) <= H - 2 * MARGEN) break;
+        }
+      }
+      var b = limites(z);
+      var ox = (b.minX + b.maxX) / 2 - W / 2, oy = (b.minY + b.maxY) / 2 - H / 2;   // esquina superior izquierda, en píxeles del mundo
+
+      el.style.position = 'relative';
+      el.style.overflow = 'hidden';
+      el.style.background = '#e2e8f0';
+
+      var n = Math.pow(2, z), pendientes = 0, errores = 0, total = 0, terminado = false;
+      function terminar() {
+        if (terminado) return;
+        terminado = true;
+        if (total && errores === total) {
+          var nota = document.createElement('div');
+          nota.textContent = 'Mapa base no disponible (sin conexión)';
+          nota.style.cssText = 'position:absolute;left:0;right:0;top:8px;text-align:center;font-size:16px;color:#64748b';
+          el.appendChild(nota);
+        }
+        listo();
+      }
+      function alTerminarTesela(fallo) {
+        if (fallo) errores++;
+        pendientes--;
+        if (pendientes <= 0) terminar();
+      }
+      for (var tx = Math.floor(ox / TESELA); tx <= Math.floor((ox + W) / TESELA); tx++) {
+        for (var ty = Math.floor(oy / TESELA); ty <= Math.floor((oy + H) / TESELA); ty++) {
+          if (ty < 0 || ty >= n) continue;
+          // +1 px: las teselas se superponen para que html2canvas no deje una línea clara entre ellas
+          var img = document.createElement('img');
+          img.crossOrigin = 'anonymous';
+          img.alt = '';
+          img.style.cssText = 'position:absolute;display:block;max-width:none;width:' + (TESELA + 1) + 'px;height:' + (TESELA + 1) + 'px;left:' +
+            Math.round(tx * TESELA - ox) + 'px;top:' + Math.round(ty * TESELA - oy) + 'px';
+          pendientes++; total++;
+          img.onload = function () { alTerminarTesela(false); };
+          img.onerror = function () { alTerminarTesela(true); };
+          img.src = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/' + z + '/' + ty + '/' + (((tx % n) + n) % n);
+          el.appendChild(img);
+        }
+      }
+
+      if (contorno) {
+        var NS = 'http://www.w3.org/2000/svg';
+        var svg = document.createElementNS(NS, 'svg');
+        svg.setAttribute('width', W);
+        svg.setAttribute('height', H);
+        svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+        svg.style.cssText = 'position:absolute;left:0;top:0;z-index:4';
+        var poli = document.createElementNS(NS, 'polygon');
+        poli.setAttribute('points', contorno.map(function (p) {
+          var m = mundoPx(p[0], p[1], z);
+          return (m.x - ox).toFixed(1) + ',' + (m.y - oy).toFixed(1);
+        }).join(' '));
+        poli.setAttribute('fill', 'none');
+        poli.setAttribute('stroke', '#1D4ED8');
+        poli.setAttribute('stroke-width', '4');
+        poli.setAttribute('stroke-linejoin', 'round');
+        svg.appendChild(poli);
+        el.appendChild(svg);
+      }
+
+      var mp = mundoPx(datos.lat, datos.lon, z);
+      var pin = document.createElement('div');
+      pin.style.cssText = 'position:absolute;box-sizing:border-box;border-radius:50%;border:3px solid #7F1D1D;background:#EF4444;z-index:5;width:' +
+        (RADIO * 2) + 'px;height:' + (RADIO * 2) + 'px;left:' + Math.round(mp.x - ox - RADIO) + 'px;top:' + Math.round(mp.y - oy - RADIO) + 'px';
+      el.appendChild(pin);
+
+      var atr = document.createElement('div');
+      atr.textContent = 'Tiles © Esri';
+      atr.style.cssText = 'position:absolute;right:0;bottom:0;z-index:6;background:rgba(255,255,255,.8);color:#475569;font-size:13px;padding:2px 8px;border-top-left-radius:6px';
+      el.appendChild(atr);
+
+      if (!pendientes) terminar();
+      setTimeout(terminar, 6000);   // tope: si alguna tesela no responde, igual se captura
+    } catch (e) { aviso('No se pudo cargar el mapa.'); }
+  }
+  var SCRIPT_INIT_MAPA = '(' + scriptMapaReporte.toString() + ')();';
 
   function construirDondeHtml(posicion, localidadInfo, diferenciaSegundos, ciudadConfigurada) {
     if (!posicion) {
-      return '<div class="field-label">Dónde</div>' +
-        '<div class="field-value sin-dato">Ubicación no disponible: no se encontró ningún registro GPS en ±' +
-        VENTANA_GPS_AMPLIADA_MIN + ' min alrededor del momento de la falla.</div>';
+      return '<div class="loc sin">Ubicación no disponible</div>' +
+        '<div class="sub">No se encontró ningún registro GPS en ±' + VENTANA_GPS_AMPLIADA_MIN + ' min alrededor del primer reporte.</div>';
     }
-    var localidadTexto = localidadInfo ? localidadInfo.localidad : 'Localidad no determinada';
-    var incluidaHtml = localidadInfo
-      ? '<div class="field-sub">Incluida en: ' + escapeHtml(localidadInfo.ciudad) + '</div>' : '';
-    // CAMBIO (2026-10-02, pedido explícito): distinguir en el texto "esta
-    // ciudad todavía no tiene geocercas de localidad configuradas en Geotab"
-    // (información accionable -- hay que configurarla) de "sí hay geocercas
-    // para esta ciudad pero este punto puntual no cayó en ninguna" (puede
-    // pasar en el borde de una zona, no implica que falte configuración).
+    var localidadTexto = !localidadInfo ? 'Localidad no determinada'
+      : (localidadInfo.origen === 'geocerca' ? localidadInfo.ciudad + '-' + localidadInfo.localidad : localidadInfo.localidad).toUpperCase();
+    var incluidaHtml = localidadInfo ? '<div class="sub">Incluida en: ' + escapeHtml(localidadInfo.ciudad) + '</div>' : '';
+    // distinguir "esta ciudad no tiene geocercas de localidad configuradas" (accionable) de "hay geocercas pero este punto no cayó en ninguna"
     var origenHtml = '';
     if (localidadInfo && localidadInfo.origen === 'geocoding') {
       origenHtml = ciudadConfigurada
-        ? '<div class="field-sub" style="font-style:italic">Ubicación aproximada (servicio externo) -- este punto no cayó dentro de ninguna geocerca de localidad existente.</div>'
-        : '<div class="field-sub" style="font-style:italic">Ubicación aproximada (servicio externo) -- esta ciudad todavía no tiene geocercas de localidad configuradas en Geotab.</div>';
+        ? '<div class="sub nota">Ubicación aproximada (servicio externo): este punto no cayó dentro de ninguna geocerca de localidad existente.</div>'
+        : '<div class="sub nota">Ubicación aproximada (servicio externo): esta ciudad todavía no tiene geocercas de localidad configuradas en Geotab.</div>';
     } else if (!localidadInfo && !ciudadConfigurada) {
-      origenHtml = '<div class="field-sub" style="font-style:italic">Esta ciudad todavía no tiene geocercas de localidad configuradas en Geotab.</div>';
+      origenHtml = '<div class="sub nota">Esta ciudad todavía no tiene geocercas de localidad configuradas en Geotab.</div>';
     }
-    // poligono de la geocerca ya NO se manda al mapa (se quitó el contorno
-    // rojo, pedido explícito 2026-10-02) -- solo se usa lat/lon del marcador.
-    var datosMapa = { lat: posicion.lat, lon: posicion.lon, zoom: 15 };
-    return '<div class="field-label">Dónde</div>' +
-      '<div class="field-value' + (localidadInfo ? '' : ' sin-dato') + '">' + escapeHtml(localidadTexto) + '</div>' +
-      incluidaHtml +
-      origenHtml +
-      '<div class="field-sub">' + posicion.lat + ', ' + posicion.lon + '</div>' +
-      '<div class="field-sub">GPS más cercano · ' + diferenciaSegundos + ' s de diferencia</div>' +
-      '<div class="field-sub">Posición registrada: ' + escapeHtml(formatearFechaHora(posicion.dateTime)) + '</div>' +
-      '<div class="field-sub"><a class="ext-link" href="' + escapeHtml(construirLinkGoogleMaps(posicion.lat, posicion.lon)) +
-      '" target="_blank" rel="noopener">Abrir en Google Maps</a></div>' +
-      '<div class="map-wrap"><div id="mapa" style="height:220px;border-radius:10px;overflow:hidden"></div></div>' +
+    // v1.34: vuelve el contorno de la geocerca (azul) y el punto en rojo, pedido del formato REPORTE DE FALLA
+    var datosMapa = { lat: posicion.lat, lon: posicion.lon, zoom: 15, poligono: localidadInfo ? localidadInfo.poligono : null };
+    return '<div class="loc' + (localidadInfo ? '' : ' sin') + '">' + escapeHtml(localidadTexto) + '</div>' +
+      incluidaHtml + origenHtml +
+      '<div class="sub">' + posicion.lat + ', ' + posicion.lon + ' · GPS más cercano a ' + diferenciaSegundos + ' s del primer reporte · ' +
+      '<a href="' + escapeHtml(construirLinkGoogleMaps(posicion.lat, posicion.lon)) + '" target="_blank" rel="noopener">Abrir en Google Maps</a></div>' +
+      '<div class="mapa" id="mapa"></div>' +
       '<script type="application/json" id="mapa-datos">' + JSON.stringify(datosMapa) + '</script>' +
       '<script>' + SCRIPT_INIT_MAPA + '</script>';
   }
 
-  function ensamblarExpediente(plantillaHtml, datos) {
+  function ensamblarReporte(plantillaHtml, datos) {
     var html = plantillaHtml;
-    html = reemplazarBloque(html, '{{MOVIL}}', escapeHtml(datos.movil));
-    html = reemplazarBloque(html, '{{PLACA}}', escapeHtml(datos.placa || '—'));
-    html = reemplazarBloque(html, '{{NOMBRE_FALLA}}', escapeHtml(datos.nombreFalla));
-    html = reemplazarBloque(html, '{{SPN}}', escapeHtml(datos.spn));
-    html = reemplazarBloque(html, '{{FMI}}', escapeHtml(datos.fmi));
-    html = reemplazarBloque(html, '{{CATEGORIA}}', escapeHtml(datos.categoria));
-    html = reemplazarBloque(html, '{{SIGNIFICADO_FMI}}', escapeHtml(datos.significadoFmi));
-    html = reemplazarBloque(html, '{{GENERADO}}', escapeHtml(datos.generadoTexto));
-    html = reemplazarBloque(html, '<div id="aviso-slot"></div>', datos.avisoSinDatosHtml || '');
-    html = reemplazarBloque(html, '<div class="pildoras" id="pildoras-slot"></div>', '<div class="pildoras">' + datos.pildorasHtml + '</div>');
-    html = reemplazarBloque(html, '<div class="campo" id="cuando-slot"></div>', '<div class="campo">' + datos.cuandoHtml + '</div>');
-    html = reemplazarBloque(html, '<div class="campo" id="empresa-slot"></div>', '<div class="campo">' + datos.empresaHtml + '</div>');
-    html = reemplazarBloque(html, '<div class="campo" id="donde-slot"></div>', '<div class="campo">' + datos.dondeHtml + '</div>');
-    html = reemplazarBloque(html, '<div class="campo" id="conductor-slot"></div>', '<div class="campo">' + datos.conductorHtml + '</div>');
+    Object.keys(datos).forEach(function (k) { html = reemplazarBloque(html, '{{' + k + '}}', datos[k]); });
     return html;
   }
 
-  // Recibe un "caso" ya normalizado (resolverCasoDesdeFila), resuelve GPS +
-  // localidad (geocerca), arma el HTML de la tarjeta y dispara la descarga
-  // como IMAGEN (ver capturarYDescargarImagen).
-  function ensamblarYDescargarExpediente(caso) {
+  // Recibe un "caso" ya normalizado (resolverCasoDesdeFila), resuelve episodio, GPS, localidad, odómetro y horas, y devuelve
+  // { html, nombreArchivo } del REPORTE DE FALLA (se ve en un modal y de ahí se descarga como imagen).
+  function armarReporteDeFalla(caso) {
     var partesVeh = codigoYPlacaDeNombre(caso.nombreVehiculo);
     var resultadoConductor = buscarConductor(caso.placa || partesVeh.placa, partesVeh.codigo, caso.momento);
     var turno = clasificarTurno(caso.momento.getHours());
-    var ahoraGeneracion = new Date();
+    var ahora = new Date();
 
     return Promise.all([
-      resolverPosicionGps(caso.idVehiculo, caso.momento),
-      obtenerZonasLocalidad()
+      obtenerEpisodiosReporte(caso, ahora),
+      obtenerZonasLocalidad(),
+      obtenerNombreControlador(caso.idControlador)
     ]).then(function (r) {
-      var posicion = r[0], zonasLocalidad = r[1];
+      var episodio = r[0], zonasLocalidad = r[1], controlador = r[2];
+      // sin historial legible el "primer reporte" se aproxima con el último registro (y INICIO sale "Sin dato")
+      var referencia = episodio ? episodio.inicio : caso.momento;
+      return Promise.all([resolverPosicionGps(caso.idVehiculo, referencia).catch(function () { return null; }), obtenerLecturasMotor(caso, referencia)]).then(function (r2) {
+        var posicion = r2[0], lecturas = r2[1];
+        var localidadZona = posicion ? resolverLocalidad(posicion.lon, posicion.lat, zonasLocalidad.zonas) : null;
+        var diferenciaSegundos = posicion ? Math.round(Math.abs(posicion.dateTime - referencia) / 1000) : null;
+        var ciudadConfigurada = zonasLocalidad.ciudades.indexOf(quitarAcentos(caso.ciudad || '').trim().toUpperCase()) !== -1;
+        // sin geocerca que contenga el punto: geocodificación inversa externa antes de rendirse con "no determinada"
+        var pLocalidad = (!localidadZona && posicion) ? resolverLocalidadPorGeocoding(posicion.lat, posicion.lon) : Promise.resolve(localidadZona);
 
-      var localidadZona = posicion ? resolverLocalidad(posicion.lon, posicion.lat, zonasLocalidad.zonas) : null;
-      var diferenciaSegundos = posicion ? Math.round(Math.abs(posicion.dateTime - caso.momento) / 1000) : null;
-
-      // CAMBIO (2026-10-02, pedido explícito): distinguir "la ciudad SÍ tiene
-      // geocercas configuradas pero este punto no cayó en ninguna" de "esta
-      // ciudad todavía no tiene NINGUNA geocerca de localidad" -- lo segundo
-      // es información accionable (hay que configurarla en Geotab), no es lo
-      // mismo que un punto suelto fuera de cobertura.
-      var ciudadNormalizada = quitarAcentos(caso.ciudad || '').trim().toUpperCase();
-      var ciudadConfigurada = zonasLocalidad.ciudades.indexOf(ciudadNormalizada) !== -1;
-
-      // Respaldo (pedido explícito 2026-10-02): si no hay geocerca que
-      // contenga el punto, se intenta geocodificación inversa externa antes
-      // de rendirse con "Localidad no determinada" -- aplica tanto si la
-      // ciudad simplemente no tiene geocercas como si las tiene pero esta
-      // posición puntual no cayó en ninguna.
-      var pLocalidad = (!localidadZona && posicion)
-        ? resolverLocalidadPorGeocoding(posicion.lat, posicion.lon)
-        : Promise.resolve(localidadZona);
-
-      return pLocalidad.then(function (localidadInfo) {
-        var avisoConfirmacionHtml = caso.sinConfirmar
-          ? '<div class="aviso-sin-datos">⚠ ' + escapeHtml(textoSinConfirmar(caso)) + '</div>' : '';
-        var avisoSinDatosHtml = avisoConfirmacionHtml + (caso.encontrada ? '' :
-          '<div class="aviso-sin-datos">⚠ No se encontró ninguna falla real para este vehículo en la ventana consultada -- este expediente documenta únicamente la ubicación disponible alrededor de la fecha/hora ingresada manualmente.</div>');
-
-        var datos = {
-          movil: partesVeh.codigo || caso.nombreVehiculo, placa: caso.placa || partesVeh.placa,
-          nombreFalla: caso.descripcion, spn: caso.spn, fmi: caso.fmi, categoria: caso.categoria,
-          significadoFmi: significadoFmi(caso.fmi),
-          generadoTexto: formatearFechaHora(ahoraGeneracion),
-          avisoSinDatosHtml: avisoSinDatosHtml,
-          pildorasHtml: construirPildorasHtml(caso.criticidad, caso.activo !== false, caso.sinConfirmar),
-          cuandoHtml: construirCuandoHtml(caso.momento, ahoraGeneracion),
-          empresaHtml: construirEmpresaHtml(caso.ciudad, caso.tipologia),
-          dondeHtml: construirDondeHtml(posicion, localidadInfo, diferenciaSegundos, ciudadConfigurada),
-          conductorHtml: construirConductorHtml(textoConductorConGrupo(resultadoConductor), turno)
-        };
-
-        var htmlFinal = ensamblarExpediente(PLANTILLA_EXPEDIENTE_EMBEBIDA, datos);
-        var nombreArchivo = 'mini_expediente_' + slug(caso.nombreVehiculo) + '_' + aFechaInputValue(new Date()).slice(0, 10) + '.png';
-        return capturarYDescargarImagen(htmlFinal, nombreArchivo);
+        return pLocalidad.then(function (localidadInfo) {
+          var color = caso.sinConfirmar ? COLOR_REPORTE.BAJA : (COLOR_REPORTE[caso.criticidad] || COLOR_REPORTE.BAJA);
+          var antes = episodio && episodio.truncado;
+          var codigo = caso.esTestigo ? 'Testigo del tablero' : 'SPN ' + caso.spn + ' / FMI ' + caso.fmi;
+          var datos = {
+            COLOR: color,
+            ESTADO: caso.activo !== false ? '● ACTIVO' : 'INACTIVO',
+            MOVIL: escapeHtml(partesVeh.codigo || caso.nombreVehiculo),
+            PLACA: escapeHtml(caso.placa || partesVeh.placa || ''),
+            NOMBRE_FALLA: escapeHtml(caso.descripcion),
+            CRITICIDAD: escapeHtml('CRITICIDAD ' + caso.criticidad + (caso.sinConfirmar ? ' · SIN CONFIRMAR' : '')),
+            ORIGEN: caso.origenCriticidad ? '<span class="origen">' + escapeHtml(caso.origenCriticidad) + '</span>' : '',
+            EMPRESA: escapeHtml(caso.ciudad),
+            MARCA: escapeHtml(caso.marca),
+            TIPOLOGIA: escapeHtml(caso.tipologia),
+            CODIGO: escapeHtml(codigo + (controlador ? ' · ' + controlador : '')),
+            CAJAS_TIEMPO:
+              cajaHtml('ACTIVA HACE', valorOSinDato(episodio ? (antes ? 'Más de ' : '') + textoDuracion(ahora - episodio.inicio) : null), true) +
+              cajaHtml('INICIO', valorOSinDato(episodio ? (antes ? 'Antes de ' : '') + fechaHoraSegundos(episodio.inicio) : null)) +
+              cajaHtml('ÚLTIMO REGISTRO', escapeHtml(fechaHoraSegundos(caso.momento))),
+            CAJAS_MOTOR:
+              cajaHtml('KILOMETRAJE', valorConUnidad(lecturas.km, 'km'), true) +
+              cajaHtml('HORAS DE MOTOR', valorConUnidad(lecturas.horas, 'h')),
+            SISTEMA: escapeHtml(caso.categoria),
+            SIGNIFICADO: escapeHtml(significadoFmi(caso.fmi)),
+            AVISO: caso.sinConfirmar ? '<div class="aviso"><b>Inicio del estado sin confirmar.</b> ' + escapeHtml(textoSinConfirmar(caso)) + '</div>' : '',
+            ACTIVACIONES: valorOSinDato(episodio ? String(episodio.activaciones7) : null),
+            DONDE: construirDondeHtml(posicion, localidadInfo, diferenciaSegundos, ciudadConfigurada),
+            CONDUCTOR: escapeHtml(textoConductorConGrupo(resultadoConductor) + ' · Turno ' + turno),
+            GENERADO: escapeHtml(fechaHoraCompleta(ahora))
+          };
+          return {
+            html: ensamblarReporte(PLANTILLA_REPORTE_FALLA, datos),
+            nombreArchivo: 'reporte_falla_' + slug(caso.nombreVehiculo) + '_' + aFechaInputValue(ahora).slice(0, 10) + '.png'
+          };
+        });
       });
     });
   }
 
-  // Disparado desde el link "📋 Generar expediente" de una fila ya visible en
-  // pantalla -- la fila YA ES la selección completa (vehículo+diagnóstico+
-  // failureMode+fecha), no hace falta picker.
+  // Ventana sobre el add-in con el reporte (mismo HTML que se descarga, en un iframe) + "Descargar imagen" y "Cerrar" (Esc).
+  function mostrarReporteFalla(reporte) {
+    var velo = crear('div', {
+      position: 'fixed', top: '0', left: '0', right: '0', bottom: '0', zIndex: '100000', background: 'rgba(8,15,35,0.74)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2vh 1.5vw', fontFamily: T.font
+    });
+    var panel = crear('div', {
+      display: 'flex', flexDirection: 'column', width: '100%', maxWidth: '1620px', height: '100%', overflow: 'hidden',
+      background: D.panel, border: '1px solid ' + D.borderStrong, borderRadius: T.radius.md, boxShadow: '0 20px 60px rgba(0,0,0,0.5)'
+    });
+    var barra = crear('div', {
+      display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', padding: '10px 16px', borderBottom: '1px solid ' + D.border
+    });
+    barra.appendChild(crear('div', { color: D.text, fontWeight: '700', fontSize: '0.9rem' }, 'Reporte de falla'));
+    var botones = crear('div', { display: 'flex', gap: '8px' });
+
+    function crearBotonModal(texto, principal) {
+      var b = crear('button', {
+        padding: '8px 16px', cursor: 'pointer', fontWeight: '700', fontSize: '0.82rem', fontFamily: T.font, borderRadius: '8px',
+        background: principal ? 'linear-gradient(180deg, #19E39A 0%, #00B873 100%)' : 'transparent',
+        color: principal ? '#04281C' : D.text, border: '1px solid ' + (principal ? 'rgba(94,234,176,0.6)' : D.borderStrong)
+      }, texto);
+      b.type = 'button';
+      return b;
+    }
+    var botonDescargar = crearBotonModal('Descargar imagen', true);
+    var botonCerrar = crearBotonModal('Cerrar', false);
+    botones.appendChild(botonDescargar);
+    botones.appendChild(botonCerrar);
+    barra.appendChild(botones);
+
+    var visor = crear('iframe', { flex: '1 1 auto', width: '100%', border: 'none', background: '#EAF3FB' });
+    visor.srcdoc = reporte.html;
+    panel.appendChild(barra);
+    panel.appendChild(visor);
+    velo.appendChild(panel);
+
+    function alTeclear(e) { if (e.key === 'Escape') cerrar(); }
+    function cerrar() {
+      document.removeEventListener('keydown', alTeclear);
+      if (velo.parentNode) velo.parentNode.removeChild(velo);
+    }
+    document.addEventListener('keydown', alTeclear);
+    // con el foco dentro del iframe el Esc no llega al documento del add-in
+    visor.addEventListener('load', function () {
+      try { visor.contentWindow.addEventListener('keydown', alTeclear); } catch (e) { /* sin acceso al iframe: queda el botón Cerrar */ }
+    });
+    botonCerrar.addEventListener('click', cerrar);
+    velo.addEventListener('click', function (e) { if (e.target === velo) cerrar(); });
+
+    botonDescargar.addEventListener('click', function () {
+      if (expedienteEnCurso) return;
+      expedienteEnCurso = true;
+      var restaurar = marcarOcupado(botonDescargar);
+      capturarYDescargarImagen(reporte.html, reporte.nombreArchivo, ANCHO_REPORTE_PX).catch(function (err) {
+        console.error('Alertas (reporte de falla):', err);
+        alert('No se pudo generar la imagen: ' + ((err && err.message) || err));
+      }).then(function () {
+        expedienteEnCurso = false;
+        restaurar();
+      });
+    });
+    document.body.appendChild(velo);
+    botonCerrar.focus();
+  }
+
+  // Disparado desde el link "Generar expediente" de una fila ya visible en pantalla -- la fila YA ES la selección completa
+  // (vehículo+diagnóstico+failureMode+fecha), no hace falta picker.
   function generarExpedienteDesdeFila(it, enlace) {
     if (expedienteEnCurso) return;
     expedienteEnCurso = true;
     var restaurar = marcarOcupado(enlace);
-    ensamblarYDescargarExpediente(resolverCasoDesdeFila(it)).catch(function (err) {
-      console.error('Alertas (expediente):', err);
-      alert('No se pudo generar el expediente: ' + ((err && err.message) || err));
+    armarReporteDeFalla(resolverCasoDesdeFila(it)).then(mostrarReporteFalla).catch(function (err) {
+      console.error('Alertas (reporte de falla):', err);
+      alert('No se pudo generar el reporte de falla: ' + ((err && err.message) || err));
     }).then(function () {
       expedienteEnCurso = false;
       restaurar();
     });
   }
 
-  var PLANTILLA_EXPEDIENTE_EMBEBIDA = "<!doctype html>\n<html lang=\"es\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Mini Expediente \u2014 Caso de Falla</title>\n<!-- Leaflet (mapa OpenStreetMap embebido, MIT license) -- este HTML se descarga y se\n     abre fuera del sandbox del add-in de Geotab, as\u00ed que puede cargar librer\u00edas\n     externas por CDN sin problema de CSP (mismo precedente que SheetJS en\n     alertasFallas.html). Si no hay internet cuando se abre el expediente, el script\n     inline de abajo detecta que \"L\" no existe y muestra un aviso en vez de romper\n     el resto de la tarjeta. -->\n<link rel=\"stylesheet\" href=\"https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css\">\n<script src=\"https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js\"></script>\n<style>\n:root{--ink:#0b2454;--accent:#0891b2;--corp:#2563eb;--muted:#64748b;--border:#e2e8f0;--bg:#f1f5f9;--card:#ffffff;\n      --alta:#dc2626;--media:#f59e0b;--baja:#94a3b8;--good:#16a34a}\n*{box-sizing:border-box}\nbody{margin:0;padding:24px 12px;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:var(--bg);color:#1e293b;font-size:14px;display:flex;justify-content:center}\n.card{width:100%;max-width:480px;background:var(--card);border-radius:16px;padding:22px 20px 18px;box-shadow:0 1px 2px rgba(15,23,42,.05),0 8px 24px rgba(15,23,42,.06)}\n.eyebrow{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);font-weight:750}\n.subtitulo{font-size:13px;font-weight:650;color:var(--ink);margin-top:2px}\n.pildoras{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}\n.titulo-movil{font-size:22px;font-weight:800;color:var(--ink);letter-spacing:-.01em;margin:2px 0}\n.titulo-movil .placa{font-size:14px;font-weight:650;color:var(--muted);margin-left:8px}\n.nombre-falla{font-size:15px;font-weight:700;color:#1e293b;line-height:1.3;margin:2px 0 6px}\n.codigo-linea{font-family:'Courier New',monospace;font-size:12.5px;font-weight:750;color:var(--accent);margin-bottom:12px}\n.caja-fmi{background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;border-radius:10px;padding:10px 12px;font-size:12.5px;line-height:1.45;margin-bottom:18px}\n.campo{margin-bottom:14px}\n.field-label{font-size:10.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:750;margin-bottom:3px}\n.field-value{font-size:14px;font-weight:700;color:#1e293b}\n.field-value.sin-dato{font-weight:600;font-style:italic;color:var(--muted)}\n.field-sub{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.4}\n.map-wrap{margin-top:10px}\na.ext-link{color:var(--accent);text-decoration:none;font-weight:650}\na.ext-link:hover{text-decoration:underline}\n.aviso-sin-datos{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:10px;padding:10px 14px;margin-bottom:16px;font-size:12.5px;font-weight:650;line-height:1.4}\n.sin-dato{color:var(--muted);font-style:italic}\nfooter{text-align:center;color:var(--muted);font-size:10.5px;padding:16px 2px 2px;border-top:1px solid var(--border);margin-top:20px}\n@media print{ body{background:#fff;padding:0} .card{box-shadow:none;max-width:none} }\n</style>\n</head>\n<body>\n\n<div class=\"card\">\n\n  <header>\n    <div class=\"eyebrow\">Telemetry &amp; Fleet Intelligence</div>\n    <div class=\"subtitulo\">Mini expediente de falla</div>\n  </header>\n\n  <div id=\"aviso-slot\"></div>\n\n  <div class=\"pildoras\" id=\"pildoras-slot\"></div>\n\n  <h1 class=\"titulo-movil\">M\u00d3VIL {{MOVIL}} <span class=\"placa\">{{PLACA}}</span></h1>\n  <div class=\"nombre-falla\">{{NOMBRE_FALLA}}</div>\n  <div class=\"codigo-linea\">SPN {{SPN}} / FMI {{FMI}} \u00b7 {{CATEGORIA}}</div>\n\n  <div class=\"caja-fmi\">{{SIGNIFICADO_FMI}}</div>\n\n  <div class=\"campo\" id=\"cuando-slot\"></div>\n  <div class=\"campo\" id=\"empresa-slot\"></div>\n  <div class=\"campo\" id=\"donde-slot\"></div>\n  <div class=\"campo\" id=\"conductor-slot\"></div>\n\n  <footer>Generado {{GENERADO}}</footer>\n\n</div>\n\n</body>\n</html>\n";
+  var PLANTILLA_REPORTE_FALLA = [
+    "<!doctype html>",
+    "<html lang=\"es\">",
+    "<head>",
+    "<meta charset=\"utf-8\">",
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+    "<title>Reporte de falla</title>",
+    "<style>",
+    "*{box-sizing:border-box}",
+    "body{margin:0;font-family:\"Segoe UI\",-apple-system,Roboto,Arial,sans-serif;color:#0f172a;font-size:20px;background:#eaf3fb}",
+    ".fondo{padding:28px;background:linear-gradient(160deg,#dcf0fd 0%,#eef6fc 52%,#f5f9fd 100%)}",
+    ".tarjeta{max-width:1504px;margin:0 auto}",
+    ".cab{background:#fff;border-left:14px solid {{COLOR}};border-radius:18px;padding:26px 34px 28px;box-shadow:0 2px 10px rgba(15,23,42,.08)}",
+    ".sup{display:flex;justify-content:space-between;align-items:center}",
+    ".eyebrow{font-size:18px;letter-spacing:.2em;font-weight:800;color:#64748b}",
+    ".estado{background:#0f172a;color:#fff;border-radius:999px;padding:8px 22px;font-size:18px;font-weight:800;letter-spacing:.06em}",
+    ".movil{font-size:60px;font-weight:900;margin:12px 0 6px;letter-spacing:-.01em}",
+    ".placa{font-size:34px;font-weight:700;color:#64748b;margin-left:18px}",
+    ".falla{font-size:28px;font-weight:800;line-height:1.3;margin-bottom:16px}",
+    ".crit{display:flex;align-items:center;gap:18px;margin-bottom:22px}",
+    ".pildora{background:{{COLOR}};color:#fff;border-radius:999px;padding:8px 24px;font-size:20px;font-weight:800;letter-spacing:.04em}",
+    ".origen{font-size:20px;color:#475569;font-weight:600}",
+    ".campos{display:flex;gap:40px;border-top:2px solid #e2e8f0;padding-top:18px}",
+    ".campos > div{flex:1;min-width:0}",
+    ".et{font-size:15px;letter-spacing:.16em;font-weight:800;color:#64748b;margin-bottom:6px}",
+    ".val{font-size:24px;font-weight:700}",
+    ".panel{background:#fff;border-radius:18px;padding:22px 34px;margin-top:18px;box-shadow:0 2px 10px rgba(15,23,42,.06)}",
+    ".codigo{font-size:34px;font-weight:800;color:{{COLOR}}}",
+    ".cajas{display:flex;gap:18px;margin-top:18px}",
+    ".caja{flex:1;min-width:0;background:#fff;border:2px solid #e2e8f0;border-radius:16px;padding:18px 26px}",
+    ".caja.res{border-color:{{COLOR}}}",
+    ".caja .v{font-size:40px;font-weight:800}",
+    ".caja.res .v{color:{{COLOR}}}",
+    ".unidad{font-size:26px;font-weight:700;color:#64748b}",
+    ".sin{color:#94a3b8;font-style:italic;font-weight:600}",
+    ".sistema{font-size:26px;margin-bottom:6px}",
+    ".expl{font-size:22px;color:#334155;line-height:1.45}",
+    ".aviso{background:#fffbeb;border:2px solid #fcd34d;color:#92400e;border-radius:12px;padding:14px 20px;font-size:20px;font-weight:600;line-height:1.45;margin-top:16px}",
+    ".act{font-size:24px;margin-top:16px}",
+    ".loc{font-size:44px;font-weight:900;letter-spacing:-.01em;margin-top:2px}",
+    ".sub{font-size:20px;color:#64748b;margin-top:6px;line-height:1.4}",
+    ".nota{font-style:italic}",
+    "a{color:#0891b2;font-weight:700;text-decoration:none}",
+    ".mapa{height:430px;border-radius:14px;overflow:hidden;border:2px solid #e2e8f0;margin-top:18px}",
+    ".discreto{font-size:16px;color:#94a3b8;margin-top:18px;text-align:center}",
+    ".pie{text-align:center;color:#64748b;font-size:17px;margin-top:8px}",
+    "</style>",
+    "</head>",
+    "<body>",
+    "<div class=\"fondo\"><div class=\"tarjeta\">",
+    "",
+    "  <div class=\"cab\">",
+    "    <div class=\"sup\"><div class=\"eyebrow\">REPORTE DE FALLA</div><div class=\"estado\">{{ESTADO}}</div></div>",
+    "    <div class=\"movil\">MÓVIL {{MOVIL}}<span class=\"placa\">{{PLACA}}</span></div>",
+    "    <div class=\"falla\">{{NOMBRE_FALLA}}</div>",
+    "    <div class=\"crit\"><span class=\"pildora\">{{CRITICIDAD}}</span>{{ORIGEN}}</div>",
+    "    <div class=\"campos\">",
+    "      <div><div class=\"et\">EMPRESA</div><div class=\"val\">{{EMPRESA}}</div></div>",
+    "      <div><div class=\"et\">MARCA Y MODELO</div><div class=\"val\">{{MARCA}}</div></div>",
+    "      <div><div class=\"et\">TIPOLOGÍA</div><div class=\"val\">{{TIPOLOGIA}}</div></div>",
+    "    </div>",
+    "  </div>",
+    "",
+    "  <div class=\"panel\"><div class=\"et\">CÓDIGO DE FALLA</div><div class=\"codigo\">{{CODIGO}}</div></div>",
+    "",
+    "  <div class=\"cajas\">{{CAJAS_TIEMPO}}</div>",
+    "  <div class=\"cajas\">{{CAJAS_MOTOR}}</div>",
+    "",
+    "  <div class=\"panel\">",
+    "    <div class=\"sistema\">Sistema: <b>{{SISTEMA}}</b></div>",
+    "    <div class=\"expl\">{{SIGNIFICADO}}</div>",
+    "    {{AVISO}}",
+    "    <div class=\"act\">Activaciones en los últimos 7 días: <b>{{ACTIVACIONES}}</b></div>",
+    "  </div>",
+    "",
+    "  <div class=\"panel\">",
+    "    <div class=\"et\">DÓNDE SE REGISTRÓ EL PRIMER REPORTE</div>",
+    "    {{DONDE}}",
+    "  </div>",
+    "",
+    "  <div class=\"discreto\">Conductor: {{CONDUCTOR}}</div>",
+    "  <div class=\"pie\">Reporte generado el {{GENERADO}} · Hora de Bogotá</div>",
+    "",
+    "</div></div>",
+    "</body>",
+    "</html>"
+  ].join('\n');
 
   // ===========================================================================
   // Expediente Consolidado: TODAS las fallas activas de UN veh\u00edculo en una sola

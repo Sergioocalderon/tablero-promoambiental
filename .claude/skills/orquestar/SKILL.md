@@ -16,6 +16,13 @@ en un archivo que ya conoces: hazlo tú directo y no lances agentes.
 | `programador` | sonnet | Implementar el cambio ya decidido | Sí (código del repo) |
 | `revisor-addin` | sonnet | Revisar add-in/extensión antes de entregar | No |
 
+## Regla del líder
+
+Cuando orquestas, tú eres el líder: planeas, repartes y revisas. **No escribes código del repo**: el código lo escribe
+`programador` y la exploración amplia la hace `lector-proyecto`. Solo escribes código tú si `programador` se atasca:
+dos vueltas sin pasar la revisión, o un error que no sabe resolver. En ese caso dile al usuario que lo tomaste tú y por qué.
+Esta regla vale solo cuando orquestas. Un ajuste de pocas líneas sin orquestar lo sigues haciendo tú directo.
+
 ## Flujo
 
 ### 1. Entender y decidir
@@ -50,7 +57,7 @@ Si es add-in/extensión: subir versión X -> Y y changelog <slug>.
 ### 5. Revisar
 - Si tocó un add-in (`_build_*`) o la extensión: lanza `revisor-addin` con la carpeta (y el zip si existe).
 - Si responde `FALTA`: devuelve al `programador` solo los puntos ✘. Máximo 2 vueltas; si sigue fallando,
-  arréglalo tú o explícale al usuario qué queda.
+  está atascado: arréglalo tú (ver "Regla del líder") o explícale al usuario qué queda.
 - Revisa tú el diff (`git diff --stat` y lo esencial): los agentes reportan, tú verificas.
 
 ### 6. Lo que hace SOLO el agente principal (nunca un subagente)

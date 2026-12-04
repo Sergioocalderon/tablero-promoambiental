@@ -70,6 +70,8 @@ geotab.addin.seguimientoVelocidad = function () {
   var ID_DIAG_VELOCIDAD = 'DiagnosticEngineRoadSpeedId';   // "Velocidad del motor en carretera" (km/h), la de la regla de 50 km/h
   var NOMBRE_GRUPO_RAIZ = '*Promoambiental';   // la base de Geotab se comparte con otras cuentas: se acota por este grupo
   var LIMITE_PAGINA_STATUSDATA = 50000;
+  var ID_REGLA_VELOCIDAD = 'aY_X-HaqiSEmrNe8vpPlFFA';   // V_VELOCIDAD MAYOR A 50 KM/H: sus eventos de hoy dan el "lleva N excesos hoy"
+  var excesos = {}, diaExcesos = null;  // eventos de la regla de hoy por id; la 1.ª carga trae desde medianoche, luego solo 15 min
   var TIMEOUT_LLAMADA_MS = 60000;
 
   var NOMBRE_CIUDAD = {
@@ -157,6 +159,35 @@ geotab.addin.seguimientoVelocidad = function () {
     });
   }
 
+  // Medianoche de Bogotá (UTC-5, sin horario de verano) del instante dado
+  function medianocheBogota(ms) { var d = new Date(ms - 5 * 3600000); d.setUTCHours(0, 0, 0, 0); return d.getTime() + 5 * 3600000; }
+
+  // Eventos de la regla de hoy. Si falla, el tablero sigue y la voz solo omite el conteo (excesosHoy da null).
+  function cargarExcesos(ahora) {
+    var dia = medianocheBogota(ahora), primera = diaExcesos !== dia;
+    return apiCall('Get', { typeName: 'ExceptionEvent', search: { ruleSearch: { id: ID_REGLA_VELOCIDAD },
+      fromDate: new Date(primera ? dia : ahora - 15 * 60000).toISOString(), toDate: new Date(ahora).toISOString() } })
+      .then(function (evs) {
+        if (primera) { excesos = {}; diaExcesos = dia; }
+        (evs || []).forEach(function (e) {
+          var desde = Date.parse(e.activeFrom);
+          if (desde >= dia) excesos[e.id] = { device: idDe(e.device), desde: desde, hasta: Date.parse(e.activeTo) };
+        });
+      }, function () { diaExcesos = null; });
+  }
+
+  // Excesos de hoy del vehículo contando el que está en curso: los eventos que tocan la racha actual (o terminan
+  // menos de 1 min antes) son ese mismo exceso, así no se cuenta doble esté o no registrado ya en Geotab.
+  function excesosHoy(idVehiculo, desdeRacha) {
+    if (diaExcesos === null) return null;
+    var n = 1;
+    Object.keys(excesos).forEach(function (k) {
+      var e = excesos[k];
+      if (e.device === idVehiculo && e.hasta < desdeRacha - 60000) n++;
+    });
+    return n;
+  }
+
   // --- Velocidad: últimos VENTANA_MIN minutos de toda la flota + estado de comunicación ---
   function cargarVelocidades() {
     var ahora = Date.now();
@@ -166,7 +197,8 @@ geotab.addin.seguimientoVelocidad = function () {
         search: { diagnosticSearch: { id: ID_DIAG_VELOCIDAD }, fromDate: new Date(ahora - VENTANA_MIN * 60000).toISOString(), toDate: new Date(ahora).toISOString() },
         resultsLimit: LIMITE_PAGINA_STATUSDATA
       }),
-      apiCall('Get', { typeName: 'DeviceStatusInfo' })
+      apiCall('Get', { typeName: 'DeviceStatusInfo' }),
+      cargarExcesos(ahora)
     ]).then(function (r) {
       var filas = r[0] || [], lecturas = {}, info = {};
       filas.forEach(function (f) {
@@ -501,7 +533,7 @@ geotab.addin.seguimientoVelocidad = function () {
 
   // Voz Dora del muro (2026-12-01): frases completas grabadas en vozDora.js (herramientas/grabar_voz_dora.py), que
   // viaja en el zip del add-in. Lo que no esté grabado (p. ej. un móvil nuevo) lo dice la voz del navegador.
-  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar corta la cola en curso
+  var audioDora = null, turnoVoz = 0;   // turnoVoz: silenciar descarta lo que está en fila
 
   function decirConNavegador(texto, seguir) {
     try {
@@ -528,20 +560,46 @@ geotab.addin.seguimientoVelocidad = function () {
     } catch (e) { respaldo(); }
   }
 
-  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido).
+  // Una sola voz a la vez en todo el navegador (2026-12-02, pedido del usuario: que Dora no se cruce ni en el mismo
+  // add-in ni con otro). navigator.locks es común a todas las pestañas y marcos del mismo origen (todos los add-ins de
+  // MyGeotab) y atiende en orden de llegada: cada alerta completa espera a que termine la anterior.
+  // Sin navigator.locks (navegador viejo) queda la fila solo dentro de este add-in.
+  var NOMBRE_FILA_VOZ = 'addinsPromo.voz', filaLocal = Promise.resolve();
+  var MAX_FRASE_MS = 15000;   // una frase que no avisa que terminó no puede tener la fila tomada para siempre
+  var pasoActual = null;      // callarVoz() lo llama para soltar la fila de inmediato
+  function enFilaDeVoz(decir) {
+    function correr() { return new Promise(decir); }
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request(NOMBRE_FILA_VOZ, correr).catch(function (e) { console.warn('Fila de voz:', e && e.message); });
+      return;
+    }
+    filaLocal = filaLocal.then(correr);
+  }
+
+  // Dice las frases ({ texto, clave }) en orden, después de retrasoMs (para no pisar el pitido), cuando le llega el turno.
   function hablar(items, retrasoMs) {
     if (!vozActiva || !items || !items.length) return;
-    var turno = ++turnoVoz;
+    var turno = turnoVoz;   // callarVoz() lo cambia: lo que estaba en fila ya no se dice
     setTimeout(function () {
-      (function siguiente(i) {
-        if (i >= items.length || turno !== turnoVoz || !vozActiva) return;
-        decirUna(items[i], function () { setTimeout(function () { siguiente(i + 1); }, 150); });
-      })(0);
+      enFilaDeVoz(function (soltar) {
+        (function siguiente(i) {
+          if (i >= items.length || turno !== turnoVoz || !vozActiva) { pasoActual = null; return soltar(); }
+          var hecho = false, guarda = setTimeout(paso, MAX_FRASE_MS);
+          function paso() {
+            if (hecho) return;
+            hecho = true; clearTimeout(guarda);
+            setTimeout(function () { siguiente(i + 1); }, 150);
+          }
+          pasoActual = paso;
+          decirUna(items[i], paso);
+        })(0);
+      });
     }, retrasoMs || 0);
   }
 
   function callarVoz() {
     turnoVoz++;
+    if (pasoActual) pasoActual();   // la pausa del audio no dispara onended: soltar la fila aquí
     try { if (audioDora) audioDora.pause(); } catch (e) { /* nada que parar */ }
     try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* sin voz */ }
   }
@@ -728,6 +786,12 @@ geotab.addin.seguimientoVelocidad = function () {
     pintarBotonSonido();
   }
 
+  // Tercera oración (2026-12-03): cuántos excesos de la regla lleva hoy, contando el de ahora
+  function conteoHablado(n) {
+    if (!n) return [];
+    return [{ texto: n === 1 ? 'Es su primer exceso hoy.' : 'Lleva ' + n + ' excesos hoy.', clave: 'hoy|' + n }];
+  }
+
   // Suena solo cuando un vehículo ENTRA en alarma (o sube de severidad), no en cada refresco.
   function revisarSonido(filas) {
     var ahora = {}, dichos = [];
@@ -741,7 +805,8 @@ geotab.addin.seguimientoVelocidad = function () {
         // y una segunda oración con la velocidad de ahora (el número grande de la tarjeta)
         dichos.push([{ texto: movilHablado(f.v.nombre) + ', exceso de velocidad, severidad ' + NOMBRE_SEVERIDAD[nivel].toLowerCase() + '.',
           clave: claveMovil(f.v.nombre) + '|' + nivel },
-          { texto: 'Va a ' + Math.round(f.ev.velocidad) + ' kilómetros por hora.', clave: 'kmh|' + Math.round(f.ev.velocidad) }]);
+          { texto: 'Va a ' + Math.round(f.ev.velocidad) + ' kilómetros por hora.', clave: 'kmh|' + Math.round(f.ev.velocidad) }]
+          .concat(conteoHablado(excesosHoy(f.v.id, f.ev.desde))));
     });
     alarmados = ahora;
     if (dichos.length && sonidoActivo) { pitar(); hablar(frasesParaDecir(dichos), 1000); }   // la voz después de los 3 pitidos (~0,75 s)

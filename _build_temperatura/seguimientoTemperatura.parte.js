@@ -227,6 +227,19 @@
     }, REPETIR_ALARMA_MS);
   }
 
+  // Cuántos eventos de temperatura lleva hoy (2026-12-03): episodios que tocan el día de Bogotá (UTC-5). El periodo más
+  // corto (24 h) siempre cubre desde medianoche, así que no hace falta otra consulta.
+  function eventosHoy(f) {
+    var d = new Date(datos.ahora - 5 * MS_HORA);
+    d.setUTCHours(0, 0, 0, 0);
+    var dia = d.getTime() + 5 * MS_HORA;
+    return f.episodios.filter(function (ep) { return ep.fin >= dia; }).length;
+  }
+  function conteoHablado(n) {
+    if (!n) return [];   // evento ALTA de ayer (la alarma mira 24 h): no hay conteo de hoy que decir
+    return [{ texto: n === 1 ? 'Es su primer evento de temperatura hoy.' : 'Lleva ' + n + ' eventos de temperatura hoy.', clave: 'hoy|' + n }];
+  }
+
   // Vigila TODA la flota (así, al volver a "Todas", no suena de golpe lo ya visto), pero solo suena y se muestra lo de
   // la ciudad elegida (2026-12-01, pedido del usuario).
   function revisarAlarma(todas) {
@@ -251,14 +264,14 @@
           // misma frase que graba herramientas/grabar_voz_dora.py (frases_temperatura): la clave elige el audio de Dora
           [{ texto: movilHablado(f.v.nombre) + ', temperatura del motor en nivel ' + (alta ? 'alto.' : 'medio.'), clave: claveMovil(f.v.nombre) + '|' + (alta ? 'ALTA' : 'MEDIA') },
            { texto: 'Está en ' + Math.round(f.actual[1]) + ' grados.', clave: 'esta|' + Math.round(f.actual[1]) }]   // segunda oración con el número
-            .concat(lugarHablado(epCurso) || []));
+            .concat(lugarHablado(epCurso) || []).concat(conteoHablado(eventosHoy(f) + (epCurso ? 0 : 1))));
       }
       f.episodios.forEach(function (ep) {
         // solo eventos de las últimas 24 h: al pasar de 7 a 30 días no deben sonar los viejos
         if (ep.nivel === 'ALTA' && ep.fin >= datos.ahora - MS_DIA) anotar('ev|' + ep.clave, conLugar(f.v.nombre + ' — evento ALTA ' + fmtFechaCorta(ep.ini) + (ep.max ? ', máx ' + fmtC(ep.max[1]) : ''), ep), 'ALTA',
           [{ texto: movilHablado(f.v.nombre) + ', evento de temperatura alta.', clave: claveMovil(f.v.nombre) + '|EVENTO' }]
             .concat(ep.max ? [{ texto: 'Llegó a ' + Math.round(ep.max[1]) + ' grados.', clave: 'llego|' + Math.round(ep.max[1]) }] : [])
-            .concat(lugarHablado(ep) || []));
+            .concat(lugarHablado(ep) || []).concat(conteoHablado(eventosHoy(f))));
       });
     });
     Object.keys(alertados).forEach(function (k) {

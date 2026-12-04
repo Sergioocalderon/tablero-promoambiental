@@ -5,7 +5,7 @@ Cada frase se graba entera (el usuario eligió "Dora completa" el 2026-12-01: en
 el móvil y el nivel, no el número exacto (ese se ve en pantalla). Un móvil que no esté grabado lo dice la voz del
 navegador (Salomé en Edge) hasta volver a correr esto y reconstruir el add-in.
 
-    python grabar_voz_dora.py            # luego construir_addin_velocidad.py y construir_addin_temperatura.py
+    python grabar_voz_dora.py [carpeta ...]   # sin carpetas: los 4 add-ins; luego construir_addin_velocidad.py y construir_addin_temperatura.py
 
 Necesita: pip install kokoro-onnx lameenc, y los modelos oficiales de kokoro-onnx (model-files-v1.0) en
 C:\\Users\\<usuario>\\Voces_kokoro: kokoro-v1.0.int8.onnx y voices-v1.0.bin (115 MB, fuera del repo).
@@ -15,6 +15,7 @@ import hashlib
 import json
 import pathlib
 import re
+import sys
 from datetime import datetime, timezone
 
 import lameenc
@@ -87,26 +88,48 @@ FALLA_HABLADA = {
 
 def frases_dpf(m):
     return {f'{m}|PROXIMO': f'{movil_hablado(m)}, próximo a regenerar.',
-            f'{m}|PARAR': f'Atención. {movil_hablado(m)}, parar el vehículo.'}
+            f'{m}|PARAR': f'Atención. {movil_hablado(m)}, parar el vehículo.',
+            f'{m}|MOVIL': f'{movil_hablado(m)}.'}   # cambios de estado (v1.40): "Móvil X." + frase de CAMBIO_DPF
 
 
 ADDINS = {'_build_velocidad': frases_velocidad, '_build_temperatura': frases_temperatura,
           '_build_alertas_fallas': frases_fallas, '_build_regeneracion_seguimiento': frases_dpf}
 # Segunda oración con el número (2026-12-01: el usuario quiere oír la velocidad). Va como oración aparte para que la
 # unión caiga en una pausa natural; fuera de este rango la dice la voz del navegador.
-EXTRAS = {'_build_velocidad': {f'kmh|{n}': f'Va a {numero(n)} kilómetros por hora.' for n in range(50, 141)},
-          '_build_temperatura': {**{f'esta|{n}': f'Está en {numero(n)} grados.' for n in range(85, 141)},
-                                 **{f'llego|{n}': f'Llegó a {numero(n)} grados.' for n in range(85, 141)}},
+EXTRAS = {'_build_velocidad': {f'kmh|{n}': f'Va a {numero(n)} kilómetros por hora.' for n in range(50, 161)},
+          '_build_temperatura': {**{f'esta|{n}': f'Está en {numero(n)} grados.' for n in range(60, 151)},
+                                 **{f'llego|{n}': f'Llegó a {numero(n)} grados.' for n in range(60, 151)}},
           '_build_alertas_fallas': {f'cat|{c}|{k}': f'{t}, criticidad {k.lower()}.'
                                     for c, t in FALLA_HABLADA.items() for k in ('ALTA', 'MEDIA')},
-          '_build_regeneracion_seguimiento': {f'hollin|{n}': f'Hollín en {numero(n)} por ciento.' for n in range(40, 300)}}
+          '_build_regeneracion_seguimiento': {f'hollin|{n}': f'Hollín en {numero(n)} por ciento.' for n in range(0, 300)}}
+def numero_masc(n):   # ante sustantivo masculino: "veintiún / treinta y un"
+    return re.sub('veintiuno$', 'veintiún', re.sub(' uno$', ' un', numero(n)))
+
+
+# Tercera oración de Velocidad (2026-12-03): excesos de la regla que lleva hoy, contando el de ahora (conteoHablado en
+# seguimientoVelocidad.parte.js). Más de 150: la dice la voz del navegador.
+EXTRAS['_build_velocidad'].update({'hoy|1': 'Es su primer exceso hoy.',
+                                   **{f'hoy|{n}': f'Lleva {numero_masc(n)} excesos hoy.' for n in range(2, 151)}})
+# Tercera oración "lleva N hoy" en los otros add-ins (2026-12-03): mismo texto que conteoHablado / conteoRegenHablado.
+EXTRAS['_build_temperatura'].update({'hoy|1': 'Es su primer evento de temperatura hoy.',
+                                     **{f'hoy|{n}': f'Lleva {numero_masc(n)} eventos de temperatura hoy.' for n in range(2, 61)}})
+EXTRAS['_build_alertas_fallas'].update({'hoy|1': 'Es su primer código nuevo hoy.',
+                                        **{f'hoy|{n}': f'Lleva {numero_masc(n)} códigos nuevos hoy.' for n in range(2, 61)}})
+EXTRAS['_build_regeneracion_seguimiento'].update({'hoy|0': 'No ha regenerado hoy.', 'hoy|1': 'Lleva una regeneración hoy.',
+                                                  **{f'hoy|{n}': f'Lleva {re.sub("uno$", "una", numero(n))} regeneraciones hoy.' for n in range(2, 31)}})
 # Lugar del evento de temperatura (2026-12-02): localidad de Bogotá o municipio. Misma lista y orden que LUGARES_HABLADOS
 # en _build_temperatura/seguimientoTemperatura.parte.js (las localidades van antes que "Bogotá" para decir la más precisa).
 LUGARES_HABLADOS = ['Relleno Sanitario Doña Juana', 'Usaquén', 'Chapinero', 'Santa Fe', 'San Cristóbal', 'Usme', 'Tunjuelito', 'Bosa', 'Kennedy', 'Fontibón', 'Engativá', 'Suba', 'Barrios Unidos', 'Teusaquillo', 'Los Mártires', 'Antonio Nariño', 'Puente Aranda', 'La Candelaria', 'Rafael Uribe Uribe', 'Ciudad Bolívar', 'Sumapaz', 'Bogotá', 'Soacha', 'Mosquera', 'Funza', 'Madrid', 'Facatativá', 'Chía', 'Cota', 'Cajicá', 'Zipaquirá', 'Tocancipá', 'Sopó', 'La Calera', 'Sibaté', 'Fusagasugá', 'Girardot', 'Ricaurte', 'Agua de Dios', 'Tocaima', 'Nilo', 'Flandes', 'Guamo', 'Espinal', 'Melgar', 'Ibagué', 'Chiquinquirá', 'Cali', 'Jamundí', 'Yumbo', 'Palmira', 'Candelaria', 'Cartagena', 'Turbaco']
 LUGAR_DICHO = {'Relleno Sanitario Doña Juana': 'En el relleno Doña Juana.'}   # como se dice en la operación
 EXTRAS['_build_temperatura'].update({f'en|{n}': LUGAR_DICHO.get(n, f'En {n}.') for n in LUGARES_HABLADOS})
+# Cambios de estado de Seguimiento DPF (v1.40): mismo texto que CAMBIO_TEXTO en seguimientoRegeneracion.parte.js.
+CAMBIO_DPF = {'REVISAR': 'Necesita revisión.', 'LLAMAR': 'Hay que llamar al conductor.',
+              'BOTON_NO': 'Oprimió el botón y no regeneró.', 'LAMPARA': 'Se encendió la lámpara del filtro.',
+              'REGENERA_MANUAL': 'Empezó la regeneración manual.', 'BOTON': 'Oprimieron el botón de regeneración.',
+              'REGENERA_AUTO': 'Empezó a regenerar sola.', 'TERMINO': 'Terminó la regeneración.'}
+EXTRAS['_build_regeneracion_seguimiento'].update({f'dpf|{k}': t for k, t in CAMBIO_DPF.items()})
 # "Y N alertas más" (frasesParaDecir en ui.js)
-FRASES_COMUNES = {'mas|1': 'Y una alerta más.', **{f'mas|{n}': f'Y {numero(n)} alertas más.' for n in range(2, 30)}}
+FRASES_COMUNES = {'mas|1': 'Y una alerta más.', **{f'mas|{n}': f'Y {numero(n)} alertas más.' for n in range(2, 60)}}
 
 
 def moviles_de_la_flota(api):
@@ -158,7 +181,8 @@ def main():
     sin_formato = [m for m in moviles if not re.fullmatch(r'\d{4}', m)]
     if sin_formato:
         print('  sin número de 4 dígitos (se dicen tal cual):', ', '.join(sin_formato))
-    for carpeta, frases_de in ADDINS.items():
+    elegidas = sys.argv[1:] or list(ADDINS)   # p. ej. _build_regeneracion_seguimiento: no toca los bancos de los demás
+    for carpeta, frases_de in ((c, ADDINS[c]) for c in elegidas):
         frases = {**FRASES_COMUNES, **EXTRAS.get(carpeta, {})}
         for m in moviles:
             frases.update(frases_de(m))

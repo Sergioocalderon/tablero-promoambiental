@@ -121,6 +121,12 @@
     pintarBotonSonido();
   }
 
+  // Tercera oración (2026-12-03): cuántos excesos de la regla lleva hoy, contando el de ahora
+  function conteoHablado(n) {
+    if (!n) return [];
+    return [{ texto: n === 1 ? 'Es su primer exceso hoy.' : 'Lleva ' + n + ' excesos hoy.', clave: 'hoy|' + n }];
+  }
+
   // Suena solo cuando un vehículo ENTRA en alarma (o sube de severidad), no en cada refresco.
   function revisarSonido(filas) {
     var ahora = {}, dichos = [];
@@ -134,7 +140,8 @@
         // y una segunda oración con la velocidad de ahora (el número grande de la tarjeta)
         dichos.push([{ texto: movilHablado(f.v.nombre) + ', exceso de velocidad, severidad ' + NOMBRE_SEVERIDAD[nivel].toLowerCase() + '.',
           clave: claveMovil(f.v.nombre) + '|' + nivel },
-          { texto: 'Va a ' + Math.round(f.ev.velocidad) + ' kilómetros por hora.', clave: 'kmh|' + Math.round(f.ev.velocidad) }]);
+          { texto: 'Va a ' + Math.round(f.ev.velocidad) + ' kilómetros por hora.', clave: 'kmh|' + Math.round(f.ev.velocidad) }]
+          .concat(conteoHablado(excesosHoy(f.v.id, f.ev.desde))));
     });
     alarmados = ahora;
     if (dichos.length && sonidoActivo) { pitar(); hablar(frasesParaDecir(dichos), 1000); }   // la voz después de los 3 pitidos (~0,75 s)
