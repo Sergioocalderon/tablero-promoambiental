@@ -1,0 +1,14 @@
+{
+  // Armados por herramientas/construir_addin*.py (o grabar_voz_dora.py): se corrigen en sus piezas, no aquí.
+  "files.readonlyInclude": {
+    "_build_baterias/validacionBaterias.js": true,
+    "_build_regeneracion_analisis/analisisRegeneracion.js": true,
+    "_build_regeneracion_reportes/reportesRegeneracion.js": true,
+    "_build_regeneracion_seguimiento/seguimientoRegeneracion.js": true,
+    "_build_temperatura/seguimientoTemperatura.js": true,
+    "_build_velocidad/seguimientoVelocidad.js": true,
+    "_build_*/vozDora.js": true
+  },
+  "cSpell.language": "es,en",
+  "cSpell.enableFiletypes": ["javascript", "python", "markdown", "html"]
+}

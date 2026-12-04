@@ -25,3 +25,5 @@ _build_reportes/salida.html
 
 # Voz Dora grabada (MP3 en base64, ~6 MB c/u): se regenera con herramientas/grabar_voz_dora.py
 _build_*/vozDora.js
+
+node_modules/
