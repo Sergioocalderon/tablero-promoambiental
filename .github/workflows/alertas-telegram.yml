@@ -122,6 +122,20 @@ jobs:
             gh cache delete "$id" || echo "  -> ya no existia: $id"
           done
 
+      # --- Velocidad máxima de cada exceso (2026-12-04) ----------------------------
+      # Para la pestaña "Histórico por ciudad" del add-in de Velocidad: guarda en Geotab (AddInData) el pico de los
+      # excesos nuevos de la regla de 50 km/h (hasta 200 por corrida). continue-on-error: si falla, el bot no se entera.
+      - name: Picos de velocidad de los excesos
+        if: always()
+        continue-on-error: true
+        working-directory: herramientas
+        run: python picos_velocidad.py --una-vez
+        env:
+          GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
+          GEOTAB_CONTRASENA: ${{ secrets.GEOTAB_CONTRASENA }}
+          GEOTAB_DATABASE: ${{ secrets.GEOTAB_DATABASE }}
+          GEOTAB_SERVER: ${{ secrets.GEOTAB_SERVER }}
+
       # --- Reporte semanal SCR / NOx (2026-10-06) -------------------------------
       # Corre en cada disparo pero el script sale enseguida (sin tocar Geotab)
       # salvo el lunes >= 07:00 Bogota si esa semana aun no se envio. El historico

@@ -3,6 +3,7 @@
     _build_velocidad/logica.js                    lógica pura (velocidad sostenida, severidad) -- se prueba aparte
     _build_velocidad/datos.js                     API de Geotab, alcance y lectura de la velocidad del motor
     _build_regeneracion_comun/ui.js               kit de diseño compartido con los demás add-ins
+    _build_velocidad/historico.js                    pestaña "Histórico por ciudad" (antes de la .parte.js, que termina en return)
     _build_velocidad/seguimientoVelocidad.parte.js  pantalla
     _build_velocidad/config.json                  manifiesto (nombre y versión)
 
@@ -48,7 +49,7 @@ HTML = """<!DOCTYPE html>
 
 
 def main():
-    piezas = [CARPETA / 'logica.js', CARPETA / 'datos.js', UI_COMUN, CARPETA / f'{ARCHIVO}.parte.js']
+    piezas = [CARPETA / 'logica.js', CARPETA / 'datos.js', UI_COMUN, CARPETA / 'historico.js', CARPETA / f'{ARCHIVO}.parte.js']
     js = CABECERA_JS + ''.join(p.read_text(encoding='utf-8') for p in piezas) + '\n};\n'
     exigir_sin_bloqueos(js, f'{ARCHIVO}.js')
     (CARPETA / f'{ARCHIVO}.js').write_text(js, encoding='utf-8', newline='\n')

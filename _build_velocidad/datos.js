@@ -17,6 +17,7 @@
   var LIMITE_PAGINA_STATUSDATA = 50000;
   var ID_REGLA_VELOCIDAD = 'aY_X-HaqiSEmrNe8vpPlFFA';   // V_VELOCIDAD MAYOR A 50 KM/H: sus eventos de hoy dan el "lleva N excesos hoy"
   var excesos = {}, diaExcesos = null;  // eventos de la regla de hoy por id; la 1.ª carga trae desde medianoche, luego solo 15 min
+  var picosExceso = {};                 // id de evento cerrado -> velocidad máxima (km/h) o null sin lecturas; no cambia
   var TIMEOUT_LLAMADA_MS = 60000;
 
   var NOMBRE_CIUDAD = {
@@ -107,13 +108,13 @@
   // Medianoche de Bogotá (UTC-5, sin horario de verano) del instante dado
   function medianocheBogota(ms) { var d = new Date(ms - 5 * 3600000); d.setUTCHours(0, 0, 0, 0); return d.getTime() + 5 * 3600000; }
 
-  // Eventos de la regla de hoy. Si falla, el tablero sigue y la voz solo omite el conteo (excesosHoy da null).
+  // Eventos de la regla de hoy. Si falla, el tablero sigue y la tarjeta no muestra la fila "Hoy" (excesosHoyPorRango da null).
   function cargarExcesos(ahora) {
     var dia = medianocheBogota(ahora), primera = diaExcesos !== dia;
     return apiCall('Get', { typeName: 'ExceptionEvent', search: { ruleSearch: { id: ID_REGLA_VELOCIDAD },
       fromDate: new Date(primera ? dia : ahora - 15 * 60000).toISOString(), toDate: new Date(ahora).toISOString() } })
       .then(function (evs) {
-        if (primera) { excesos = {}; diaExcesos = dia; }
+        if (primera) { excesos = {}; picosExceso = {}; diaExcesos = dia; }
         (evs || []).forEach(function (e) {
           var desde = Date.parse(e.activeFrom);
           if (desde >= dia) excesos[e.id] = { device: idDe(e.device), desde: desde, hasta: Date.parse(e.activeTo) };
@@ -121,16 +122,56 @@
       }, function () { diaExcesos = null; });
   }
 
-  // Excesos de hoy del vehículo contando el que está en curso: los eventos que tocan la racha actual (o terminan
-  // menos de 1 min antes) son ese mismo exceso, así no se cuenta doble esté o no registrado ya en Geotab.
-  function excesosHoy(idVehiculo, desdeRacha) {
+  function apiMultiCall(llamadas) {
+    return conTimeout(function () {
+      return new Promise(function (resolve, reject) { api.multiCall(llamadas, resolve, reject); });
+    }, 'multiCall');
+  }
+
+  // Pico de velocidad de los excesos de hoy (cerrados hace más de 2 min) de los vehículos dados: una consulta de la
+  // velocidad del motor por evento, solo una vez por evento. Se pide solo para los que están en alarma.
+  // Devuelve true si llegó algo nuevo (hay que repintar). Si falla, la tarjeta muestra los excesos sin rango.
+  function cargarPicosExcesos(idsVehiculos, ahora) {
+    var pendientes = Object.keys(excesos).filter(function (k) {
+      var e = excesos[k];
+      return idsVehiculos[e.device] && !(k in picosExceso) && !isNaN(e.hasta) && e.hasta < ahora - 2 * 60000;
+    }).slice(0, 100);   // tope por refresco: el resto llega en los siguientes
+    if (!pendientes.length) return Promise.resolve(false);
+    return apiMultiCall(pendientes.map(function (k) {
+      var e = excesos[k];
+      return ['Get', { typeName: 'StatusData', search: { diagnosticSearch: { id: ID_DIAG_VELOCIDAD }, deviceSearch: { id: e.device },
+        fromDate: new Date(e.desde).toISOString(), toDate: new Date(e.hasta).toISOString() } }];
+    })).then(function (rs) {
+      pendientes.forEach(function (k, i) {
+        var e = excesos[k], pico = null;
+        // Geotab devuelve también la última lectura anterior a fromDate: solo cuentan las del evento
+        (rs[i] || []).forEach(function (f) {
+          var t = Date.parse(f.dateTime), v = Number(f.data);
+          if (t >= e.desde && t <= e.hasta && (pico === null || v > pico)) pico = v;
+        });
+        picosExceso[k] = pico;
+      });
+      return true;
+    }, function (err) { console.error('Velocidad: no se pudo leer el pico de los excesos de hoy:', err); return false; });
+  }
+
+  // Excesos de hoy del vehículo por rango, contando el de ahora (picoActual): { 1: baja, 2: media, 3: alta, sinDato, total }.
+  // sinDato = excesos cuyo pico todavía no se leyó (o sin lecturas de velocidad dentro del evento). null si no hay eventos.
+  function excesosHoyPorRango(idVehiculo, desdeRacha, picoActual) {
     if (diaExcesos === null) return null;
-    var n = 1;
+    var r = { 1: 0, 2: 0, 3: 0, sinDato: 0, total: 0 };
+    function sumar(pico) {
+      r.total++;
+      if (pico === null || pico === undefined) { r.sinDato++; return; }
+      var s = severidadDe(pico);
+      r[s ? s.nivel : 1]++;   // la regla ya disparó (> 50 km/h): un pico leído por debajo cuenta como baja
+    }
     Object.keys(excesos).forEach(function (k) {
       var e = excesos[k];
-      if (e.device === idVehiculo && e.hasta < desdeRacha - 60000) n++;
+      if (e.device === idVehiculo && e.hasta < desdeRacha - 60000) sumar(picosExceso[k]);
     });
-    return n;
+    sumar(picoActual);
+    return r;
   }
 
   // --- Velocidad: últimos VENTANA_MIN minutos de toda la flota + estado de comunicación ---

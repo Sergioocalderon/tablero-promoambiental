@@ -121,12 +121,6 @@
     pintarBotonSonido();
   }
 
-  // Tercera oración (2026-12-03): cuántos excesos de la regla lleva hoy, contando el de ahora
-  function conteoHablado(n) {
-    if (!n) return [];
-    return [{ texto: n === 1 ? 'Es su primer exceso hoy.' : 'Lleva ' + n + ' excesos hoy.', clave: 'hoy|' + n }];
-  }
-
   // Suena solo cuando un vehículo ENTRA en alarma (o sube de severidad), no en cada refresco.
   function revisarSonido(filas) {
     var ahora = {}, dichos = [];
@@ -140,8 +134,8 @@
         // y una segunda oración con la velocidad de ahora (el número grande de la tarjeta)
         dichos.push([{ texto: movilHablado(f.v.nombre) + ', exceso de velocidad, severidad ' + NOMBRE_SEVERIDAD[nivel].toLowerCase() + '.',
           clave: claveMovil(f.v.nombre) + '|' + nivel },
-          { texto: 'Va a ' + Math.round(f.ev.velocidad) + ' kilómetros por hora.', clave: 'kmh|' + Math.round(f.ev.velocidad) }]
-          .concat(conteoHablado(excesosHoy(f.v.id, f.ev.desde))));
+          { texto: 'Va a ' + Math.round(f.ev.velocidad) + ' kilómetros por hora.', clave: 'kmh|' + Math.round(f.ev.velocidad) }]);
+        // v1.19: "lleva N excesos hoy" ya no se dice; va en la tarjeta separado por rango (filaExcesosHoy)
     });
     alarmados = ahora;
     if (dichos.length && sonidoActivo) { pitar(); hablar(frasesParaDecir(dichos), 1000); }   // la voz después de los 3 pitidos (~0,75 s)
@@ -257,9 +251,27 @@
     pildoras.appendChild(pildora((ev.desdeAntesDeVentana ? 'Lleva al menos ' : 'Lleva ') + fmtDuracion(ev.duracionS) + ' sobre el límite', RELLENO_SEV[nivel], RELLENO_SEV[nivel]));
     pildoras.appendChild(crear('span', { alignSelf: 'center', fontSize: '0.78rem', color: D.muted }, 'Lectura hace ' + fmtDuracion((datos.ahora - ev.t) / 1000)));
     tarjeta.appendChild(pildoras);
+    var hoy = filaExcesosHoy(f);
+    if (hoy) tarjeta.appendChild(hoy);
 
     tarjeta.appendChild(botonMapa(f));
     return tarjeta;
+  }
+
+  // v1.19 (pedido del usuario): excesos de hoy por rango, contando el de ahora. "Sin rango" = aún no se leyó su pico.
+  function filaExcesosHoy(f) {
+    var r = excesosHoyPorRango(f.v.id, f.ev.desde, f.ev.pico);
+    if (!r) return null;
+    var fila = crear('div', { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 8px', paddingTop: '10px', borderTop: '1px solid ' + D.border });
+    fila.appendChild(crear('span', { fontSize: '0.82rem', fontWeight: '700', color: D.textSoft, marginRight: '2px' },
+      'Hoy: ' + r.total + (r.total === 1 ? ' exceso' : ' excesos')));
+    [[1, '50-60'], [2, '60-70'], [3, '70+']].forEach(function (x) {
+      var p = pildora(NOMBRE_SEVERIDAD[x[0]] + ' (' + x[1] + ' km/h): ' + r[x[0]], COLOR_SEV[x[0]], r[x[0]] ? RELLENO_SEV[x[0]] : null);
+      if (!r[x[0]]) p.style.opacity = '0.55';
+      fila.appendChild(p);
+    });
+    if (r.sinDato) fila.appendChild(crear('span', { fontSize: '0.75rem', color: D.muted }, r.sinDato + ' sin rango todavía'));
+    return fila;
   }
 
   // detalle: pastilla ámbar al lado del título (p. ej. "En alerta").
@@ -462,6 +474,7 @@
     pintarKpis(filas);
     pintarAlarmas(filas);
     pintarVigilancia(filas);
+    pintarRankingVivo();                 // v1.21 (historico.js)
     pintarResto(filas);
     elementos.aviso.textContent = datos.truncado ? '⚠ La lectura llegó al tope de ' + LIMITE_PAGINA_STATUSDATA + ' filas: puede faltar información de algún vehículo.' : '';
     var h = new Date(datos.ahora);
@@ -481,7 +494,14 @@
     if (primera) mensajeOscuro(elementos.alarmas, 'Leyendo la velocidad de la flota…');
     (alcance ? Promise.resolve(alcance) : obtenerAlcance().then(function (a) { alcance = a; return a; }))
       .then(function () { return cargarVelocidades(); })
-      .then(function (d) { datos = d; pintar(); })
+      .then(function (d) {
+        datos = d; pintar();
+        refrescarRankingVivo();
+        // pico de los excesos de hoy solo de los que están en alarma (para la fila "Hoy" de su tarjeta)
+        var enAlarma = {};
+        construirFilas().forEach(function (f) { if (f.ev.estado === 'ALARMA') enAlarma[f.v.id] = true; });
+        return cargarPicosExcesos(enAlarma, d.ahora).then(function (nuevo) { if (nuevo) pintar(); });
+      })
       .catch(function (err) {
         console.error('Seguimiento de Velocidad:', err);
         // Un refresco fallido no debe borrar lo que ya se está viendo.
@@ -534,6 +554,35 @@
     titulo.appendChild(crear('p', { margin: '4px 0 0', fontSize: '1rem', color: D.muted }, 'Monitoreo en tiempo real de la flota'));
     raiz.appendChild(titulo);
 
+    // v1.20: pestañas "En vivo" / "Histórico por ciudad" (historico.js). La alarma y la voz siguen en las dos.
+    var vivo = crear('div', { display: 'flex', flexDirection: 'column', gap: '16px' });
+    var historico = crear('div', { display: 'none', flexDirection: 'column', gap: '16px' });
+    var pestanas = crear('div', { display: 'flex', gap: '4px', borderBottom: '1px solid ' + D.border });
+    pestanas.setAttribute('role', 'tablist');
+    var botonesPestana = [['En vivo', vivo], ['Histórico por ciudad', historico]].map(function (x, i) {
+      var b = crear('button', { padding: '10px 18px', fontFamily: T.font, fontSize: '0.95rem', fontWeight: '700', cursor: 'pointer', background: 'transparent',
+        border: 'none', borderBottom: '3px solid transparent', color: D.muted, marginBottom: '-1px' }, x[0]);
+      b.type = 'button';
+      b.setAttribute('role', 'tab');
+      b.addEventListener('click', function () {
+        botonesPestana.forEach(function (o, j) {
+          o.style.color = j === i ? D.text : D.muted; o.style.borderBottomColor = j === i ? D.verde : 'transparent';
+          o.setAttribute('aria-selected', j === i ? 'true' : 'false');
+        });
+        vivo.style.display = i === 0 ? 'flex' : 'none';
+        historico.style.display = i === 1 ? 'flex' : 'none';
+        if (i === 1) abrirHistorico();
+        ajustarAlturaRaiz();
+      });
+      pestanas.appendChild(b);
+      return b;
+    });
+    botonesPestana[0].style.color = D.text; botonesPestana[0].style.borderBottomColor = D.verde; botonesPestana[0].setAttribute('aria-selected', 'true');
+    raiz.appendChild(pestanas);
+    raiz.appendChild(vivo);
+    raiz.appendChild(historico);
+    construirHistorico(historico);
+
     var barra = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'stretch' });
     var selCiudad = selectOscuro('Ciudad o empresa', [{ valor: '', etiqueta: 'Todas' }]);
     selCiudad.select.addEventListener('change', function () { filtros.ciudad = selCiudad.select.value; pintar(); });
@@ -553,7 +602,7 @@
     elementos.botonActualizar.appendChild(crear('span', {}, 'Actualizar ahora'));
     elementos.botonActualizar.addEventListener('click', function () { cargar(false); });
     barra.appendChild(elementos.botonActualizar);
-    raiz.appendChild(barra);
+    vivo.appendChild(barra);
 
     // las ciudades salen de los vehículos del alcance
     elementos.cargandoCiudades = function () {
@@ -568,8 +617,9 @@
     elementos.kpis = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '12px' });
     elementos.alarmas = crear('div', { marginTop: '6px' });
     elementos.vigilancia = crear('div', { marginTop: '10px' });
+    elementos.ranking = crear('div', { marginTop: '10px' });
     elementos.resto = crear('div', { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '10px' });
-    [elementos.actualizado, elementos.aviso, elementos.kpis, elementos.alarmas, elementos.vigilancia, elementos.resto].forEach(function (e) { raiz.appendChild(e); });
+    [elementos.actualizado, elementos.aviso, elementos.kpis, elementos.alarmas, elementos.vigilancia, elementos.ranking, elementos.resto].forEach(function (e) { vivo.appendChild(e); });
 
     var nota = document.createElement('details');
     aplicarEstilo(nota, { fontSize: '0.78rem', color: D.muted, lineHeight: '1.5', marginTop: '6px' });
@@ -580,7 +630,7 @@
       'El tiempo sobre el límite se mide entre lecturas. El botón Ver Mapa abre la última posición que reportó el equipo. ' +
       'Al entrar un vehículo en alarma (o al activar el sonido), después del pitido una voz dice el móvil, la severidad y la velocidad (hasta 3 vehículos); 🔊 silencia la voz. ' +
       'La alarma suena y se ve solo con esta pantalla abierta y visible; los excesos con la pantalla cerrada quedan en las reglas de Geotab.'));
-    raiz.appendChild(nota);
+    vivo.appendChild(nota);
     ajustarAlturaRaiz();
   }
 

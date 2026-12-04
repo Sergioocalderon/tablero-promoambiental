@@ -11,7 +11,7 @@
   var REFRESCO_MS = 60 * 1000;   // v1.1: cada minuto, para que la alarma llegue a tiempo (lo cerrado va en caché)
   var EN_CURSO_MAX_MIN = 15;        // una lectura más vieja que esto no se presenta como "caliente ahora"
   var HUECO_SIN_LECTURAS_MIN = 3;   // más que esto entre dos lecturas: línea discontinua (el dato llega cada ~1,5 min)
-  var EVENTOS_EN_IMAGEN = 12;       // la imagen lleva los más recientes; el modal, todos
+  var EVENTOS_EN_IMAGEN = 1;        // v1.18 (pedido del usuario): la imagen lleva resumen + el evento más reciente; el modal, todos
   var PERIODOS = [{ valor: '1', etiqueta: 'Últimas 24 h' }, { valor: '7', etiqueta: 'Últimos 7 días' }, { valor: '30', etiqueta: 'Últimos 30 días' }];
 
   var elementos = {};
@@ -574,7 +574,7 @@
       y += 88;
     }
     if (limite && m.eventos.length > limite) {
-      txt('La imagen lleva los ' + limite + ' eventos más recientes de ' + m.eventos.length + '; el resto está en el tablero.', M, y + 10, 14, D.faint, 400);
+      txt('La imagen lleva ' + (limite === 1 ? 'el evento más reciente' : 'los ' + limite + ' eventos más recientes') + ' de ' + m.eventos.length + '; el resto está en el tablero.', M, y + 10, 14, D.faint, 400);
       y += 26;
     }
 

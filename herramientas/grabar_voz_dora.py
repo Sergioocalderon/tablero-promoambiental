@@ -120,10 +120,7 @@ def numero_masc(n):   # ante sustantivo masculino: "veintiún / treinta y un"
     return re.sub('veintiuno$', 'veintiún', re.sub(' uno$', ' un', numero(n)))
 
 
-# Tercera oración de Velocidad (2026-12-03): excesos de la regla que lleva hoy, contando el de ahora (conteoHablado en
-# seguimientoVelocidad.parte.js). Más de 150: la dice la voz del navegador.
-EXTRAS['_build_velocidad'].update({'hoy|1': 'Es su primer exceso hoy.',
-                                   **{f'hoy|{n}': f'Lleva {numero_masc(n)} excesos hoy.' for n in range(2, 151)}})
+# Velocidad: 2026-12-04 (Velocidad v1.19): el conteo de excesos de hoy ya no se dice; va en la tarjeta por rango.
 # Tercera oración "lleva N hoy" en los otros add-ins (2026-12-03): mismo texto que conteoHablado / conteoRegenHablado.
 EXTRAS['_build_temperatura'].update({'hoy|1': 'Es su primer evento de temperatura hoy.',
                                      **{f'hoy|{n}': f'Lleva {numero_masc(n)} eventos de temperatura hoy.' for n in range(2, 61)}})
