@@ -55,9 +55,23 @@ def clave_movil(nombre):
     return re.split(r'[-\s]', str(nombre).strip())[0].upper()
 
 
+LETRAS = dict(zip('ABCDEFGHIJKLMNOPQRSTUVWXYZ', ['a', 'be', 'ce', 'de', 'e', 'efe', 'ge', 'hache', 'i', 'jota', 'ka', 'ele',
+    'eme', 'ene', 'o', 'pe', 'cu', 'erre', 'ese', 'te', 'u', 'uve', 'uve doble', 'equis', 'ye', 'zeta']))
+
+
 def movil_hablado(clave):
-    """Por pares, como por radio (igual que movilHablado en ui.js): 1094 -> "Móvil diez noventa y cuatro"."""
-    return 'Móvil ' + (par(clave[:2]) + ' ' + par(clave[2:]) if re.fullmatch(r'\d{4}', clave) else clave)
+    """Como por radio (igual que movilHablado en ui.js y alertasFallas.js):
+    1094 -> "Móvil diez noventa y cuatro", 11004 -> "Móvil once cero cero cuatro",
+    TUCAN63 -> "Móvil Tucán sesenta y tres", LSY868 -> "Móvil ele ese ye, ocho seis ocho". Otros: tal cual."""
+    if re.fullmatch(r'\d{4}', clave):
+        return f'Móvil {par(clave[:2])} {par(clave[2:])}'
+    if re.fullmatch(r'\d{5}', clave):
+        return f'Móvil {par(clave[:2])} {UNIDADES[int(clave[2])]} {par(clave[3:])}'
+    if t := re.fullmatch(r'TUCAN(\d{1,2})', clave):
+        return f'Móvil Tucán {numero(int(t.group(1)))}'
+    if t := re.fullmatch(r'([A-Z]{3})(\d{3})', clave):
+        return f"Móvil {' '.join(LETRAS[l] for l in t.group(1))}, {' '.join(UNIDADES[int(d)] for d in t.group(2))}"
+    return f'Móvil {clave}'
 
 
 # Frases por add-in: clave -> texto. La clave la arma igual el add-in (ver la .parte.js de cada uno).

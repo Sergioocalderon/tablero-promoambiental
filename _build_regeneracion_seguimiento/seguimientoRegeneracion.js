@@ -986,9 +986,20 @@ geotab.addin.seguimientoRegeneracion = function () {
     var x = Number(p);
     return x < 30 ? UNIDADES[x] : DECENAS[Math.floor(x / 10)] + (x % 10 ? ' y ' + UNIDADES[x % 10] : '');
   }
+  var LETRAS_HABLADAS = { A: 'a', B: 'be', C: 'ce', D: 'de', E: 'e', F: 'efe', G: 'ge', H: 'hache', I: 'i', J: 'jota', K: 'ka', L: 'ele', M: 'eme',
+    N: 'ene', O: 'o', P: 'pe', Q: 'cu', R: 'erre', S: 'ese', T: 'te', U: 'u', V: 'uve', W: 'uve doble', X: 'equis', Y: 'ye', Z: 'zeta' };
+  // Igual que movil_hablado en grabar_voz_dora.py: 1149 -> "once cuarenta y nueve", 11004 -> "once cero cero cuatro",
+  // TUCAN63 -> "Tucán sesenta y tres", LSY868 -> "ele ese ye, ocho seis ocho". Otros: tal cual.
   function movilHablado(nombre) {
-    var m = String(nombre).split(/[-\s]/)[0];
-    return 'Móvil ' + (/^\d{4}$/.test(m) ? parHablado(m.slice(0, 2)) + ' ' + parHablado(m.slice(2)) : m);   // otros largos: tal cual
+    var m = String(nombre).trim().split(/[-\s]/)[0].toUpperCase(), t;
+    if (/^\d{4}$/.test(m)) return 'Móvil ' + parHablado(m.slice(0, 2)) + ' ' + parHablado(m.slice(2));
+    if (/^\d{5}$/.test(m)) return 'Móvil ' + parHablado(m.slice(0, 2)) + ' ' + UNIDADES[Number(m.charAt(2))] + ' ' + parHablado(m.slice(3));
+    t = /^TUCAN(\d{1,2})$/.exec(m);
+    if (t) return 'Móvil Tucán ' + parHablado(String(Number(t[1])));
+    t = /^([A-Z]{3})(\d{3})$/.exec(m);
+    if (t) return 'Móvil ' + t[1].split('').map(function (l) { return LETRAS_HABLADAS[l]; }).join(' ') + ', ' +
+      t[2].split('').map(function (d) { return UNIDADES[Number(d)]; }).join(' ');
+    return 'Móvil ' + m;
   }
 
   // Clave del móvil en el banco de Dora: igual que clave_movil en grabar_voz_dora.py ("1094-LSX408" -> "1094").
@@ -1294,7 +1305,14 @@ geotab.addin.seguimientoRegeneracion = function () {
     var rebote = actual && tMinimo !== null && tMinimo < actual[0] && actual[1] - minimo >= REGEN_CAIDA_MIN_PP ? { valor: minimo, t: tMinimo } : null;
     var edad = (ahoraMs - regen[regen.length - 1][0]) / MS_MIN;
     // Con el testigo mudo, la duración observada llega hasta su última lectura (no se inventan horas sin dato).
-    var minutos = ((edad > REGEN_SIN_LECTURAS_MIN ? regen[regen.length - 1][0] : ahoraMs) - inicio) / MS_MIN;
+    var finRacha = edad > REGEN_SIN_LECTURAS_MIN ? regen[regen.length - 1][0] : ahoraMs;
+    var minutos = (finRacha - inicio) / MS_MIN;
+    // v1.45: cuánto de la racha fue regenerando (1) y cuánto solo pidiéndola (2). Cada lectura vale hasta la siguiente.
+    var minutosPorValor = { 1: 0, 2: 0 };
+    for (var k = i; k < regen.length; k++) {
+      var hastaK = k + 1 < regen.length ? regen[k + 1][0] : finRacha;
+      if (minutosPorValor[regen[k][1]] !== undefined) minutosPorValor[regen[k][1]] += Math.max(0, hastaK - regen[k][0]) / MS_MIN;
+    }
 
     var pulsos = [], activo = false;
     (interruptor || []).forEach(function (m) {
@@ -1356,7 +1374,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       else consejo = 'Esperar: regenera sola. Se pide la manual si el hollín llega a ' + REGEN_HOLLIN_VALIDAR + ' %, o si a los ' + REGEN_ATENCION_MIN + ' min sigue en ' + REGEN_HOLLIN_ATENCION + ' % o más sin bajar.';
     }
     return {
-      inicio: inicio, minutos: minutos, desdeAntes: desdeAntes, hollinAntes: antes, hollinMin: minimo, caida: caida,
+      inicio: inicio, minutos: minutos, minutosPorValor: minutosPorValor, desdeAntes: desdeAntes, hollinAntes: antes, hollinMin: minimo, caida: caida,
       hollinActual: actual ? { valor: actual[1], t: actual[0] } : null, motorApagado: apagado, rebote: rebote,
       // Pico solo si el hollín subió sobre el inicio y ya bajó al menos REGEN_BAJA_DESDE_PICO_PP desde ahí (y no volvió a subir).
       hollinPico: !rebote && pico !== null && actual && pico > (antes === null ? actual[1] : Math.max(antes, actual[1])) && pico - actual[1] >= REGEN_BAJA_DESDE_PICO_PP ? pico : null,
@@ -2475,7 +2493,8 @@ geotab.addin.seguimientoRegeneracion = function () {
     } else if (rg) {
       m.tarjetas.push({
         titulo: 'Duración observada', valor: (rg.desdeAntes ? '≥ ' : '') + fmtDuracion(rg.minutos / 60),
-        sub: rg.desdeAntes ? 'ya estaba activo al empezar las ' + HORAS_REGEN_ACTIVA + ' h' : 'testigo de regeneración activo', icono: 'reloj'
+        sub: (rg.desdeAntes ? 'ya estaba activo al empezar las ' + HORAS_REGEN_ACTIVA + ' h · ' : '') +
+          'regenerando ' + fmtDuracion(rg.minutosPorValor[1] / 60) + ' · solo pedida ' + fmtDuracion(rg.minutosPorValor[2] / 60), icono: 'reloj'
       });
       m.tarjetas.push({
         titulo: 'Inicio', valor: (rg.desdeAntes ? 'antes del ' : '') + fmtFechaSeg(rg.inicio),

@@ -102,12 +102,17 @@ GRUPOS_RAIZ_NO_CIUDAD = {'tipologia'}
 
 
 def conectar_geotab():
-    api = mygeotab.API(
-        username=os.environ["GEOTAB_USUARIO"],
-        password=os.environ["GEOTAB_CONTRASENA"],
-        database=os.environ["GEOTAB_DATABASE"],
-        server=os.environ.get("GEOTAB_SERVER", "my.geotab.com"),
+    # Reutiliza la sesion de la corrida anterior si el workflow la guardo (ver api_con_sesion_guardada en
+    # herramientas/geotab_comun.py); si no hay, se autentica como siempre.
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "herramientas"))
+    from geotab_comun import api_con_sesion_guardada
+    api = api_con_sesion_guardada(
+        os.environ["GEOTAB_USUARIO"], os.environ["GEOTAB_CONTRASENA"],
+        os.environ["GEOTAB_DATABASE"], os.environ.get("GEOTAB_SERVER", "my.geotab.com"),
     )
+    if api.credentials.session_id:
+        return api
     # Un error transitorio de red/Geotab aqui tumbaba toda la corrida (exit 1 en GitHub Actions
     # y un correo de fallo); se reintenta igual que api_get_con_reintentos.
     for intento in range(1, 4):

@@ -81,11 +81,60 @@ def cargar_credenciales_geotab():
 
 def conectar_geotab():
     cred = cargar_credenciales_geotab()
-    api = mygeotab.API(
-        username=cred['usuario'], password=cred['contrasena'],
-        database=cred['database'], server=cred['server'],
-    )
-    api.authenticate()
+    api = api_con_sesion_guardada(cred['usuario'], cred['contrasena'], cred['database'], cred['server'])
+    if not api.credentials.session_id:
+        api.authenticate()
+    return api
+
+
+# ---------------------------------------------------------------------------
+# Sesion de Geotab reutilizada entre corridas (2026-12-04)
+# ---------------------------------------------------------------------------
+# El workflow del bot corre cada ~1,5 min y cada corrida abria ~4 sesiones nuevas (bot, vigilancia DPF, cruces y
+# regeneracion activa): unos 150 inicios de sesion por hora con el mismo usuario. Si GEOTAB_SESION_ARCHIVO esta
+# definida (solo en el workflow), la sesion se guarda ahi y la siguiente conexion la reutiliza; si ya vencio, mygeotab
+# vuelve a autenticarse solo (tiene la contrasena) y al salir se guarda la nueva. El archivo va CIFRADO con una clave
+# derivada de la contrasena: la cache de Actions de un repo publico la puede restaurar un PR desde un fork.
+# Sin la variable (uso local) todo sigue igual: una sesion nueva por conexion.
+
+def _cifrador_sesion(contrasena):
+    import base64
+    import hashlib
+    from cryptography.fernet import Fernet
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(('geotab-sesion|' + contrasena).encode()).digest()))
+
+
+def api_con_sesion_guardada(usuario, contrasena, database, server):
+    """mygeotab.API con la sesion guardada si hay una valida para este usuario/base; si no, sin sesion (se autentica
+    al primer uso). Registra el guardado de la sesion al terminar el proceso."""
+    import atexit
+    import json
+    ruta = os.environ.get('GEOTAB_SESION_ARCHIVO')
+    guardada = None
+    if ruta and os.path.exists(ruta):
+        try:
+            with open(ruta, 'rb') as f:
+                guardada = json.loads(_cifrador_sesion(contrasena).decrypt(f.read()))
+            if guardada.get('usuario') != usuario or guardada.get('database') != database:
+                guardada = None
+        except Exception as e:   # archivo de otra contrasena, danado o sin cryptography: se abre sesion nueva
+            print(f'Sesion de Geotab guardada no usable ({type(e).__name__}); se abre una nueva.')
+            guardada = None
+    api = mygeotab.API(username=usuario, password=contrasena, database=database,
+                       server=guardada['server'] if guardada else server,
+                       session_id=guardada['session_id'] if guardada else None)
+    if ruta:
+        def _guardar():
+            c = api.credentials
+            if not c or not c.session_id:
+                return
+            try:
+                datos = json.dumps({'usuario': usuario, 'database': database, 'server': c.server, 'session_id': c.session_id})
+                with open(ruta, 'wb') as f:
+                    f.write(_cifrador_sesion(contrasena).encrypt(datos.encode()))
+            except Exception as e:
+                print(f'No se pudo guardar la sesion de Geotab: {e}')
+        atexit.register(_guardar)
     return api
 
 

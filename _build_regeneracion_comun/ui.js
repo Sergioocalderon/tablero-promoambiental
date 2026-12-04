@@ -413,9 +413,20 @@
     var x = Number(p);
     return x < 30 ? UNIDADES[x] : DECENAS[Math.floor(x / 10)] + (x % 10 ? ' y ' + UNIDADES[x % 10] : '');
   }
+  var LETRAS_HABLADAS = { A: 'a', B: 'be', C: 'ce', D: 'de', E: 'e', F: 'efe', G: 'ge', H: 'hache', I: 'i', J: 'jota', K: 'ka', L: 'ele', M: 'eme',
+    N: 'ene', O: 'o', P: 'pe', Q: 'cu', R: 'erre', S: 'ese', T: 'te', U: 'u', V: 'uve', W: 'uve doble', X: 'equis', Y: 'ye', Z: 'zeta' };
+  // Igual que movil_hablado en grabar_voz_dora.py: 1149 -> "once cuarenta y nueve", 11004 -> "once cero cero cuatro",
+  // TUCAN63 -> "Tucán sesenta y tres", LSY868 -> "ele ese ye, ocho seis ocho". Otros: tal cual.
   function movilHablado(nombre) {
-    var m = String(nombre).split(/[-\s]/)[0];
-    return 'Móvil ' + (/^\d{4}$/.test(m) ? parHablado(m.slice(0, 2)) + ' ' + parHablado(m.slice(2)) : m);   // otros largos: tal cual
+    var m = String(nombre).trim().split(/[-\s]/)[0].toUpperCase(), t;
+    if (/^\d{4}$/.test(m)) return 'Móvil ' + parHablado(m.slice(0, 2)) + ' ' + parHablado(m.slice(2));
+    if (/^\d{5}$/.test(m)) return 'Móvil ' + parHablado(m.slice(0, 2)) + ' ' + UNIDADES[Number(m.charAt(2))] + ' ' + parHablado(m.slice(3));
+    t = /^TUCAN(\d{1,2})$/.exec(m);
+    if (t) return 'Móvil Tucán ' + parHablado(String(Number(t[1])));
+    t = /^([A-Z]{3})(\d{3})$/.exec(m);
+    if (t) return 'Móvil ' + t[1].split('').map(function (l) { return LETRAS_HABLADAS[l]; }).join(' ') + ', ' +
+      t[2].split('').map(function (d) { return UNIDADES[Number(d)]; }).join(' ');
+    return 'Móvil ' + m;
   }
 
   // Clave del móvil en el banco de Dora: igual que clave_movil en grabar_voz_dora.py ("1094-LSX408" -> "1094").

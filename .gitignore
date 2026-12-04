@@ -3,6 +3,7 @@
 *.xlsx
 ~$*.xlsx
 telegram_estado.json
+geotab_sesion.enc
 herramientas/estado_cumplimiento_regeneracion.json
 herramientas/estado_senales_motor.json
 __pycache__/

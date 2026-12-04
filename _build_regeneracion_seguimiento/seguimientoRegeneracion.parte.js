@@ -267,7 +267,14 @@
     var rebote = actual && tMinimo !== null && tMinimo < actual[0] && actual[1] - minimo >= REGEN_CAIDA_MIN_PP ? { valor: minimo, t: tMinimo } : null;
     var edad = (ahoraMs - regen[regen.length - 1][0]) / MS_MIN;
     // Con el testigo mudo, la duración observada llega hasta su última lectura (no se inventan horas sin dato).
-    var minutos = ((edad > REGEN_SIN_LECTURAS_MIN ? regen[regen.length - 1][0] : ahoraMs) - inicio) / MS_MIN;
+    var finRacha = edad > REGEN_SIN_LECTURAS_MIN ? regen[regen.length - 1][0] : ahoraMs;
+    var minutos = (finRacha - inicio) / MS_MIN;
+    // v1.45: cuánto de la racha fue regenerando (1) y cuánto solo pidiéndola (2). Cada lectura vale hasta la siguiente.
+    var minutosPorValor = { 1: 0, 2: 0 };
+    for (var k = i; k < regen.length; k++) {
+      var hastaK = k + 1 < regen.length ? regen[k + 1][0] : finRacha;
+      if (minutosPorValor[regen[k][1]] !== undefined) minutosPorValor[regen[k][1]] += Math.max(0, hastaK - regen[k][0]) / MS_MIN;
+    }
 
     var pulsos = [], activo = false;
     (interruptor || []).forEach(function (m) {
@@ -329,7 +336,7 @@
       else consejo = 'Esperar: regenera sola. Se pide la manual si el hollín llega a ' + REGEN_HOLLIN_VALIDAR + ' %, o si a los ' + REGEN_ATENCION_MIN + ' min sigue en ' + REGEN_HOLLIN_ATENCION + ' % o más sin bajar.';
     }
     return {
-      inicio: inicio, minutos: minutos, desdeAntes: desdeAntes, hollinAntes: antes, hollinMin: minimo, caida: caida,
+      inicio: inicio, minutos: minutos, minutosPorValor: minutosPorValor, desdeAntes: desdeAntes, hollinAntes: antes, hollinMin: minimo, caida: caida,
       hollinActual: actual ? { valor: actual[1], t: actual[0] } : null, motorApagado: apagado, rebote: rebote,
       // Pico solo si el hollín subió sobre el inicio y ya bajó al menos REGEN_BAJA_DESDE_PICO_PP desde ahí (y no volvió a subir).
       hollinPico: !rebote && pico !== null && actual && pico > (antes === null ? actual[1] : Math.max(antes, actual[1])) && pico - actual[1] >= REGEN_BAJA_DESDE_PICO_PP ? pico : null,
@@ -1448,7 +1455,8 @@
     } else if (rg) {
       m.tarjetas.push({
         titulo: 'Duración observada', valor: (rg.desdeAntes ? '≥ ' : '') + fmtDuracion(rg.minutos / 60),
-        sub: rg.desdeAntes ? 'ya estaba activo al empezar las ' + HORAS_REGEN_ACTIVA + ' h' : 'testigo de regeneración activo', icono: 'reloj'
+        sub: (rg.desdeAntes ? 'ya estaba activo al empezar las ' + HORAS_REGEN_ACTIVA + ' h · ' : '') +
+          'regenerando ' + fmtDuracion(rg.minutosPorValor[1] / 60) + ' · solo pedida ' + fmtDuracion(rg.minutosPorValor[2] / 60), icono: 'reloj'
       });
       m.tarjetas.push({
         titulo: 'Inicio', valor: (rg.desdeAntes ? 'antes del ' : '') + fmtFechaSeg(rg.inicio),

@@ -1,7 +1,7 @@
 {
     "name": "Seguimiento de Velocidad",
     "supportEmail": "sergio.calderon@promoambientaldistrito.com",
-    "version": "1.17",
+    "version": "1.18",
     "items": [
         {
             "url": "seguimientoVelocidad.html",
