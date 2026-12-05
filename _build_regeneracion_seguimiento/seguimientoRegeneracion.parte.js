@@ -1684,7 +1684,7 @@
     }
     return item('<span style="display:inline-block;width:14px;height:10px;background:' + C.lampara + ';border:1px solid ' + C.lamparaTxt + '"></span>', 'Lámpara DPF encendida') +
       (conRegen ? item('<span style="display:inline-block;width:14px;height:10px;background:' + C.regenActiva + ';border:1px solid ' + C.regenActivaTxt + '"></span>', 'Regeneración activa o pedida (testigo)') : '') +
-      item(raya(C.regen, 'dotted', 2), 'Regeneración detectada (caída del hollín)') +
+      item(raya(C.regen, 'dotted', 2), 'Bajada de hollín (activa o pasiva)') +
       item(raya(C.interruptor, 'solid', 2), 'Interruptor manual activado') +
       item(raya(C.hueco, 'dashed', 2), 'Intervalo sin lecturas');
   }
@@ -1744,12 +1744,26 @@
     // Bajó pero sin la temperatura de una regeneración completa: separado de "no bajó" para que la etiqueta
     // no contradiga la caída que se ve en la tarjeta (caso 1157, 24/11: bajó 66 pts con 441 °C).
     BAJO_T_BAJA: { etiqueta: 'Bajó el hollín (el DPF no llegó a ' + HIST_T_EFECTIVA + ' °C)', color: D.amarillo },
+    // v1.48: bajó algo pero menos del mínimo; antes salía "No bajó el hollín" aunque la tarjeta mostrara 24 % → 15 %.
+    BAJO_POCO: { etiqueta: 'Bajó menos de ' + REGEN_CAIDA_MIN_PP + ' pts', color: D.naranja },
     INCOMPLETA: { etiqueta: 'No bajó el hollín', color: D.naranja },
     SIN_CALENTAR: { etiqueta: 'No calentó el filtro', color: D.muted },
     ABORTADA: { etiqueta: 'Abortada (menos de 2 min)', color: D.muted },
     SIN_DATO: { etiqueta: 'Sin hollín para medir', color: D.muted },
     EN_CURSO: { etiqueta: 'En curso', color: D.azul }
   };
+
+  // v1.49: "No calentó el filtro" lleva la temperatura máxima medida, para que se vea en qué se basa.
+  // v1.52: cada una dice primero si fue efectiva (mismo criterio que el KPI "Efectivas"): ✓ Efectiva, ✗ No efectiva o
+  // ? Sin confirmar (bajó pero sin temperatura, o sin hollín para medir), y después el motivo.
+  function etiquetaRegen(s) {
+    var e = RESULTADO_REGEN[s.resultado].etiqueta;
+    if (s.resultado === 'SIN_CALENTAR') e += ' (máx. ' + Math.round(s.tempMax) + ' °C)';
+    if (s.resultado === 'EFECTIVA') return '✓ Efectiva';
+    if (s.resultado === 'EN_CURSO') return e;
+    var motivo = e.charAt(0).toLowerCase() + e.slice(1);
+    return (s.resultado === 'BAJO_SIN_T' || s.resultado === 'SIN_DATO' ? '? Sin confirmar · ' : '✗ No efectiva · ') + motivo;
+  }
 
   function senalDeVehiculo(idDiag, idVeh, desdeMs, hastaMs) {
     return apiCall('Get', {
@@ -1802,6 +1816,7 @@
         : s.caida >= REGEN_CAIDA_MIN_PP && s.tempMax === null ? 'BAJO_SIN_T'
         : s.caida >= REGEN_CAIDA_MIN_PP && s.tempMax >= HIST_T_EFECTIVA ? 'EFECTIVA'
         : s.caida >= REGEN_CAIDA_MIN_PP ? 'BAJO_T_BAJA'
+        : s.caida > 0 ? 'BAJO_POCO'
         : 'INCOMPLETA';
     });
     return sesiones;
@@ -1896,6 +1911,8 @@
     resumen.appendChild(cajaDato('La más larga', fmtDuracion(larga.minutos / 60), fmtFecha(larga.desde)));
     resumen.appendChild(cajaDato('Efectivas', efectivas + ' de ' + sesiones.length, 'bajó ≥ ' + REGEN_CAIDA_MIN_PP + ' pts y llegó a ' + HIST_T_EFECTIVA + ' °C'));
     caja.appendChild(resumen);
+    caja.appendChild(crear('div', { fontSize: '0.74rem', color: D.muted, margin: '-4px 0 12px 0' },
+      'Solo regeneraciones activas (la ECU enciende el testigo). Las bajadas de hollín manejando, sin testigo, son regeneración pasiva y se ven solo en la gráfica.'));
 
     // Barras de duración, la más reciente arriba.
     var recientes = sesiones.slice().reverse();
@@ -1910,7 +1927,7 @@
       var pista = crear('div', { display: 'flex', alignItems: 'center', gap: '8px', minWidth: '0' });
       pista.appendChild(crear('div', { height: '12px', borderRadius: '0 4px 4px 0', background: res.color, flex: 'none', width: Math.max(0.8, s.minutos / maxMin * 60) + '%' }));
       pista.appendChild(crear('span', { color: D.textSoft, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
-        fmtDuracion(s.minutos / 60) + ' · ' + textoHollin(s) + ' · ' + res.etiqueta));
+        fmtDuracion(s.minutos / 60) + ' · ' + textoHollin(s) + ' · ' + etiquetaRegen(s)));
       fila.appendChild(pista);
       barras.appendChild(fila);
     });
@@ -1923,7 +1940,7 @@
       var res = RESULTADO_REGEN[s.resultado];
       var t = crear('div', { background: D.panelAlt, border: '1px solid ' + D.border, borderLeft: '3px solid ' + res.color, borderRadius: '6px', padding: '10px 12px', marginBottom: '12px' });
       t.appendChild(crear('div', { fontSize: '0.74rem', fontWeight: '700', color: res.color, letterSpacing: '0.04em', marginBottom: '8px' },
-        'REGENERACIÓN ' + (sesiones.length - i) + ' · ' + (s.manuales.length ? 'MANUAL (botón ' + fmtFecha(s.manuales[0]) + ')' : 'AUTOMÁTICA') + ' · ' + res.etiqueta.toUpperCase()));
+        'REGENERACIÓN ' + (sesiones.length - i) + ' · ' + (s.manuales.length ? 'MANUAL (botón ' + fmtFecha(s.manuales[0]) + ')' : 'AUTOMÁTICA') + ' · ' + etiquetaRegen(s).toUpperCase()));
       var cajas = crear('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px', marginBottom: '8px' });
       cajas.appendChild(cajaDato('Duración', fmtDuracion(s.minutos / 60), s.abierta ? 'sigue activa' : null, res.color));
       cajas.appendChild(cajaDato('Inicio', fmtFechaSeg(s.desde)));
@@ -2160,7 +2177,7 @@
     var anchoGraf = IW - 24, altoGraf = anchoGraf * GRAF.H / GRAF.W;
     var leyenda = [
       { caja: true, color: C.lampara, borde: C.lamparaTxt, t: 'Lámpara DPF encendida' },
-      { color: C.regen, trazo: [3, 5], t: 'Regeneración detectada (caída del hollín)' },
+      { color: C.regen, trazo: [3, 5], t: 'Bajada de hollín (activa o pasiva)' },
       { color: C.interruptor, trazo: [], t: 'Interruptor manual activado' },
       { color: C.hueco, trazo: [8, 6], t: 'Intervalo sin lecturas' }
     ];
@@ -2694,36 +2711,136 @@
     return out.join('');
   }
 
-  // Hollín de todo el período con las regeneraciones como franjas azules y la raya del umbral de la marca.
-  var GRAF_PER = { W: 960, H: 220, ml: 40, mr: 10, mt: 14, mb: 24 };
-  function svgHollinPeriodo(lecturas, sesiones, desde, ahora, umbral) {
-    var C = TEMA_GRAFICA, pts = lecturas.filter(function (p) { return p[0] >= desde && p[0] <= ahora; });
-    if (!pts.length) return null;
+  // Hollín de todo el período (v1.50): curva con relleno suave, regeneraciones en un carril propio arriba (color = resultado,
+  // el mismo de las tarjetas) y franja tenue en la gráfica, raya del umbral de la marca. Las franjas de 1-2 px de antes
+  // se confundían con la rejilla.
+  var GRAF_PER = { W: 960, H: 260, ml: 44, mr: 12, mt: 26, mb: 24, carrilY: 6, carrilH: 11 };
+  function puntosPeriodo(lecturas, desde, ahora) {
+    return lecturas.filter(function (p) { return p[0] >= desde && p[0] <= ahora; });
+  }
+  function escalaPeriodo(pts, desde, ahora) {
     var hi = Math.max(100, Math.ceil(Math.max.apply(null, pts.map(function (p) { return p[1]; })) / 50) * 50);
     var pw = GRAF_PER.W - GRAF_PER.ml - GRAF_PER.mr, ph = GRAF_PER.H - GRAF_PER.mt - GRAF_PER.mb;
-    function x(t) { return GRAF_PER.ml + (t - desde) / (ahora - desde) * pw; }
-    function y(v) { return GRAF_PER.mt + ph - Math.min(v, hi) / hi * ph; }
+    return {
+      hi: hi, pw: pw, ph: ph,
+      x: function (t) { return GRAF_PER.ml + (t - desde) / (ahora - desde) * pw; },
+      y: function (v) { return GRAF_PER.mt + ph - Math.min(Math.max(v, 0), hi) / hi * ph; }
+    };
+  }
+  function svgHollinPeriodo(lecturas, sesiones, desde, ahora, umbral) {
+    var C = TEMA_GRAFICA, pts = puntosPeriodo(lecturas, desde, ahora);
+    if (!pts.length) return null;
+    var E = escalaPeriodo(pts, desde, ahora), x = E.x, y = E.y, base = GRAF_PER.mt + E.ph;
     function n(v) { return Math.round(v * 10) / 10; }
-    var out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + GRAF_PER.W + ' ' + GRAF_PER.H + '" width="100%" role="img" aria-label="Hollín del período" style="display:block;font-family:Arial,Helvetica,sans-serif">'];
-    for (var v = 0; v <= hi; v += hi <= 100 ? 25 : 50) {
-      out.push('<line x1="' + GRAF_PER.ml + '" x2="' + (GRAF_PER.ml + pw) + '" y1="' + n(y(v)) + '" y2="' + n(y(v)) + '" stroke="' + C.rejilla + '"/>');
-      out.push('<text x="' + (GRAF_PER.ml - 6) + '" y="' + n(y(v) + 3.5) + '" text-anchor="end" font-size="10" fill="' + C.texto + '">' + Math.round(v) + '</text>');
+    var out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + GRAF_PER.W + ' ' + GRAF_PER.H + '" width="100%" role="img" aria-label="Hollín del período" style="display:block;font-family:Arial,Helvetica,sans-serif">',
+      '<defs><linearGradient id="relleno-hollin-per" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + C.linea + '" stop-opacity="0.28"/>' +
+      '<stop offset="1" stop-color="' + C.linea + '" stop-opacity="0.02"/></linearGradient></defs>'];
+    for (var v = 0; v <= E.hi; v += E.hi <= 100 ? 25 : 50) {
+      out.push('<line x1="' + GRAF_PER.ml + '" x2="' + (GRAF_PER.ml + E.pw) + '" y1="' + n(y(v)) + '" y2="' + n(y(v)) + '" stroke="' + C.rejilla + '" stroke-opacity="0.6"/>');
+      out.push('<text x="' + (GRAF_PER.ml - 6) + '" y="' + n(y(v) + 3.5) + '" text-anchor="end" font-size="10" fill="' + C.texto + '">' + Math.round(v) + ' %</text>');
     }
+    out.push('<text x="' + (GRAF_PER.ml - 6) + '" y="' + (GRAF_PER.carrilY + 9) + '" text-anchor="end" font-size="9" fill="' + C.texto + '">regen.</text>');
+    out.push('<rect x="' + GRAF_PER.ml + '" y="' + GRAF_PER.carrilY + '" width="' + E.pw + '" height="' + GRAF_PER.carrilH + '" rx="3" fill="' + C.rejilla + '" fill-opacity="0.35"/>');
     sesiones.forEach(function (s) {
-      var x1 = x(Math.max(s.desde, desde)), x2 = Math.max(x1 + 1.5, x(s.hasta));
-      out.push('<rect x="' + n(x1) + '" y="' + GRAF_PER.mt + '" width="' + n(x2 - x1) + '" height="' + ph + '" fill="' + C.regenActiva + '"/>');
+      var x1 = x(Math.max(s.desde, desde)), x2 = Math.max(x1 + 4, x(Math.min(s.hasta, ahora)));
+      var color = (RESULTADO_REGEN[s.resultado] || RESULTADO_REGEN.SIN_DATO).color;
+      out.push('<rect x="' + n(x1) + '" y="' + GRAF_PER.mt + '" width="' + n(x2 - x1) + '" height="' + E.ph + '" fill="' + color + '" fill-opacity="0.10"/>');
+      out.push('<rect x="' + n(x1) + '" y="' + GRAF_PER.carrilY + '" width="' + n(x2 - x1) + '" height="' + GRAF_PER.carrilH + '" rx="2" fill="' + color + '"/>');
     });
     if (typeof umbral === 'number') {
-      out.push('<line x1="' + GRAF_PER.ml + '" x2="' + (GRAF_PER.ml + pw) + '" y1="' + n(y(umbral)) + '" y2="' + n(y(umbral)) + '" stroke="' + C.interruptor + '" stroke-dasharray="6 4"/>');
-      out.push('<text x="' + (GRAF_PER.ml + pw - 4) + '" y="' + n(y(umbral) - 4) + '" text-anchor="end" font-size="10" fill="' + C.interruptor + '">umbral ' + Math.round(umbral) + ' %</text>');
+      out.push('<line x1="' + GRAF_PER.ml + '" x2="' + (GRAF_PER.ml + E.pw) + '" y1="' + n(y(umbral)) + '" y2="' + n(y(umbral)) + '" stroke="' + C.interruptor + '" stroke-width="1.5" stroke-dasharray="6 4"/>');
+      out.push('<text x="' + (GRAF_PER.ml + E.pw - 4) + '" y="' + n(y(umbral) - 5) + '" text-anchor="end" font-size="10" fill="' + C.interruptor + '" stroke="' + D.bg + '" stroke-width="3" paint-order="stroke">umbral ' + Math.round(umbral) + ' %</text>');
     }
-    // Línea cortada donde no hay lecturas por más de 3 h (motor apagado o sin señal): no se une lo que no se midió.
-    var d = '';
-    pts.forEach(function (p, i) { d += (i && p[0] - pts[i - 1][0] <= 3 * MS_HORA ? 'L' : 'M') + n(x(p[0])) + ' ' + n(y(p[1])); });
-    out.push('<path d="' + d + '" fill="none" stroke="' + C.linea + '" stroke-width="1.4"/>');
+    // Tramos continuos: se corta donde no hay lecturas por más de 3 h (motor apagado o sin señal); no se une lo que no se midió.
+    var tramos = [];
+    pts.forEach(function (p, i) {
+      if (!i || p[0] - pts[i - 1][0] > 3 * MS_HORA) tramos.push([]);
+      tramos[tramos.length - 1].push(p);
+    });
+    tramos.forEach(function (tr) {
+      var linea = tr.map(function (p, i) { return (i ? 'L' : 'M') + n(x(p[0])) + ' ' + n(y(p[1])); }).join('');
+      out.push('<path d="' + linea + 'L' + n(x(tr[tr.length - 1][0])) + ' ' + n(base) + 'L' + n(x(tr[0][0])) + ' ' + n(base) + 'Z" fill="url(#relleno-hollin-per)"/>');
+      out.push('<path d="' + linea + '" fill="none" stroke="' + C.linea + '" stroke-width="1.6" stroke-linejoin="round"/>');
+    });
     ejeDias(out, desde, ahora, x, GRAF_PER.H - 6);
     out.push('</svg>');
     return out.join('');
+  }
+
+  // Leyenda con muestras dibujadas (no se nombran colores en el texto). Solo los resultados que aparecen en el período.
+  function leyendaHollinPeriodo(sesiones, umbral, paraPdf) {
+    var C = TEMA_GRAFICA, fila = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '6px 16px', fontSize: '0.72rem', color: D.textSoft, margin: '2px 0 8px 0' });
+    function item(muestra, texto) {
+      var it = crear('span', { display: 'inline-flex', alignItems: 'center', gap: '6px' });
+      it.appendChild(muestra);
+      it.appendChild(crear('span', {}, texto));
+      fila.appendChild(it);
+    }
+    item(crear('span', { width: '18px', height: '0', borderTop: '2px solid ' + C.linea }), 'Hollín');
+    var porColor = {};
+    sesiones.forEach(function (s) {
+      var r = RESULTADO_REGEN[s.resultado] || RESULTADO_REGEN.SIN_DATO;
+      porColor[r.color] = porColor[r.color] || [];
+      if (porColor[r.color].indexOf(r.etiqueta) < 0) porColor[r.color].push(r.etiqueta);
+    });
+    Object.keys(porColor).forEach(function (color) {
+      item(crear('span', { width: '12px', height: '10px', borderRadius: '2px', background: color }), 'Regeneración: ' + porColor[color].map(function (e) { return e.charAt(0).toLowerCase() + e.slice(1); }).join(' / '));
+    });
+    if (typeof umbral === 'number') item(crear('span', { width: '18px', height: '0', borderTop: '2px dashed ' + C.interruptor }), 'Umbral de la marca');
+    fila.appendChild(crear('span', { color: D.muted }, 'Línea cortada: más de 3 h sin lecturas.' + (paraPdf ? '' : ' Pase el mouse para ver cada lectura.')));
+    return fila;
+  }
+
+  // Cursor + tooltip: lectura más cercana y, si cae dentro de una regeneración, su resultado.
+  function hoverHollinPeriodo(cont, lecturas, sesiones, desde, ahora) {
+    var pts = puntosPeriodo(lecturas, desde, ahora), svg = cont.querySelector('svg');
+    if (!pts.length || !svg) return;
+    var E = escalaPeriodo(pts, desde, ahora), NS = 'http://www.w3.org/2000/svg';
+    cont.style.position = 'relative';
+    var cursor = document.createElementNS(NS, 'line');
+    cursor.setAttribute('y1', GRAF_PER.carrilY);
+    cursor.setAttribute('y2', GRAF_PER.mt + E.ph);
+    cursor.setAttribute('stroke', '#E2E8F0');
+    cursor.setAttribute('stroke-opacity', '0.5');
+    cursor.style.display = 'none';
+    var punto = document.createElementNS(NS, 'circle');
+    punto.setAttribute('r', '4');
+    punto.setAttribute('fill', TEMA_GRAFICA.linea);
+    punto.setAttribute('stroke', D.bg);
+    punto.setAttribute('stroke-width', '2');
+    punto.style.display = 'none';
+    svg.appendChild(cursor);
+    svg.appendChild(punto);
+    var tip = crear('div', { position: 'absolute', top: '0', pointerEvents: 'none', display: 'none', background: D.panelAlt, border: '1px solid ' + D.border,
+      borderRadius: '6px', padding: '6px 9px', fontSize: '0.74rem', color: D.text, whiteSpace: 'nowrap', boxShadow: '0 4px 14px rgba(0,0,0,0.4)', zIndex: '5' });
+    cont.appendChild(tip);
+    function ocultar() { cursor.style.display = 'none'; punto.style.display = 'none'; tip.style.display = 'none'; }
+    cont.addEventListener('pointerleave', ocultar);
+    cont.addEventListener('pointermove', function (ev) {
+      var caja = svg.getBoundingClientRect(), escala = GRAF_PER.W / caja.width, vx = (ev.clientX - caja.left) * escala;
+      if (vx < GRAF_PER.ml || vx > GRAF_PER.ml + E.pw) { ocultar(); return; }
+      var t = desde + (vx - GRAF_PER.ml) / E.pw * (ahora - desde), cerca = null;
+      pts.forEach(function (p) { if (!cerca || Math.abs(p[0] - t) < Math.abs(cerca[0] - t)) cerca = p; });
+      var sinLectura = Math.abs(cerca[0] - t) > 90 * MS_MIN;
+      var ses = sesiones.filter(function (s) { return t >= s.desde && t <= Math.max(s.hasta, s.desde + 4 / E.pw * (ahora - desde)); })[0];
+      var cx = sinLectura ? vx : E.x(cerca[0]);
+      cursor.setAttribute('x1', cx);
+      cursor.setAttribute('x2', cx);
+      cursor.style.display = '';
+      punto.style.display = sinLectura ? 'none' : '';
+      punto.setAttribute('cx', E.x(cerca[0]));
+      punto.setAttribute('cy', E.y(cerca[1]));
+      tip.innerHTML = '';
+      tip.appendChild(crear('div', { fontWeight: '700' }, sinLectura ? fmtFecha(t) + ' · sin lecturas cerca' : fmtFecha(cerca[0]) + ' · hollín ' + Math.round(cerca[1]) + ' %'));
+      if (ses) {
+        var r = RESULTADO_REGEN[ses.resultado] || RESULTADO_REGEN.SIN_DATO;
+        tip.appendChild(crear('div', { color: r.color, marginTop: '2px' }, 'Regeneración ' + fmtFecha(ses.desde) + ' · ' + fmtDuracion(ses.minutos / 60)));
+        tip.appendChild(crear('div', { color: D.textSoft }, textoHollin(ses) + ' · ' + etiquetaRegen(ses)));
+      }
+      tip.style.display = '';
+      var px = cx / escala, ancho = tip.offsetWidth;
+      tip.style.left = Math.max(0, Math.min(caja.width - ancho, px + 12)) + 'px';
+    });
   }
 
   function tablaCodigos(codigos) {
@@ -2753,21 +2870,26 @@
     return b;
   }
 
-  function pintarFicha(cuerpo, f, r) {
+  function kpisFicha(f) {
     var ses = f.sesiones, terminadas = ses.filter(function (s) { return !s.abierta; });
     var entre = [];
     for (var i = 1; i < ses.length; i++) entre.push((ses[i].desde - ses[i - 1].desde) / MS_HORA);
     var cada = mediana(entre), despues = mediana(terminadas.filter(function (s) { return s.hollinMin !== null; }).map(function (s) { return s.hollinMin; }));
     var pedida = horasPedida(f.regen, f.ahora), escape = f.codigos.filter(function (c) { return c.escape; });
     var dias = Math.round((f.ahora - f.desde) / MS_DIA);
-
     var kpis = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' });
     kpis.appendChild(kpi(String(ses.length), 'Regeneraciones en ' + dias + ' días', 'azul', 'llama', D.azul));
     kpis.appendChild(kpi(cada === null ? '—' : fmtDuracion(cada), 'Cada cuánto regenera (mediana)', 'gris', 'reloj'));
     kpis.appendChild(kpi(fmtDuracion(pedida), 'Pidiéndola sin hacerla (testigo 2)', pedida >= 24 ? 'naranja' : 'gris', 'alerta', pedida >= 24 ? D.naranja : null));
     kpis.appendChild(kpi(despues === null ? '—' : Math.round(despues) + ' %', 'Hollín al terminar (mediana)', 'gris', 'ok'));
     kpis.appendChild(kpi(String(escape.length), 'Códigos del escape', escape.length ? 'rojo' : 'verde', 'llave', escape.length ? D.rojoTxt : D.verde));
-    cuerpo.appendChild(kpis);
+    return kpis;
+  }
+
+  function pintarFicha(cuerpo, f, r) {
+    var ses = f.sesiones, escape = f.codigos.filter(function (c) { return c.escape; });
+    var dias = Math.round((f.ahora - f.desde) / MS_DIA);
+    cuerpo.appendChild(kpisFicha(f));
     if (!f.regen.length) {
       cuerpo.appendChild(mensajeVacio('Este vehículo no reporta el testigo de regeneración en el período: no se pueden contar sus regeneraciones.'));
     }
@@ -2778,11 +2900,14 @@
     bDia.appendChild(gDia);
     cuerpo.appendChild(bDia);
 
-    var bHol = bloqueFicha('Hollín del período', 'Franjas azules: regenerando (testigo en 1). Raya amarilla: umbral de la marca. Línea cortada: más de 3 h sin lecturas.');
+    var bHol = bloqueFicha('Hollín del período', null);
     var svgH = svgHollinPeriodo(f.lecturas, ses, f.desde, f.ahora, r.umbralHollin);
     var gHol = crear('div');
-    if (svgH) gHol.innerHTML = svgH;
-    else gHol.appendChild(mensajeVacio('Este vehículo no reporta hollín en el período.'));
+    if (svgH) {
+      bHol.appendChild(leyendaHollinPeriodo(ses, r.umbralHollin));
+      gHol.innerHTML = svgH;
+      hoverHollinPeriodo(gHol, f.lecturas, ses, f.desde, f.ahora);
+    } else gHol.appendChild(mensajeVacio('Este vehículo no reporta hollín en el período.'));
     bHol.appendChild(gHol);
     cuerpo.appendChild(bHol);
 
@@ -2805,6 +2930,95 @@
     pintarHistorialRegen(caja, ses, f.lecturas, !f.regen.length, { dias: dias, maxTarjetas: MAX_TARJETAS_FICHA });
     bReg.appendChild(caja);
     cuerpo.appendChild(bReg);
+  }
+
+  // --- Informe PDF de la ficha (v1.51, pedido del usuario 2026-12-05) -------------------------------------------------------
+  // Usa lo que está en pantalla: el vehículo, el período (7/30/60 días) y "solo escape / todos los códigos". Se arma un HTML
+  // con las mismas gráficas y se abre el cuadro de impresión del navegador ("Guardar como PDF"); no carga librerías externas.
+  // Cada regeneración va en una tabla (todas las del período, no solo las 10 de la pantalla).
+  function tablaRegenPdf(sesiones) {
+    var tabla = crear('table', { width: '100%', borderCollapse: 'collapse', fontSize: '0.74rem', fontFamily: T.font });
+    var cab = crear('tr');
+    ['#', 'Inicio', 'Duración', 'Tipo', 'Hollín antes → mín', 'Temp. máx. DPF', 'Resultado'].forEach(function (h, i) {
+      cab.appendChild(crear('th', { textAlign: i === 0 || i === 2 || i === 5 ? 'right' : 'left', padding: '6px 7px', color: D.muted, fontWeight: '600', borderBottom: '1px solid ' + D.border, whiteSpace: 'nowrap' }, h));
+    });
+    var cabeza = crear('thead');   // el navegador repite el encabezado en cada página del PDF
+    cabeza.appendChild(cab);
+    tabla.appendChild(cabeza);
+    sesiones.slice().reverse().forEach(function (x, i) {
+      var tr = crear('tr'), res = RESULTADO_REGEN[x.resultado] || RESULTADO_REGEN.SIN_DATO;
+      var celda = function (txt, extra) { tr.appendChild(crear('td', Object.assign({ padding: '5px 7px', borderBottom: '1px solid ' + D.borde2, color: D.textSoft }, extra || {}), txt)); };
+      celda(String(sesiones.length - i), { textAlign: 'right', color: D.muted });
+      celda(fmtFechaSeg(x.desde), { whiteSpace: 'nowrap' });
+      celda(x.abierta ? 'en curso' : fmtDuracion(x.minutos / 60), { textAlign: 'right', whiteSpace: 'nowrap' });
+      celda(x.manuales.length ? 'Manual' : 'Automática');
+      celda(textoHollin(x), { whiteSpace: 'nowrap' });
+      celda(x.tempMax === null ? '—' : Math.round(x.tempMax) + ' °C', { textAlign: 'right', whiteSpace: 'nowrap' });
+      celda(etiquetaRegen(x), { color: res.color, fontWeight: '700' });
+      tabla.appendChild(tr);
+    });
+    return tabla;
+  }
+
+  function informeFichaHtml(f, r) {
+    var ses = f.sesiones, escape = f.codigos.filter(function (c) { return c.escape; });
+    var dias = Math.round((f.ahora - f.desde) / MS_DIA), lista = ficha.todosCodigos ? f.codigos : escape;
+    var cont = crear('div');
+    function bloque(titulo, sub, contenido) {
+      var b = bloqueFicha(titulo, sub);
+      b.className = 'bloque';
+      if (typeof contenido === 'string') {
+        var g = crear('div');
+        g.innerHTML = contenido;
+        b.appendChild(g);
+      } else b.appendChild(contenido);
+      cont.appendChild(b);
+      return b;
+    }
+    cont.appendChild(kpisFicha(f));
+    if (!f.regen.length) cont.appendChild(mensajeVacio('Este vehículo no reporta el testigo de regeneración en el período: no se pueden contar sus regeneraciones.'));
+    bloque('Regeneraciones por día', 'Día en que empezó cada una (hora Bogotá).', svgRegenPorDia(ses, f.desde, f.ahora));
+    var svgH = svgHollinPeriodo(f.lecturas, ses, f.desde, f.ahora, r.umbralHollin);
+    if (svgH) {
+      var bh = bloque('Hollín del período', null, svgH);
+      bh.insertBefore(leyendaHollinPeriodo(ses, r.umbralHollin, true), bh.children[1]);
+    } else bloque('Hollín del período', null, mensajeVacio('Este vehículo no reporta hollín en el período.'));
+    bloque('Códigos de falla ' + (ficha.todosCodigos ? '(todos)' : 'del escape'),
+      ficha.todosCodigos ? 'Todos los códigos del vehículo en el período; en naranja, los del escape.' : 'DOC, DPF, SCR, EGR, urea y regeneración.',
+      lista.length ? tablaCodigos(lista) : mensajeVacio(ficha.todosCodigos ? 'Sin códigos de falla en el período.' : 'Sin códigos del escape en el período.'));
+    bloque('Cada regeneración (' + ses.length + ', la más reciente arriba)',
+      (f.sinTemp ? 'Sin temperatura del DPF en el período: cada regeneración se califica solo por el hollín. ' : '') +
+      'Efectiva = el hollín bajó ' + REGEN_CAIDA_MIN_PP + ' pts o más y la entrada del DPF llegó a ' + HIST_T_EFECTIVA + ' °C.',
+      ses.length ? tablaRegenPdf(ses) : mensajeVacio('Sin regeneraciones en el período.'));
+    var titulo = 'Ficha DPF ' + r.nombre + ' ' + dias + ' dias ' + fmtFechaCompleta(f.ahora).slice(0, 10).replace(/\//g, '-');
+    var filtros = 'Período: ' + fmtFechaCompleta(f.desde) + ' a ' + fmtFechaCompleta(f.ahora) + ' (' + dias + ' días, hora Bogotá) · Códigos: ' +
+      (ficha.todosCodigos ? 'todos' : 'solo del escape');
+    var css = '*{box-sizing:border-box}html,body{margin:0;background:' + D.bg + ';color:' + D.text + ';font-family:' + T.font + ';' +
+      '-webkit-print-color-adjust:exact;print-color-adjust:exact}.pag{padding:18px 20px}h1{font-size:20px;margin:0 0 4px}' +
+      '.sub{font-size:12px;color:' + D.muted + ';margin-bottom:14px}.bloque,tr{break-inside:avoid;page-break-inside:avoid}' +
+      'svg{max-width:100%}@page{size:A4;margin:8mm}';
+    return '<!doctype html><html lang="es"><head><meta charset="utf-8"><title>' + escaparHtml(titulo) + '</title><style>' + css + '</style></head><body><div class="pag">' +
+      '<h1>Ficha del vehículo · ' + escaparHtml(r.nombre) + '</h1><div class="sub">' + escaparHtml(filtros) + '<br>Generado ' +
+      escaparHtml(fmtFechaCompleta(Date.now())) + ' · Fuente: Geotab · Add-in Seguimiento de Regeneraciones DPF</div>' + cont.innerHTML + '</div></body></html>';
+  }
+
+  // Imprime el informe desde un iframe oculto: abre el cuadro de impresión, donde se elige "Guardar como PDF".
+  function descargarPdfFicha(f, r) {
+    var marco = document.createElement('iframe');
+    marco.setAttribute('aria-hidden', 'true');
+    marco.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+    marco.onload = function () {
+      var w = marco.contentWindow;
+      var quitar = function () { setTimeout(function () { if (marco.parentNode) marco.parentNode.removeChild(marco); }, 1000); };
+      w.addEventListener('afterprint', quitar);
+      setTimeout(function () {
+        w.focus();
+        w.print();
+      }, 150);
+      setTimeout(quitar, 120000);   // por si el navegador no avisa "afterprint"
+    };
+    marco.srcdoc = informeFichaHtml(f, r);
+    document.body.appendChild(marco);
   }
 
   function ponerSoloAvisos(activo) {
@@ -2866,9 +3080,19 @@
       });
       barra.appendChild(b);
     });
+    if (r && ficha.estado === 'listo' && ficha.datos) {
+      var pdf = crear('button', {
+        marginLeft: 'auto', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
+        border: '1px solid ' + D.azul, background: 'rgba(78,168,255,0.14)', color: D.azul
+      }, '📄 Descargar PDF');
+      pdf.type = 'button';
+      pdf.title = 'Informe de este vehículo con el período y los códigos elegidos. Se abre el cuadro de impresión: elige "Guardar como PDF".';
+      pdf.addEventListener('click', function () { descargarPdfFicha(ficha.datos, r); });
+      barra.appendChild(pdf);
+    }
     if (r) {
       var solo = crear('button', {
-        marginLeft: 'auto', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
+        marginLeft: ficha.estado === 'listo' && ficha.datos ? '0' : 'auto', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
         border: '1px solid ' + (ficha.soloAvisos ? D.naranja : D.border), background: ficha.soloAvisos ? 'rgba(251,146,60,0.18)' : 'transparent',
         color: ficha.soloAvisos ? D.naranja : D.textSoft
       }, ficha.soloAvisos ? '🔈 Avisos solo de este vehículo: encendido' : '🔈 Avisos solo de este vehículo');
