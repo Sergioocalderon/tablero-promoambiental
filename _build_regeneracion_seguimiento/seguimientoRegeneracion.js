@@ -1053,6 +1053,7 @@ geotab.addin.seguimientoRegeneracion = function () {
   // hacer, tiempos y la gráfica de hollín de las últimas 48 h, con imagen para compartir
   // en WhatsApp (copiar o descargar). Ver la sección "EXPEDIENTE DEL MÓVIL". Debajo (v1.19), las regeneraciones
   // de los últimos 7 días del móvil, una tarjeta por regeneración (se consultan al abrirlo).
+  // Pestaña "Ficha del vehículo" (v1.46): un vehículo elegido en 7/30/60 días (sección "Ficha del vehículo").
   // ============================================================================
 
   var DIAS_HISTORIA_LAMPARA = 14;                 // igual que reporte_regeneracion_ciudades.py --dias
@@ -1424,12 +1425,18 @@ geotab.addin.seguimientoRegeneracion = function () {
     pintarBotonSonido();
   }
 
+  // Quién puede sonar o hablar: la base elegida y el filtro "Grupos" de MyGeotab. Con "Avisos solo de este vehículo" (v1.46,
+  // pestaña Ficha), además solo el móvil de la ficha; ese modo no se guarda y se apaga al salir del add-in (blur).
+  function avisaDe(r) {
+    return (!ficha.soloAvisos || r.id === ficha.id) && (!ciudadElegida || r.ciudad === ciudadElegida) && enFiltroGrupos(r.ancestros);
+  }
+
   // Suena solo cuando un vehículo ENTRA en "próximos" (de la base elegida), no en cada refresco.
   // La primera carga es la base: lo que ya estaba al abrir no suena.
   function revisarSonidoProximos(resultados) {
     var ahora = {}, nuevos = [], dichos = [];
     listaProximos(resultados).forEach(function (r) {
-      if ((ciudadElegida && r.ciudad !== ciudadElegida) || !enFiltroGrupos(r.ancestros)) return;
+      if (!avisaDe(r)) return;
       ahora[r.id] = true;
       if (proximosAvisados && !proximosAvisados[r.id]) {
         nuevos.push(r.nombre + ' (' + Math.round(r.hollinActual.valor) + ' %)');
@@ -1466,7 +1473,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     listaParar(resultados).forEach(function (r) {
       ahora[r.id] = true;
       // se vigila toda la flota, pero solo suena la ciudad elegida (2026-12-01, pedido del usuario; antes sonaba toda)
-      if (pararAvisados && !pararAvisados[r.id] && (!ciudadElegida || r.ciudad === ciudadElegida) && enFiltroGrupos(r.ancestros)) {
+      if (pararAvisados && !pararAvisados[r.id] && avisaDe(r)) {
         nuevos.push(r.nombre + ' (' + Math.round(hollinDe(r).valor) + ' %)');
         dichos.push(frasesDpf(r, 'PARAR', ', parar el vehículo.', hollinDe(r).valor));
       }
@@ -1525,7 +1532,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     estadosPrevios = fotos;
     if (!previos) return dichos;
     resultados.forEach(function (r) {
-      if (!previos[r.id] || yaDichos[r.id] || (ciudadElegida && r.ciudad !== ciudadElegida) || !enFiltroGrupos(r.ancestros)) return;
+      if (!previos[r.id] || yaDichos[r.id] || !avisaDe(r)) return;
       var codigo = cambiosDe(previos[r.id], fotos[r.id]).filter(function (k) {
         var t = cambiosDichos[r.id + '|' + k];
         return !t || ahoraMs - t >= CAMBIO_REPETIR_MIN * MS_MIN;
@@ -1621,7 +1628,7 @@ geotab.addin.seguimientoRegeneracion = function () {
 
   // --- Panel -----------------------------------------------------------------------------
   var estadoElegido = '';   // '' = cualquiera; LLAMAR, REVISAR, ESPERAR o PROXIMO
-  var vista = 'seguimiento';  // v1.29: 'seguimiento' o 'barrido' (hollín actual de todos los vehículos)
+  var vista = 'seguimiento';  // 'seguimiento', 'barrido' (v1.29: hollín actual de todos) o 'ficha' (v1.46: un vehículo)
   var busquedaBarrido = '';   // v1.30: texto del buscador del barrido (se conserva entre refrescos)
 
   // Pastilla de "qué hacer", sólida como en el boceto: rojo = escalar o taller, naranja = avisar, ámbar = en observación.
@@ -2175,7 +2182,8 @@ geotab.addin.seguimientoRegeneracion = function () {
     var cont = vaciar(elementos.pestanas);
     var total = delaCiudad(datosCache ? datosCache.resultados : []).length;
     var nParar = datosCache ? listaParar(delaCiudad(datosCache.resultados)).length : 0;
-    [['seguimiento', 'Seguimiento' + (nParar ? ' · 🛑 ' + nParar + ' para parar' : '')], ['barrido', 'Barrido de hollín' + (datosCache ? ' (' + total + ')' : '')]].forEach(function (p) {
+    [['seguimiento', 'Seguimiento' + (nParar ? ' · 🛑 ' + nParar + ' para parar' : '')], ['barrido', 'Barrido de hollín' + (datosCache ? ' (' + total + ')' : '')],
+      ['ficha', 'Ficha del vehículo' + (ficha.soloAvisos ? ' · 🔈 solo este' : '')]].forEach(function (p) {
       var activa = vista === p[0];
       var b = crear('button', {
         padding: '10px 18px', background: 'transparent', border: 'none', borderBottom: '3px solid ' + (activa ? D.verde : 'transparent'),
@@ -2191,7 +2199,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       cont.appendChild(b);
     });
     // El filtro de estado solo aplica al seguimiento.
-    if (elementos.selectEstado) elementos.selectEstado.style.display = vista === 'barrido' ? 'none' : '';
+    if (elementos.selectEstado) elementos.selectEstado.style.display = vista === 'seguimiento' ? '' : 'none';
   }
 
   function renderizar() {
@@ -2199,6 +2207,11 @@ geotab.addin.seguimientoRegeneracion = function () {
     pintarPestanas();
     var cont = vaciar(contenedorResultados);
     var resultados = delaCiudad(datosCache.resultados);
+    if (ficha.soloAvisos) cont.appendChild(franjaSoloAvisos());
+    if (vista === 'ficha') {
+      cont.appendChild(seccionFicha(resultados));
+      return;
+    }
     if (vista === 'barrido') {
       // El refresco automático rehace la sección: si el buscador tenía el foco, se le devuelve.
       cont.appendChild(seccionBarrido(resultados));
@@ -2781,7 +2794,7 @@ geotab.addin.seguimientoRegeneracion = function () {
       typeName: 'StatusData',
       search: { deviceSearch: { id: idVeh }, diagnosticSearch: { id: idDiag }, fromDate: new Date(desdeMs).toISOString(), toDate: new Date(hastaMs).toISOString() }
     }).then(function (filas) {
-      if ((filas || []).length >= LIMITE_PAGINA_STATUSDATA) throw new Error('Demasiadas lecturas en ' + DIAS_HISTORIAL_REGEN + ' días: no se pueden traer completas.');
+      if ((filas || []).length >= LIMITE_PAGINA_STATUSDATA) throw new Error('Demasiadas lecturas en el período: no se pueden traer completas.');
       return aMuestras(filas);
     });
   }
@@ -2900,21 +2913,23 @@ geotab.addin.seguimientoRegeneracion = function () {
     return (s.hollinAntes === null ? '—' : Math.round(s.hollinAntes) + ' %') + ' → ' + (s.hollinMin === null ? '—' : Math.round(s.hollinMin) + ' %');
   }
 
-  function pintarHistorialRegen(caja, sesiones, lecturasHollin, sinTestigo) {
+  // opciones (v1.46, ficha del vehículo): { dias, maxTarjetas }; sin ellas, el expediente de 7 días con todas las tarjetas.
+  function pintarHistorialRegen(caja, sesiones, lecturasHollin, sinTestigo, opciones) {
+    var dias = (opciones && opciones.dias) || DIAS_HISTORIAL_REGEN, maxTarjetas = (opciones && opciones.maxTarjetas) || Infinity;
     vaciar(caja);
     if (sinTestigo) {
-      caja.appendChild(mensajeVacio('Este vehículo no reporta el testigo de regeneración en los últimos ' + DIAS_HISTORIAL_REGEN + ' días: no se pueden listar sus regeneraciones.'));
+      caja.appendChild(mensajeVacio('Este vehículo no reporta el testigo de regeneración en los últimos ' + dias + ' días: no se pueden listar sus regeneraciones.'));
       return;
     }
     if (!sesiones.length) {
-      caja.appendChild(mensajeVacio('No regeneró en los últimos ' + DIAS_HISTORIAL_REGEN + ' días (el testigo de regeneración no se activó).'));
+      caja.appendChild(mensajeVacio('No regeneró en los últimos ' + dias + ' días (el testigo de regeneración no se activó).'));
       return;
     }
     var total = sesiones.reduce(function (a, s) { return a + s.minutos; }, 0);
     var larga = sesiones.reduce(function (a, s) { return s.minutos > a.minutos ? s : a; });
     var efectivas = sesiones.filter(function (s) { return s.resultado === 'EFECTIVA'; }).length;
     var resumen = crear('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '10px', marginBottom: '12px' });
-    resumen.appendChild(cajaDato('Regeneraciones', String(sesiones.length), 'en ' + DIAS_HISTORIAL_REGEN + ' días'));
+    resumen.appendChild(cajaDato('Regeneraciones', String(sesiones.length), 'en ' + dias + ' días'));
     resumen.appendChild(cajaDato('Tiempo regenerando', fmtDuracion(total / 60), 'suma de todas'));
     resumen.appendChild(cajaDato('La más larga', fmtDuracion(larga.minutos / 60), fmtFecha(larga.desde)));
     resumen.appendChild(cajaDato('Efectivas', efectivas + ' de ' + sesiones.length, 'bajó ≥ ' + REGEN_CAIDA_MIN_PP + ' pts y llegó a ' + HIST_T_EFECTIVA + ' °C'));
@@ -2924,8 +2939,9 @@ geotab.addin.seguimientoRegeneracion = function () {
     var recientes = sesiones.slice().reverse();
     var maxMin = Math.max.apply(null, sesiones.map(function (s) { return s.minutos; })) || 1;
     var barras = crear('div', { background: D.bg, border: '1px solid ' + D.border, borderRadius: '6px', padding: '10px 12px', marginBottom: '14px' });
-    barras.appendChild(crear('div', { fontSize: '0.78rem', fontWeight: '600', color: '#CBD5E1', marginBottom: '8px' }, 'Cuánto duró cada una (la más reciente arriba)'));
-    recientes.forEach(function (s) {
+    barras.appendChild(crear('div', { fontSize: '0.78rem', fontWeight: '600', color: '#CBD5E1', marginBottom: '8px' },
+      'Cuánto duró cada una (la más reciente arriba' + (recientes.length > maxTarjetas ? '; las ' + maxTarjetas + ' más recientes' : '') + ')'));
+    recientes.slice(0, maxTarjetas).forEach(function (s) {
       var res = RESULTADO_REGEN[s.resultado];
       var fila = crear('div', { display: 'grid', gridTemplateColumns: '92px 1fr', alignItems: 'center', gap: '8px', margin: '3px 0', fontSize: '0.74rem' });
       fila.appendChild(crear('span', { color: D.muted, whiteSpace: 'nowrap' }, fmtFecha(s.desde)));
@@ -2938,8 +2954,10 @@ geotab.addin.seguimientoRegeneracion = function () {
     });
     caja.appendChild(barras);
 
-    // Una tarjeta por regeneración.
-    recientes.forEach(function (s, i) {
+    // Una tarjeta por regeneración (en la ficha, las MAX_TARJETAS_FICHA más recientes y un botón para ver el resto).
+    var tarjetas = crear('div');
+    caja.appendChild(tarjetas);
+    function tarjeta(s, i) {
       var res = RESULTADO_REGEN[s.resultado];
       var t = crear('div', { background: D.panelAlt, border: '1px solid ' + D.border, borderLeft: '3px solid ' + res.color, borderRadius: '6px', padding: '10px 12px', marginBottom: '12px' });
       t.appendChild(crear('div', { fontSize: '0.74rem', fontWeight: '700', color: res.color, letterSpacing: '0.04em', marginBottom: '8px' },
@@ -2956,8 +2974,19 @@ geotab.addin.seguimientoRegeneracion = function () {
       if (svg) g.innerHTML = svg;
       else g.appendChild(crear('div', { padding: '18px', textAlign: 'center', color: D.faint, fontStyle: 'italic', fontSize: '0.78rem' }, 'Sin lecturas de hollín alrededor de esta regeneración.'));
       t.appendChild(g);
-      caja.appendChild(t);
-    });
+      tarjetas.appendChild(t);
+    }
+    recientes.slice(0, maxTarjetas).forEach(tarjeta);
+    if (recientes.length > maxTarjetas) {
+      var mas = crear('button', { margin: '0 0 12px 0', padding: '7px 14px', background: 'transparent', border: '1px solid ' + D.border, borderRadius: '6px',
+        color: D.textSoft, fontFamily: T.font, fontSize: '0.8rem', cursor: 'pointer' }, 'Mostrar las ' + (recientes.length - maxTarjetas) + ' más antiguas');
+      mas.type = 'button';
+      mas.addEventListener('click', function () {
+        recientes.slice(maxTarjetas).forEach(function (s, k) { tarjeta(s, maxTarjetas + k); });
+        mas.parentNode.removeChild(mas);
+      });
+      caja.appendChild(mas);
+    }
     caja.appendChild(crear('div', { fontSize: '0.7rem', color: D.faint, fontStyle: 'italic' },
       'Franja azul: testigo de regeneración activo. Línea amarilla: botón de regeneración manual. Línea discontinua: más de ' + HUECO_SIN_LECTURAS_MIN +
       ' min sin lecturas. Hollín "antes → mín": última lectura antes de empezar y la más baja hasta 1 h después de terminar.'));
@@ -3415,6 +3444,26 @@ geotab.addin.seguimientoRegeneracion = function () {
     botonCopiar.addEventListener('click', conImagen(copiarImagenExpediente));
     botonDescargar.addEventListener('click', conImagen(descargarImagenExpediente));
     botonCerrar.addEventListener('click', cerrarExpediente);
+    // v1.46: el mismo modo de la pestaña Ficha ("Avisos solo de este vehículo"), a mano donde se mira el móvil.
+    var botonSolo = botonExpediente('', 'campana', 'gris');
+    function pintarSolo() {
+      var activo = ficha.soloAvisos && ficha.id === r.id;
+      botonSolo.lastChild.textContent = activo ? 'Avisos solo de este móvil: encendido' : 'Avisos solo de este móvil';
+      botonSolo.style.color = activo ? D.naranja : '#FFFFFF';
+      botonSolo.style.borderColor = activo ? D.naranja : D.border;
+      botonSolo.setAttribute('aria-pressed', activo ? 'true' : 'false');
+    }
+    botonSolo.title = 'Dora y la alarma avisan solo de este móvil hasta que lo apagues o salgas del add-in.';
+    botonSolo.addEventListener('click', function () {
+      var activar = !(ficha.soloAvisos && ficha.id === r.id);
+      if (activar && ficha.id !== r.id) {   // la ficha pasa a este móvil (se consulta al abrir la pestaña)
+        ficha.id = r.id; ficha.estado = ''; ficha.datos = null; ficha.pedido++; ficha.todosCodigos = false;
+      }
+      ponerSoloAvisos(activar);   // repinta el tablero de fondo con la franja naranja
+      pintarSolo();
+    });
+    pintarSolo();
+    botones.appendChild(botonSolo);
     botones.appendChild(botonCopiar);
     botones.appendChild(botonDescargar);
     botones.appendChild(botonCerrar);
@@ -3560,6 +3609,325 @@ geotab.addin.seguimientoRegeneracion = function () {
       });
   }
 
+  // --- Ficha del vehículo (v1.46, pedido del usuario 2026-12-05) ------------------------------------------------------------
+  // Pestaña para seguir UN vehículo elegido en 7, 30 o 60 días: resumen, regeneraciones por día, hollín del período con las
+  // regeneraciones encima, códigos de falla del escape y cada regeneración. Se consulta solo ese vehículo, al elegirlo; el
+  // refresco automático del tablero no lo vuelve a consultar. Caso que la motivó: el 1148 pasó de 1 a 3-4 regeneraciones por
+  // día el 29-10, a la vez que aparecieron los códigos 5298 (DOC), 3251 (presión del DPF) y 5397 (regeneración frecuente).
+  var DIAS_FICHA = [7, 30, 60];
+  var MAX_TARJETAS_FICHA = 10;   // con 60 días el 1148 tiene ~150: el resto, con el botón
+  var ficha = { id: '', dias: 30, estado: '', datos: null, error: '', pedido: 0, todosCodigos: false, soloAvisos: false };
+  // Códigos del sistema de escape por el nombre que da Geotab (en español): DOC, DPF, SCR, EGR, urea, NOx, regeneración.
+  var PATRON_ESCAPE = /postratamiento|part[ií]culas|catalizador|\bSCR\b|\bDPF\b|\bDOC\b|\bEGR\b|recirculaci|regeneraci|NOx|escape di[eé]sel|urea/i;
+
+  function apiMultiCall(llamadas) {
+    if (!llamadas.length) return Promise.resolve([]);
+    return conTimeout(function () {
+      return new Promise(function (resolve, reject) { api.multiCall(llamadas, resolve, reject); });
+    }, 'ExecuteMultiCall');
+  }
+
+  // Códigos de falla del vehículo en el período, uno por diagnóstico y FMI, el más reciente primero.
+  function codigosDeFalla(id, desde, hasta) {
+    return apiCall('Get', { typeName: 'FaultData', search: { deviceSearch: { id: id }, fromDate: new Date(desde).toISOString(), toDate: new Date(hasta).toISOString() } })
+      .then(function (fallas) {
+        var grupos = {}, diags = {}, modos = {};
+        (fallas || []).forEach(function (f) {
+          var d = f.diagnostic && f.diagnostic.id, m = (f.failureMode && f.failureMode.id) || '';
+          if (!d) return;
+          var t = new Date(f.dateTime).getTime(), g = grupos[d + '|' + m] || (grupos[d + '|' + m] = { diag: d, modo: m, n: 0, primera: t, ultima: t });
+          g.n++;
+          g.primera = Math.min(g.primera, t);
+          g.ultima = Math.max(g.ultima, t);
+          diags[d] = true;
+          if (m) modos[m] = true;
+        });
+        var porTipo = function (tipo, ids) { return Object.keys(ids).map(function (x) { return ['Get', { typeName: tipo, search: { id: x } }]; }); };
+        return Promise.all([
+          apiMultiCall(porTipo('Diagnostic', diags)),
+          // El FMI es un adorno: si Geotab no devuelve algún modo de falla, la tabla sale igual con "—".
+          apiMultiCall(porTipo('FailureMode', modos)).catch(function () { return []; })
+        ]).then(function (resp) {
+          var info = {};
+          resp[0].concat(resp[1]).forEach(function (r) { if (r && r[0]) info[r[0].id] = r[0]; });
+          return Object.keys(grupos).map(function (k) {
+            var g = grupos[k], d = info[g.diag] || {}, m = info[g.modo] || {};
+            return { nombre: d.name || g.diag, spn: d.code, fmi: m.code, n: g.n, primera: g.primera, ultima: g.ultima, escape: PATRON_ESCAPE.test(d.name || '') };
+          }).sort(function (a, b) { return b.ultima - a.ultima; });
+        });
+      });
+  }
+
+  function cargarFicha() {
+    var pedido = ++ficha.pedido, id = ficha.id, ahora = Date.now(), desde = ahora - ficha.dias * MS_DIA;
+    ficha.estado = 'cargando';
+    ficha.datos = null;
+    Promise.all([
+      senalDeVehiculo(ID_DIAG_REGEN_ACTIVA, id, desde, ahora),
+      senalDeVehiculo(ID_DIAG_HOLLIN, id, desde - HIST_HOLLIN_ANTES_MAX_H * MS_HORA, ahora),
+      // Temperatura opcional: sin ella las regeneraciones se califican solo por el hollín (no se inventa el dato).
+      senalDeVehiculo(ID_DIAG_TEMP_DPF, id, desde, ahora).catch(function () { return null; }),
+      senalDeVehiculo(ID_DIAG_INTERRUPTOR, id, desde, ahora),
+      codigosDeFalla(id, desde, ahora)
+    ]).then(function (s) {
+      if (pedido !== ficha.pedido) return;   // eligió otro vehículo o período mientras tanto
+      ficha.datos = { ahora: ahora, desde: desde, regen: s[0], sesiones: sesionesHistorial(s[0], s[1], s[2] || [], s[3], ahora),
+        lecturas: lecturasParaGrafica(s[1]), sinTemp: s[2] === null, codigos: s[4] };
+      ficha.estado = 'listo';
+    }, function (err) {
+      if (pedido !== ficha.pedido) return;
+      ficha.estado = 'error';
+      ficha.error = describirError(err);
+    }).then(function () {
+      if (pedido === ficha.pedido && vista === 'ficha' && datosCache) renderizar();
+    });
+  }
+
+  // Horas con el testigo en 2 ("necesaria": la pide y no la hace). Cada lectura vale hasta la siguiente, sin pasar del
+  // tiempo en que el testigo se considera mudo.
+  function horasPedida(regen, ahora) {
+    var ms = 0;
+    regen.forEach(function (m, i) {
+      if (m[1] !== 2) return;
+      var hasta = i + 1 < regen.length ? regen[i + 1][0] : ahora;
+      ms += Math.min(hasta - m[0], REGEN_SIN_LECTURAS_MIN * MS_MIN);
+    });
+    return ms / MS_HORA;
+  }
+
+  function inicioDiaBogota(ms) { var p = partesBogota(ms); return Date.UTC(p.a, p.m, p.d) + 5 * MS_HORA; }
+
+  function ejeDias(out, desde, ahora, x, yTexto) {
+    var nDias = (ahora - desde) / MS_DIA, salto = nDias <= 8 ? 1 : nDias <= 31 ? 5 : 10, k = 0;
+    for (var t = inicioDiaBogota(desde); t <= ahora; t += MS_DIA) {
+      if (t < desde || k++ % salto) continue;
+      out.push('<text x="' + Math.round(x(t)) + '" y="' + yTexto + '" text-anchor="middle" font-size="10" fill="' + TEMA_GRAFICA.texto + '">' + fmtDia(t) + '</text>');
+    }
+  }
+
+  // Barras de regeneraciones por día (día de Bogotá en que empezó cada una). Solo números y fechas en el SVG.
+  var GRAF_DIA = { W: 960, H: 170, ml: 30, mr: 10, mt: 18, mb: 24 };
+  function svgRegenPorDia(sesiones, desde, ahora) {
+    var C = TEMA_GRAFICA, cuenta = {}, dias = [];
+    sesiones.forEach(function (s) { var k = claveDia(s.desde); cuenta[k] = (cuenta[k] || 0) + 1; });
+    for (var t = inicioDiaBogota(desde); t <= ahora; t += MS_DIA) dias.push({ t: t, n: cuenta[claveDia(t)] || 0 });
+    var max = Math.max(4, Math.max.apply(null, dias.map(function (d) { return d.n; })));
+    var pw = GRAF_DIA.W - GRAF_DIA.ml - GRAF_DIA.mr, ph = GRAF_DIA.H - GRAF_DIA.mt - GRAF_DIA.mb, ancho = pw / dias.length;
+    var t0 = dias[0].t, t1 = t0 + dias.length * MS_DIA;
+    function x(tt) { return GRAF_DIA.ml + (tt - t0) / (t1 - t0) * pw; }
+    function y(v) { return GRAF_DIA.mt + ph - v / max * ph; }
+    var out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + GRAF_DIA.W + ' ' + GRAF_DIA.H + '" width="100%" role="img" aria-label="Regeneraciones por día" style="display:block;font-family:Arial,Helvetica,sans-serif">'];
+    for (var v = 0; v <= max; v += max <= 8 ? 1 : 2) {
+      out.push('<line x1="' + GRAF_DIA.ml + '" x2="' + (GRAF_DIA.ml + pw) + '" y1="' + Math.round(y(v)) + '" y2="' + Math.round(y(v)) + '" stroke="' + C.rejilla + '"/>');
+      out.push('<text x="' + (GRAF_DIA.ml - 6) + '" y="' + Math.round(y(v) + 3.5) + '" text-anchor="end" font-size="10" fill="' + C.texto + '">' + v + '</text>');
+    }
+    dias.forEach(function (d) {
+      if (!d.n) return;
+      var bx = x(d.t) + ancho * 0.15, bw = Math.max(1, ancho * 0.7);
+      out.push('<rect x="' + Math.round(bx * 10) / 10 + '" y="' + Math.round(y(d.n)) + '" width="' + Math.round(bw * 10) / 10 + '" height="' + Math.round(ph - (y(d.n) - GRAF_DIA.mt)) + '" rx="2" fill="' + C.regenActivaTxt + '"/>');
+      if (dias.length <= 31) out.push('<text x="' + Math.round(bx + bw / 2) + '" y="' + Math.round(y(d.n) - 4) + '" text-anchor="middle" font-size="10" fill="#FFFFFF">' + d.n + '</text>');
+    });
+    ejeDias(out, t0, t1 - 1, function (tt) { return x(tt) + ancho / 2; }, GRAF_DIA.H - 6);
+    out.push('</svg>');
+    return out.join('');
+  }
+
+  // Hollín de todo el período con las regeneraciones como franjas azules y la raya del umbral de la marca.
+  var GRAF_PER = { W: 960, H: 220, ml: 40, mr: 10, mt: 14, mb: 24 };
+  function svgHollinPeriodo(lecturas, sesiones, desde, ahora, umbral) {
+    var C = TEMA_GRAFICA, pts = lecturas.filter(function (p) { return p[0] >= desde && p[0] <= ahora; });
+    if (!pts.length) return null;
+    var hi = Math.max(100, Math.ceil(Math.max.apply(null, pts.map(function (p) { return p[1]; })) / 50) * 50);
+    var pw = GRAF_PER.W - GRAF_PER.ml - GRAF_PER.mr, ph = GRAF_PER.H - GRAF_PER.mt - GRAF_PER.mb;
+    function x(t) { return GRAF_PER.ml + (t - desde) / (ahora - desde) * pw; }
+    function y(v) { return GRAF_PER.mt + ph - Math.min(v, hi) / hi * ph; }
+    function n(v) { return Math.round(v * 10) / 10; }
+    var out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + GRAF_PER.W + ' ' + GRAF_PER.H + '" width="100%" role="img" aria-label="Hollín del período" style="display:block;font-family:Arial,Helvetica,sans-serif">'];
+    for (var v = 0; v <= hi; v += hi <= 100 ? 25 : 50) {
+      out.push('<line x1="' + GRAF_PER.ml + '" x2="' + (GRAF_PER.ml + pw) + '" y1="' + n(y(v)) + '" y2="' + n(y(v)) + '" stroke="' + C.rejilla + '"/>');
+      out.push('<text x="' + (GRAF_PER.ml - 6) + '" y="' + n(y(v) + 3.5) + '" text-anchor="end" font-size="10" fill="' + C.texto + '">' + Math.round(v) + '</text>');
+    }
+    sesiones.forEach(function (s) {
+      var x1 = x(Math.max(s.desde, desde)), x2 = Math.max(x1 + 1.5, x(s.hasta));
+      out.push('<rect x="' + n(x1) + '" y="' + GRAF_PER.mt + '" width="' + n(x2 - x1) + '" height="' + ph + '" fill="' + C.regenActiva + '"/>');
+    });
+    if (typeof umbral === 'number') {
+      out.push('<line x1="' + GRAF_PER.ml + '" x2="' + (GRAF_PER.ml + pw) + '" y1="' + n(y(umbral)) + '" y2="' + n(y(umbral)) + '" stroke="' + C.interruptor + '" stroke-dasharray="6 4"/>');
+      out.push('<text x="' + (GRAF_PER.ml + pw - 4) + '" y="' + n(y(umbral) - 4) + '" text-anchor="end" font-size="10" fill="' + C.interruptor + '">umbral ' + Math.round(umbral) + ' %</text>');
+    }
+    // Línea cortada donde no hay lecturas por más de 3 h (motor apagado o sin señal): no se une lo que no se midió.
+    var d = '';
+    pts.forEach(function (p, i) { d += (i && p[0] - pts[i - 1][0] <= 3 * MS_HORA ? 'L' : 'M') + n(x(p[0])) + ' ' + n(y(p[1])); });
+    out.push('<path d="' + d + '" fill="none" stroke="' + C.linea + '" stroke-width="1.4"/>');
+    ejeDias(out, desde, ahora, x, GRAF_PER.H - 6);
+    out.push('</svg>');
+    return out.join('');
+  }
+
+  function tablaCodigos(codigos) {
+    var tabla = crear('table', { width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem', fontFamily: T.font });
+    var cab = crear('tr');
+    ['Código', 'Descripción (Geotab)', 'Veces', 'Primera', 'Última'].forEach(function (h, i) {
+      cab.appendChild(crear('th', { textAlign: i >= 2 ? 'right' : 'left', padding: '7px 8px', color: D.muted, fontWeight: '600', borderBottom: '1px solid ' + D.border, whiteSpace: 'nowrap' }, h));
+    });
+    tabla.appendChild(cab);
+    codigos.forEach(function (c) {
+      var tr = crear('tr');
+      var celda = function (txt, extra) { tr.appendChild(crear('td', Object.assign({ padding: '6px 8px', borderBottom: '1px solid ' + D.borde2, color: D.textSoft }, extra || {}), txt)); };
+      celda((c.spn !== undefined && c.spn !== null ? 'SPN ' + c.spn : '—') + (c.fmi !== undefined && c.fmi !== null ? ' · FMI ' + c.fmi : ''), { whiteSpace: 'nowrap', color: c.escape ? D.naranja : D.textSoft, fontWeight: c.escape ? '700' : '400' });
+      celda(c.nombre);
+      celda(String(c.n), { textAlign: 'right', fontVariantNumeric: 'tabular-nums' });
+      celda(fmtFecha(c.primera), { textAlign: 'right', whiteSpace: 'nowrap' });
+      celda(fmtFecha(c.ultima), { textAlign: 'right', whiteSpace: 'nowrap' });
+      tabla.appendChild(tr);
+    });
+    return tabla;
+  }
+
+  function bloqueFicha(titulo, sub) {
+    var b = crear('div', { background: D.bg, border: '1px solid ' + D.border, borderRadius: '8px', padding: '12px 14px', marginBottom: '14px' });
+    b.appendChild(crear('div', { fontSize: '0.92rem', fontWeight: '700', color: '#FFFFFF' }, titulo));
+    if (sub) b.appendChild(crear('div', { fontSize: '0.72rem', color: D.muted, margin: '2px 0 8px 0' }, sub));
+    return b;
+  }
+
+  function pintarFicha(cuerpo, f, r) {
+    var ses = f.sesiones, terminadas = ses.filter(function (s) { return !s.abierta; });
+    var entre = [];
+    for (var i = 1; i < ses.length; i++) entre.push((ses[i].desde - ses[i - 1].desde) / MS_HORA);
+    var cada = mediana(entre), despues = mediana(terminadas.filter(function (s) { return s.hollinMin !== null; }).map(function (s) { return s.hollinMin; }));
+    var pedida = horasPedida(f.regen, f.ahora), escape = f.codigos.filter(function (c) { return c.escape; });
+    var dias = Math.round((f.ahora - f.desde) / MS_DIA);
+
+    var kpis = crear('div', { display: 'flex', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' });
+    kpis.appendChild(kpi(String(ses.length), 'Regeneraciones en ' + dias + ' días', 'azul', 'llama', D.azul));
+    kpis.appendChild(kpi(cada === null ? '—' : fmtDuracion(cada), 'Cada cuánto regenera (mediana)', 'gris', 'reloj'));
+    kpis.appendChild(kpi(fmtDuracion(pedida), 'Pidiéndola sin hacerla (testigo 2)', pedida >= 24 ? 'naranja' : 'gris', 'alerta', pedida >= 24 ? D.naranja : null));
+    kpis.appendChild(kpi(despues === null ? '—' : Math.round(despues) + ' %', 'Hollín al terminar (mediana)', 'gris', 'ok'));
+    kpis.appendChild(kpi(String(escape.length), 'Códigos del escape', escape.length ? 'rojo' : 'verde', 'llave', escape.length ? D.rojoTxt : D.verde));
+    cuerpo.appendChild(kpis);
+    if (!f.regen.length) {
+      cuerpo.appendChild(mensajeVacio('Este vehículo no reporta el testigo de regeneración en el período: no se pueden contar sus regeneraciones.'));
+    }
+
+    var bDia = bloqueFicha('Regeneraciones por día', 'Día en que empezó cada una (hora Bogotá). Un salto sostenido indica que algo cambió en el vehículo.');
+    var gDia = crear('div');
+    gDia.innerHTML = svgRegenPorDia(ses, f.desde, f.ahora);
+    bDia.appendChild(gDia);
+    cuerpo.appendChild(bDia);
+
+    var bHol = bloqueFicha('Hollín del período', 'Franjas azules: regenerando (testigo en 1). Raya amarilla: umbral de la marca. Línea cortada: más de 3 h sin lecturas.');
+    var svgH = svgHollinPeriodo(f.lecturas, ses, f.desde, f.ahora, r.umbralHollin);
+    var gHol = crear('div');
+    if (svgH) gHol.innerHTML = svgH;
+    else gHol.appendChild(mensajeVacio('Este vehículo no reporta hollín en el período.'));
+    bHol.appendChild(gHol);
+    cuerpo.appendChild(bHol);
+
+    var lista = ficha.todosCodigos ? f.codigos : escape;
+    var bCod = bloqueFicha('Códigos de falla ' + (ficha.todosCodigos ? '(todos)' : 'del escape'),
+      ficha.todosCodigos ? 'Todos los códigos del vehículo en el período; en naranja, los del escape.'
+        : 'DOC, DPF, SCR, EGR, urea y regeneración. Un código que aparece justo cuando cambian las regeneraciones apunta a la causa.');
+    if (f.codigos.length > escape.length || ficha.todosCodigos) {
+      var bt = crear('button', { marginBottom: '8px', padding: '5px 12px', background: 'transparent', border: '1px solid ' + D.border, borderRadius: '6px', color: D.textSoft, fontFamily: T.font, fontSize: '0.76rem', cursor: 'pointer' },
+        ficha.todosCodigos ? 'Ver solo los del escape' : 'Ver todos los códigos (' + f.codigos.length + ')');
+      bt.type = 'button';
+      bt.addEventListener('click', function () { ficha.todosCodigos = !ficha.todosCodigos; renderizar(); });
+      bCod.appendChild(bt);
+    }
+    bCod.appendChild(lista.length ? tablaCodigos(lista) : mensajeVacio(ficha.todosCodigos ? 'Sin códigos de falla en el período.' : 'Sin códigos del escape en el período.'));
+    cuerpo.appendChild(bCod);
+
+    var bReg = bloqueFicha('Cada regeneración', f.sinTemp ? 'Sin temperatura del DPF en el período: cada regeneración se califica solo por el hollín.' : null);
+    var caja = crear('div');
+    pintarHistorialRegen(caja, ses, f.lecturas, !f.regen.length, { dias: dias, maxTarjetas: MAX_TARJETAS_FICHA });
+    bReg.appendChild(caja);
+    cuerpo.appendChild(bReg);
+  }
+
+  function ponerSoloAvisos(activo) {
+    ficha.soloAvisos = activo;
+    // Al volver a todos, la próxima carga es la base de "próximos": no se anuncian de golpe los que ya estaban.
+    if (!activo) proximosAvisados = null;
+    renderizar();
+  }
+
+  // Franja visible en todas las pestañas mientras Dora y la alarma solo avisan de un vehículo.
+  function franjaSoloAvisos() {
+    var r = (datosCache ? datosCache.resultados : []).filter(function (x) { return x.id === ficha.id; })[0];
+    var f = crear('div', { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', padding: '10px 14px', marginBottom: '14px',
+      background: 'rgba(251,146,60,0.14)', border: '1px solid ' + D.naranja, borderRadius: '8px', color: D.naranja, fontSize: '0.84rem', fontWeight: '600' },
+      '🔈 Dora y la alarma solo avisan de ' + (r ? r.nombre : 'el vehículo de la ficha') + '. Los demás vehículos no suenan. Se apaga solo al salir del add-in.');
+    var b = crear('button', { padding: '6px 12px', background: 'transparent', border: '1px solid ' + D.naranja, borderRadius: '6px', color: D.naranja, fontFamily: T.font,
+      fontSize: '0.8rem', fontWeight: '700', cursor: 'pointer' }, 'Volver a avisar de todos');
+    b.type = 'button';
+    b.addEventListener('click', function () { ponerSoloAvisos(false); });
+    f.appendChild(b);
+    return f;
+  }
+
+  function seccionFicha(resultados) {
+    var lista = resultados.slice().sort(function (a, b) { return a.nombre < b.nombre ? -1 : 1; });
+    var r = lista.filter(function (x) { return x.id === ficha.id; })[0] || null;
+    var panel = seccionPanel(D.azul, 'Ficha del vehículo', r ? r.nombre : '(elige un vehículo)',
+      'Todo de un solo vehículo en el período: regeneraciones por día, hollín, códigos de falla del escape y cada regeneración.');
+    var barra = crear('div', { display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', borderBottom: '1px solid ' + D.borde2, flexWrap: 'wrap' });
+    var sel = crear('select', {
+      padding: '8px 12px', background: D.panelSoft, border: '1px solid ' + (r ? D.verde : D.border), borderRadius: '8px', fontSize: '0.86rem',
+      fontFamily: T.font, color: D.text, outline: 'none', colorScheme: 'dark', minWidth: '240px', maxWidth: '100%'
+    });
+    sel.setAttribute('aria-label', 'Vehículo de la ficha');
+    sel.appendChild(new Option('Elige un vehículo…', ''));
+    lista.forEach(function (x) { sel.appendChild(new Option(x.nombre, x.id)); });
+    sel.value = r ? r.id : '';
+    sel.addEventListener('change', function () {
+      ficha.id = sel.value;
+      ficha.todosCodigos = false;
+      if (ficha.id) cargarFicha();
+      if (!ficha.id && ficha.soloAvisos) ponerSoloAvisos(false);   // sin vehículo no hay a quién seguir
+      else renderizar();
+    });
+    barra.appendChild(sel);
+    DIAS_FICHA.forEach(function (d) {
+      var activo = ficha.dias === d;
+      var b = crear('button', {
+        padding: '7px 14px', borderRadius: '999px', border: '1px solid ' + (activo ? D.verde : D.border), cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem',
+        background: activo ? 'rgba(0,208,132,0.15)' : 'transparent', color: activo ? '#FFFFFF' : D.textSoft, fontWeight: activo ? '700' : '500'
+      }, d + ' días');
+      b.type = 'button';
+      b.setAttribute('aria-pressed', activo ? 'true' : 'false');
+      b.addEventListener('click', function () {
+        if (ficha.dias === d) return;
+        ficha.dias = d;
+        if (ficha.id) cargarFicha();
+        renderizar();
+      });
+      barra.appendChild(b);
+    });
+    if (r) {
+      var solo = crear('button', {
+        marginLeft: 'auto', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
+        border: '1px solid ' + (ficha.soloAvisos ? D.naranja : D.border), background: ficha.soloAvisos ? 'rgba(251,146,60,0.18)' : 'transparent',
+        color: ficha.soloAvisos ? D.naranja : D.textSoft
+      }, ficha.soloAvisos ? '🔈 Avisos solo de este vehículo: encendido' : '🔈 Avisos solo de este vehículo');
+      solo.type = 'button';
+      solo.setAttribute('aria-pressed', ficha.soloAvisos ? 'true' : 'false');
+      solo.title = 'Dora y la alarma avisan solo de este vehículo hasta que lo apagues o salgas del add-in.';
+      solo.addEventListener('click', function () { ponerSoloAvisos(!ficha.soloAvisos); });
+      barra.appendChild(solo);
+    }
+    panel.appendChild(barra);
+    var cuerpo = crear('div', { padding: '14px 16px' });
+    panel.appendChild(cuerpo);
+    if (r && !ficha.estado) cargarFicha();   // elegido desde el expediente: se consulta al abrir la pestaña
+    if (!r) cuerpo.appendChild(mensajeVacio(ficha.id ? 'El vehículo elegido no está en el filtro actual (base o grupos). Elige otro.'
+      : 'Elige un vehículo para ver su ficha. Solo aparecen los de la base y los grupos elegidos.'));
+    else if (ficha.estado === 'cargando') cuerpo.appendChild(mensajeVacio('Consultando ' + ficha.dias + ' días de ' + r.nombre + ' en Geotab…'));
+    else if (ficha.estado === 'error') cuerpo.appendChild(crear('div', { padding: '14px', color: D.rojo, fontSize: '0.84rem' }, 'No se pudo armar la ficha: ' + ficha.error));
+    else if (ficha.datos) pintarFicha(cuerpo, ficha.datos, r);
+    return panel;
+  }
+
   return {
     // v1.32: entrada para el bot de Telegram (herramientas/imagen_expediente.py), que genera la imagen del expediente con
     // ESTE mismo código en un navegador sin pantalla. MyGeotab no la llama. e = { ahora: ms, vehiculo: {id, nombre,
@@ -3613,6 +3981,7 @@ geotab.addin.seguimientoRegeneracion = function () {
 
     blur: function () {
       mantenerPantallaEncendida(false);
+      if (ficha.soloAvisos) { ficha.soloAvisos = false; proximosAvisados = null; }   // v1.46: el modo "solo este vehículo" no sobrevive a salir
       cerrarExpediente();
       window.removeEventListener('resize', ajustarAlturaRaiz);
       if (idIntervalo) { clearInterval(idIntervalo); idIntervalo = null; }
