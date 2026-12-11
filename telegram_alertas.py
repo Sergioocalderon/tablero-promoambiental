@@ -142,7 +142,7 @@ def cargar_estado():
         "vehiculos_seguimiento": [], "seguimiento_fallas_notificadas": [],
         "seguimiento_revolucion_notificados": [], "seguimiento_dpf_notificados": [],
         "chip_nfc_notificados": [], "regen_seguidas_notificados": [],
-        "fallas_ultimo_aviso": {}, "hollin_parar_activos": [],
+        "fallas_ultimo_aviso": {}, "hollin_parar_activos": [], "umbral_regen": {},
     }
     if not os.path.exists(ESTADO_PATH):
         return default
@@ -169,6 +169,8 @@ def cargar_estado():
                 estado[clave] = valor
         if isinstance(datos.get("fallas_ultimo_aviso"), dict):
             estado["fallas_ultimo_aviso"] = datos["fallas_ultimo_aviso"]
+        if isinstance(datos.get("umbral_regen"), dict):
+            estado["umbral_regen"] = datos["umbral_regen"]
         valor_update_id = datos.get("ultimo_update_id_procesado")
         if isinstance(valor_update_id, int):
             estado["ultimo_update_id_procesado"] = valor_update_id
@@ -196,6 +198,7 @@ def guardar_estado(estado):
         "regen_seguidas_notificados": estado.get("regen_seguidas_notificados", [])[-MAX_CLAVES_GUARDADAS:],
         "fallas_ultimo_aviso": estado.get("fallas_ultimo_aviso", {}),
         "hollin_parar_activos": estado.get("hollin_parar_activos", []),
+        "umbral_regen": estado.get("umbral_regen", {}),
     }
     with open(ESTADO_PATH, "w", encoding="utf-8") as f:
         json.dump(estado_a_guardar, f)
@@ -1480,6 +1483,132 @@ def revisar_hollin_parar(api, activos_previos):
         print(f"Hollín para parar: rearmados (bajaron de {UMBRAL_HOLLIN_PARAR - HISTERESIS_HOLLIN_PARAR} %): {len(rearmar)}")
     print(f"Hollín para parar: {len(avisar)} candidatos nuevos, {len(activos)} activos.")
     return activos
+
+
+# ---------------------------------------------------------------------------
+# Umbral de regeneración (2026-12-11, propuesta de preventivo del DPF). Señal "Umbral de regeneración de la carga de
+# hollín": 100 % = el ECU pide regenerar. Simulado en 90 días (55 vehículos, 53 eventos de hollín >= 199 % por 90 min):
+# avisar cuando lleva 1 h acumulada sobre 100 % atrapa 43 de 53 eventos con ~40 h (mediana) de adelanto, ~2 avisos/día.
+# MISMA REGLA que el add-in Seguimiento de Regeneraciones v1.56 (analizarUmbralRegen en seguimientoRegeneracion.parte.js):
+# cada lectura vale hasta la siguiente, máx. 30 min; una lectura <= 100 % reinicia; solo cuentan las últimas 24 h.
+# Toda la flota propia (como el hollín para parar), no solo CIUDAD_FILTRO. Un aviso por vehículo por día de Bogotá.
+# Estado: solo las lecturas > 100 % del episodio en curso de cada vehículo (lo único que la regla necesita).
+# ---------------------------------------------------------------------------
+ALERTA_UMBRAL_REGEN = True
+ID_UMBRAL_REGEN = 'aPjallfoVZUuCp-wMm2ct-w'
+UMBRAL_REGEN_NIVEL, UMBRAL_REGEN_HORAS, UMBRAL_REGEN_DT_MAX_MIN, UMBRAL_REGEN_VENTANA_H = 100, 1, 30, 24
+UMBRAL_REGEN_ARRANQUE_H = 12      # sin estado previo: 24 h de toda la flota pueden pasar de 50 mil lecturas (tope de Geotab)
+REGEN_SIN_LECTURAS_MIN = 90       # igual que el add-in: testigo sin lecturas en 90 min = no está regenerando
+
+
+def analizar_umbral_regen(serie):
+    """serie: [(ms, %)] ordenada. Devuelve None sin lecturas, o {valor, t, desde, horas, alerta} del episodio actual
+    sobre 100 % (alerta = ms en que completó la hora, o None). Igual a analizarUmbralRegen del add-in."""
+    if not serie:
+        return None
+    acum, desde, alerta = 0, None, None
+    for i, (t, v) in enumerate(serie):
+        if v <= UMBRAL_REGEN_NIVEL:
+            acum, desde, alerta = 0, None, None
+            continue
+        if desde is None:
+            desde = t
+        if i + 1 >= len(serie):
+            continue
+        acum += min(serie[i + 1][0] - t, UMBRAL_REGEN_DT_MAX_MIN * 60000)
+        if alerta is None and acum >= UMBRAL_REGEN_HORAS * 3600000:
+            alerta = serie[i + 1][0]
+    return {'valor': serie[-1][1], 't': serie[-1][0], 'desde': desde, 'horas': acum / 3600000, 'alerta': alerta}
+
+
+def episodio_umbral_regen(previo, nuevas, ahora_ms):
+    """Une lo guardado con lo nuevo (sin duplicar por hora), deja las últimas 24 h y solo lo que va después de la última
+    lectura <= 100 %: la regla no mira nada anterior a esa lectura, así que el resultado es el mismo que con la serie entera."""
+    corte = ahora_ms - UMBRAL_REGEN_VENTANA_H * 3600000
+    por_t = {int(t): float(v) for t, v in list(previo) + list(nuevas) if t >= corte}
+    lista = sorted(por_t.items())
+    k = max((i for i, (_, v) in enumerate(lista) if v <= UMBRAL_REGEN_NIVEL), default=-1)
+    return [list(p) for p in lista[k + 1:]]
+
+
+def _regenerando_ahora(api, id_veh, ahora):
+    """True si el testigo de regeneración está en 1 con lecturas recientes (el add-in no pide la estacionada en ese caso)."""
+    filas = api_get_con_reintentos(api, 'StatusData', {
+        'deviceSearch': {'id': id_veh}, 'diagnosticSearch': {'id': ID_REGEN_ACTIVA_DPF},
+        'fromDate': (ahora - timedelta(minutes=REGEN_SIN_LECTURAS_MIN)).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
+        'toDate': ahora.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}) or []
+    filas = sorted(filas, key=lambda f: pd.to_datetime(f['dateTime']))
+    return bool(filas) and float(filas[-1].get('data') or 0) == 1
+
+
+def revisar_umbral_regeneracion(api, previo):
+    """previo: {'hasta': iso, 'episodios': {id: [[ms, %]]}, 'avisados': [id], 'notificados': ['id|AAAA-MM-DD']}. Devuelve el estado nuevo.
+    Una clave entra a 'notificados' solo si Telegram confirmó el envío."""
+    ahora = datetime.now(timezone.utc)
+    ahora_ms = int(ahora.timestamp() * 1000)
+    hasta_prev = pd.to_datetime(previo.get('hasta')) if previo.get('hasta') else None
+    if hasta_prev is not None and ahora - hasta_prev.to_pydatetime() < timedelta(hours=UMBRAL_REGEN_VENTANA_H):
+        f_ini = hasta_prev.to_pydatetime() - timedelta(minutes=10)   # traslape: lecturas que llegan tarde
+        episodios = dict(previo.get('episodios') or {})
+    else:
+        f_ini = ahora - timedelta(hours=UMBRAL_REGEN_ARRANQUE_H)
+        episodios = {}
+    devices = {d['id']: d for d in api_get_con_reintentos(api, 'Device')}
+    mapa_grupos = obtener_mapa_grupos(api)
+    filas = api_get_con_reintentos(api, 'StatusData', {
+        'diagnosticSearch': {'id': ID_UMBRAL_REGEN},
+        'fromDate': f_ini.strftime('%Y-%m-%dT%H:%M:%S.%fZ'), 'toDate': ahora.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}) or []
+    nuevas = {}
+    for f in filas:
+        id_veh = (f.get('device') or {}).get('id')
+        d = devices.get(id_veh)
+        if not d or not any((g['id'] if isinstance(g, dict) else g) in mapa_grupos for g in (d.get('groups') or [])):
+            continue
+        try:
+            nuevas.setdefault(id_veh, []).append((int(pd.to_datetime(f['dateTime']).timestamp() * 1000), float(f['data'])))
+        except (TypeError, ValueError, KeyError):
+            continue
+    for id_veh in set(episodios) | set(nuevas):
+        ep = episodio_umbral_regen(episodios.get(id_veh, []), nuevas.get(id_veh, []), ahora_ms)
+        if ep:
+            episodios[id_veh] = ep
+        else:
+            episodios.pop(id_veh, None)
+
+    # Se avisa al ENTRAR en pendiente (como el add-in), no cada vez que la ventana de 24 h corre la hora de la alerta;
+    # 'avisados' = pendientes ya avisados (sale el que deja de estar pendiente). Tope: un aviso por vehículo por día.
+    notificados = list(previo.get('notificados') or [])
+    avisados_prev, avisados = set(previo.get('avisados') or []), set()
+    hoy = ahora.astimezone(ZONA_BOGOTA).strftime('%Y-%m-%d')
+    for id_veh, ep in episodios.items():
+        u = analizar_umbral_regen(ep)
+        if not u or u['alerta'] is None or id_veh not in devices:
+            continue
+        clave = f"{id_veh}|{hoy}"
+        if id_veh in avisados_prev or clave in notificados:
+            avisados.add(id_veh)
+            continue
+        if _regenerando_ahora(api, id_veh, ahora):
+            continue
+        d = devices[id_veh]
+        ciudad, _ = resolver_ciudad_tipologia(d.get('groups'), mapa_grupos)
+        marca = resolver_marca(d.get('groups'), mapa_grupos) or 'sin marca'
+        desde = datetime.fromtimestamp(u['desde'] / 1000, ZONA_BOGOTA)
+        lectura = datetime.fromtimestamp(u['t'] / 1000, ZONA_BOGOTA)
+        texto = (f"🟠 REGENERACIÓN PENDIENTE — UMBRAL {u['valor']:.0f} %\n"
+                 f"Vehículo: {d.get('name', id_veh)} ({ciudad}, {marca})\n"
+                 f"El umbral de regeneración está sobre 100 % desde el {desde:%d/%m %H:%M}: suma "
+                 f"{round(u['horas'] * 60) // 60} h {round(u['horas'] * 60) % 60:02d} min con lecturas sobre 100 % (última lectura "
+                 f"{lectura:%d/%m %H:%M}). 100 % = el motor pide regenerar.\n"
+                 f"Pedir hoy una regeneración estacionada al terminar el turno: vehículo detenido, freno de parqueo, neutro, "
+                 f"PTO apagado, motor caliente; no apagar ni acelerar hasta que termine.\n"
+                 f"Si ya se hicieron dos estacionadas seguidas sin bajar, llevar a revisión.")
+        if enviar_telegram(texto):
+            notificados.append(clave)
+            avisados.add(id_veh)
+            print(f"Notificado (umbral de regeneración): {d.get('name', id_veh)} {u['valor']:.0f} %, {u['horas']:.1f} h")
+    print(f"Umbral de regeneración: {len(filas)} lecturas nuevas, {len(episodios)} vehículos sobre 100 %, {len(avisados)} pendientes avisados.")
+    return {'hasta': ahora.isoformat(), 'episodios': episodios, 'avisados': sorted(avisados), 'notificados': notificados[-200:]}
 
 
 # ---------------------------------------------------------------------------
@@ -2834,6 +2963,12 @@ def main():
                 estado['hollin_parar_activos'] = sorted(revisar_hollin_parar(api, set(estado.get('hollin_parar_activos', []))))
             except Exception as e:
                 print(f"*** Aviso de hollín para parar fallo en esta corrida: {e} ***")
+
+        if ALERTA_UMBRAL_REGEN:
+            try:
+                estado['umbral_regen'] = revisar_umbral_regeneracion(api, estado.get('umbral_regen') or {})
+            except Exception as e:
+                print(f"*** Aviso de umbral de regeneración fallo en esta corrida: {e} ***")
 
         if ALERTA_TEMPERATURA_MOTOR:
             claves_temp_previas = set(estado.get('temperatura_motor_notificados', []))
