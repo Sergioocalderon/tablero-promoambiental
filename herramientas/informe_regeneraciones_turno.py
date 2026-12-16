@@ -3,7 +3,7 @@
 Pedido del usuario (2026-12-11): un informe en la mañana y otro en la tarde para Mantenimiento y Operaciones;
 llega como PDF por el bot de Telegram y el usuario lo reenvía.
 
-  - 06:00 cubre el turno de noche (14:00 de ayer a 06:00); 14:00 cubre el turno de día (06:00 a 14:00). Hora Bogotá.
+  - 04:00 cubre el turno de noche (14:00 de ayer a 04:00); 14:00 cubre el turno de día (04:00 a 14:00). Hora Bogotá.
   - Mismos criterios del add-in Seguimiento de Regeneraciones DPF: se carga su js en un navegador sin pantalla y se llama a
     su entrada `informeTurno` (como imagen_expediente.py), así el informe no puede contradecir al tablero.
       Abortada     = regeneración (testigo en 1) que EMPEZÓ en el turno y quedó "✗ No efectiva": menos de 2 min, no
@@ -40,7 +40,7 @@ import reporte_regeneracion_ciudades as rrc  # noqa: E402
 
 TZ = ZoneInfo('America/Bogota')
 CIUDAD = 'Bogotá (Distrito)'
-HORAS_CORTE = (6, 14)
+HORAS_CORTE = (4, 14)
 HORAS_TARDE_MAX = 4                   # pasado esto sin enviar (bot caído), ese turno ya no se manda
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
 NO_EFECTIVA = {'ABORTADA', 'SIN_CALENTAR', 'INCOMPLETA', 'BAJO_POCO', 'BAJO_T_BAJA'}
@@ -54,20 +54,20 @@ def ultimo_turno(ahora_bog):
     hoy = ahora_bog.replace(minute=0, second=0, microsecond=0)
     if ahora_bog.hour >= 14:
         hasta = hoy.replace(hour=14)
-    elif ahora_bog.hour >= 6:
-        hasta = hoy.replace(hour=6)
+    elif ahora_bog.hour >= 4:
+        hasta = hoy.replace(hour=4)
     else:
         hasta = (hoy - timedelta(days=1)).replace(hour=14)
-    desde = hasta - timedelta(hours=8 if hasta.hour == 14 else 16)
+    desde = hasta - timedelta(hours=10 if hasta.hour == 14 else 14)
     return desde, hasta, 'día' if hasta.hour == 14 else 'noche'
 
 
 def _probar_turnos():
     def t(h, m=0):
         return datetime(2026, 12, 11, h, m, tzinfo=TZ)
-    assert ultimo_turno(t(5, 59)) == (t(6) - timedelta(days=1), t(14) - timedelta(days=1), 'día')
-    assert ultimo_turno(t(6, 1)) == (t(14) - timedelta(days=1), t(6), 'noche')
-    assert ultimo_turno(t(14)) == (t(6), t(14), 'día')
+    assert ultimo_turno(t(3, 59)) == (t(4) - timedelta(days=1), t(14) - timedelta(days=1), 'día')
+    assert ultimo_turno(t(4, 1)) == (t(14) - timedelta(days=1), t(4), 'noche')
+    assert ultimo_turno(t(14)) == (t(4), t(14), 'día')
     assert tipo_abortadas(10, 10).startswith('las 10 abortadas fueron automáticas (las inició')
     assert tipo_abortadas(1, 1).startswith('la abortada fue automática (la inició')
     assert tipo_abortadas(3, 2) == 'de las 3 abortadas, 2 fueron automáticas (las inició el motor) y 1 manual (el conductor oprimió el interruptor).'

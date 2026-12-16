@@ -303,7 +303,7 @@ jobs:
           done
 
       # --- Informe de turno: regeneraciones DPF abortadas y no realizadas, Bogota (2026-12-11) ---
-      # PDF a las 06:00 (turno de noche) y a las 14:00 (turno de dia) para reenviar a Mantenimiento y
+      # PDF a las 04:00 (turno de noche) y a las 14:00 (turno de dia) para reenviar a Mantenimiento y
       # Operaciones. El script sale enseguida salvo una vez por turno; el estado viaja en el cache regen-turno-.
       - name: Restaurar estado del informe de turno
         if: always()
