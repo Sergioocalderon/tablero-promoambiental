@@ -44,8 +44,12 @@ CORTE_NOCHE = (4, 30)                 # (hora, minuto) en que cierra el turno de
 CORTE_DIA = (17, 0)                   # (hora, minuto) en que cierra el turno de día y sale su PDF
 HORAS_TARDE_MAX = 4                   # pasado esto sin enviar (bot caído), ese turno ya no se manda
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
+# Botón de inhibir la regeneración (GoDiagnostic 2991, pareja del interruptor manual 2992). Validado 2026-12-16: reporta en los
+# mismos 61 vehículos que el manual; al oprimirlo el testigo pasa de 1 a 2 (1151 la noche del 25-11: hollín 98 → 162 %).
+ID_INHIBICION = 'aoQsV7O16ykqeR_r1f_hf1A'
+UNIR_INHIBICION_MIN = 15              # activaciones a menos de esto se cuentan como un mismo episodio (igual que las regeneraciones)
 NO_EFECTIVA = {'ABORTADA', 'SIN_CALENTAR', 'INCOMPLETA', 'BAJO_POCO', 'BAJO_T_BAJA'}
-SIN_REGENERAR = {'AVISAR', 'ESCALADO'}
+SIN_REGENERAR = {'AVISAR', 'ESCALADO', 'NO_ARRANCO'}   # NO_ARRANCO (add-in 1.57): oprimió la manual y el testigo quedó en 2
 RUTA_ESTADO = CARPETA_REPO / 'reportes' / 'estado_informe_regen_turno.json'
 VEHICULOS_POR_LLAMADA = 8
 
@@ -92,6 +96,7 @@ def senales(api, vehiculos, ahora, desde_turno):
     """Mismas ventanas que el add-in (imagen_expediente.DIAGNOSTICOS) más la temperatura del DPF del turno."""
     diags = dict(ie.DIAGNOSTICOS)
     diags['temp'] = (ID_TEMP_DPF, (ahora - desde_turno).total_seconds() / 3600 + 1)
+    diags['inhib'] = (ID_INHIBICION, (ahora - desde_turno).total_seconds() / 3600 + 1)
     for i in range(0, len(vehiculos), VEHICULOS_POR_LLAMADA):
         lote = vehiculos[i:i + VEHICULOS_POR_LLAMADA]
         llamadas, claves = [], []
@@ -157,6 +162,61 @@ def clasificar(vehiculos, res):
     return abortadas, no_realizadas, sin_dato, conteo
 
 
+def _serie(filas):
+    return sorted((datetime.fromisoformat(x['dateTime']), x['data']) for x in filas or [])
+
+
+def _valor_en(serie, t):
+    previos = [v for ts, v in serie if ts <= t]
+    return previos[-1] if previos else None
+
+
+def inhibiciones(filas, desde, hasta):
+    """Episodios del turno en que se activó el botón de inhibir la regeneración.
+    Cuenta solo los cambios a 1 dentro del turno (un 1 sin lectura previa no cuenta: en 1156/1158 quedó un 1 'pegado'
+    días enteros mientras el motor sí regeneraba). Activaciones a menos de UNIR_INHIBICION_MIN se unen en un episodio."""
+    inh, regen, hol, lamp = (_serie(filas.get(k)) for k in ('inhib', 'regen', 'hollin', 'lampara'))
+    activaciones = []
+    for i, (t, v) in enumerate(inh):
+        if v == 1 and i > 0 and inh[i - 1][1] != 1 and desde <= t < hasta:
+            fin = next((ts for ts, x in inh[i + 1:] if x != 1), None)
+            activaciones.append({'desde': t, 'hasta': fin, 'testigo': _valor_en(regen, t)})
+    episodios = []
+    for a in activaciones:
+        ult = episodios[-1] if episodios else None
+        if ult and ult['hasta'] and a['desde'] - ult['hasta'] < timedelta(minutes=UNIR_INHIBICION_MIN):
+            ult['veces'] += 1
+            ult['hasta'] = a['hasta']
+            ult['minutos'] += ((a['hasta'] or hasta) - a['desde']).total_seconds() / 60
+            ult['freno'] = ult['freno'] or a['testigo'] == 1
+            ult['pedida'] = ult['pedida'] or a['testigo'] == 2
+        else:
+            episodios.append({'desde': a['desde'], 'hasta': a['hasta'], 'veces': 1, 'freno': a['testigo'] == 1,
+                              'pedida': a['testigo'] == 2, 'minutos': ((a['hasta'] or hasta) - a['desde']).total_seconds() / 60})
+    for ep in episodios:
+        fin = ep['hasta'] or hasta
+        ep['hollinInicio'] = _valor_en(hol, ep['desde'])
+        dentro = [v for ts, v in hol if ep['desde'] <= ts <= fin]
+        ep['hollinMax'] = max([x for x in [ep['hollinInicio']] + dentro if x is not None], default=None)
+        ep['lampara'] = _valor_en(lamp, ep['desde']) == 1 or any(v == 1 for ts, v in lamp if ep['desde'] <= ts <= fin)
+    return episodios
+
+
+def _probar_inhibiciones():
+    def f(h, m=0):
+        return datetime(2026, 11, 25, h, m, tzinfo=TZ).isoformat()
+    filas = {'inhib': [{'dateTime': f(22), 'data': 0}, {'dateTime': f(23, 22), 'data': 1}, {'dateTime': f(23, 30), 'data': 0},
+                       {'dateTime': f(23, 33), 'data': 1}, {'dateTime': f(23, 49), 'data': 0}, {'dateTime': f(23, 55), 'data': 1}],
+             'regen': [{'dateTime': f(23), 'data': 1}, {'dateTime': f(23, 31), 'data': 2}],
+             'hollin': [{'dateTime': f(23), 'data': 98}, {'dateTime': f(23, 40), 'data': 130}], 'lampara': []}
+    eps = inhibiciones(filas, datetime(2026, 11, 25, 17, tzinfo=TZ), datetime(2026, 11, 26, 4, 30, tzinfo=TZ))
+    assert len(eps) == 1 and eps[0]['veces'] == 3 and eps[0]['freno'] and eps[0]['pedida'] and eps[0]['hasta'] is None, eps
+    assert eps[0]['hollinInicio'] == 98 and eps[0]['hollinMax'] == 130 and not eps[0]['lampara']
+    # un 1 sin lectura previa (pegado de antes) no cuenta
+    assert inhibiciones({'inhib': [{'dateTime': f(23), 'data': 1}]}, datetime(2026, 11, 25, 17, tzinfo=TZ),
+                        datetime(2026, 11, 26, 4, 30, tzinfo=TZ)) == []
+
+
 def f_ms(ms, formato='%d/%m %H:%M'):
     return datetime.fromtimestamp(ms / 1000, TZ).strftime(formato)
 
@@ -207,6 +267,14 @@ después de terminar. <b>Temp. máx. DPF:</b> la más alta a la entrada del filt
 <b>Interruptor manual:</b> «Sí» si el conductor oprimió el interruptor entre {c['manualAntesMin']} min antes del inicio y el final.
 <b>—</b> = Geotab no tiene ese dato (no se rellena).</p>
 
+<h3>Inhibición desde el botón</h3>
+<p>El tablero tiene un botón para <b>inhibir</b> (frenar) la regeneración, pensado para sitios donde el calor del escape es un riesgo.
+Geotab registra cuándo está activado. Cada vez que se activa en el turno cuenta; si se vuelve a activar antes de {UNIR_INHIBICION_MIN} min
+se suma al mismo episodio (columna <b>Veces</b>). <b>Tiempo inhibido:</b> suma de los minutos en que estuvo activado.
+<b>Al oprimirlo:</b> «Frenó una regeneración en curso» si el testigo de regeneración estaba encendido; «Regeneración pedida» si el
+motor la estaba pidiendo (testigo en 2). <b>Hollín inicio → máx.:</b> al activarlo → el más alto mientras estuvo activado.
+Inhibir con el hollín alto deja que el filtro se siga llenando.</p>
+
 <h3>Regeneraciones no realizadas</h3>
 <p>Vehículos que, <b>al generar el informe</b>, necesitan regenerar y no lo han hecho:</p>
 <ul>
@@ -233,14 +301,32 @@ def f_pct1(n, total):
     return '—' if not total else f'{n / total * 100:.1f} %'.replace('.', ',')
 
 
-def html_vehiculos(abortadas, no_realizadas, c):
-    """Una fila por vehículo con abortadas o sin regenerar, ordenada por prioridad y número de abortadas."""
+def texto_inhibicion(eps):
+    """Una frase por vehículo con lo que pasó con el botón de inhibir en el turno."""
+    veces = sum(ep['veces'] for ep in eps)
+    frenos = sum(1 for ep in eps if ep['freno'])
+    txt = f'Inhibió la regeneración con el botón {veces} {"vez" if veces == 1 else "veces"}'
+    if frenos:
+        txt += f'; frenó {frenos} regeneraci{"ón" if frenos == 1 else "ones"} en curso'
+    ini = eps[0]['hollinInicio']
+    mx = max((ep['hollinMax'] for ep in eps if ep['hollinMax'] is not None), default=None)
+    if ini is not None and mx is not None and mx > ini:
+        txt += f' y el hollín subió de {round(ini)} % a {round(mx)} %'
+    if any(ep['lampara'] for ep in eps):
+        txt += ', con la lámpara DPF encendida'
+    return txt
+
+
+def html_vehiculos(abortadas, no_realizadas, c, inh):
+    """Una fila por vehículo con abortadas, sin regenerar o con el botón de inhibir; por prioridad y número de abortadas."""
     e = html.escape
     por_v = {}
     for v, s in abortadas:
-        por_v.setdefault(v['id'], {'v': v, 'ses': [], 'sit': None})['ses'].append(s)
+        por_v.setdefault(v['id'], {'v': v, 'ses': [], 'sit': None, 'inh': []})['ses'].append(s)
     for v, _, sit in no_realizadas:
-        por_v.setdefault(v['id'], {'v': v, 'ses': [], 'sit': None})['sit'] = sit
+        por_v.setdefault(v['id'], {'v': v, 'ses': [], 'sit': None, 'inh': []})['sit'] = sit
+    for v, ep in inh:
+        por_v.setdefault(v['id'], {'v': v, 'ses': [], 'sit': None, 'inh': []})['inh'].append(ep)
     orden = [p for p, _ in PRIORIDADES]
     filas = []
     for d in sorted(por_v.values(), key=lambda d: (orden.index(prioridad(d['v']['r'], c)), -len(d['ses']), d['v']['nombre'])):
@@ -255,16 +341,18 @@ def html_vehiculos(abortadas, no_realizadas, c):
             lineas.append(f'{f_ms(s["desde"], "%H:%M")} · {f_dur(s["minutos"])} · {m}{temp}')
         filas.append(
             f'<tr><td><b style="color:{dict(PRIORIDADES)[p]}">{p}</b></td>'
-            f'<td><b>{e(v["nombre"])}</b><br><span class="g">{e(v["marca"])}</span></td>'
+            f'<td><b class="mv">{e(v["nombre"])}</b><br><span class="g">{e(v["marca"])}</span></td>'
             f'<td class="c"><b>{len(ses)}</b></td>'
-            f'<td>{"<br>".join(e(x) for x in lineas) or "—"}{"<br><b>" + e(d["sit"]) + "</b>" if d["sit"] else ""}</td>'
-            f'<td class="c">{f_pct(r["hollin"])}<br><span class="g">umbral {r["umbral"]:g} %</span></td>'
-            f'<td class="c">{sum(1 for s in ses if s["manual"])} de {len(ses)}</td></tr>')
+            f'<td>{"<br>".join(e(x) for x in lineas)}'
+            f'{"<br>" if lineas and d["sit"] else ""}{"<b>" + e(d["sit"]) + "</b>" if d["sit"] else ""}'
+            f'{"<br>" if (lineas or d["sit"]) and d["inh"] else ""}'
+            f'{"<b style=" + chr(34) + "color:#DC2626" + chr(34) + ">" + e(texto_inhibicion(d["inh"])) + "</b>" if d["inh"] else ""}</td>'
+            f'<td class="c">{f_pct(r["hollin"])}<br><span class="g">umbral {r["umbral"]:g} %</span></td></tr>')
     if not filas:
-        return '<p class="vacio">Ningún vehículo con regeneraciones abortadas o sin regenerar en el turno.</p>'
+        return '<p class="vacio">Ningún vehículo con novedad en el turno.</p>'
     return ('<table><tr><th>Prioridad</th><th>Móvil</th><th class="c">Abortadas</th>'
-            '<th>Cada regeneración: hora · duración · motivo · temp. máx. DPF</th><th class="c">Hollín al cierre</th>'
-            '<th class="c">Interruptor manual</th></tr>' + ''.join(filas) + '</table>'
+            '<th>Qué pasó (regeneraciones: hora · duración · motivo · temp. máx. DPF)</th><th class="c">Hollín al cierre</th>'
+            '</tr>' + ''.join(filas) + '</table>'
             f'<p class="g">Prioridad según el hollín al generar el informe: <b>ALTA</b> desde {c["lamparaAprox"]} % (zona donde se enciende '
             'la lámpara), <b>MEDIA</b> sobre el umbral de su marca, <b>BAJA</b> por debajo, <b>SIN DATO</b> si no hay lectura de hollín.</p>')
 
@@ -281,47 +369,103 @@ def tipo_abortadas(n, automaticas):
             f'manual{"es" if manuales > 1 else ""} (el conductor oprimió el interruptor).')
 
 
-def armar_html(desde, hasta, turno, generado, abortadas, no_realizadas, sin_dato, conteo, n_veh, criterios):
+def lo_importante(conteo, abortadas, no_realizadas, inh, vehiculos_alta):
+    """3-4 frases en lenguaje simple para la gerencia, solo con datos del turno."""
+    T, ab = conteo['total'], conteo['NO_EFECTIVA']
+    n_veh_ab = len({v['id'] for v, _ in abortadas})
+    frases = []
+    if not T:
+        frases.append('No hubo regeneraciones en el turno.')
+    else:
+        f = f'Hubo {T} regeneraci{"ón" if T == 1 else "ones"}: {conteo["EFECTIVA"]} efectiva{"" if conteo["EFECTIVA"] == 1 else "s"} y {ab} abortada{"" if ab == 1 else "s"}'
+        f += f' en {n_veh_ab} vehículo{"" if n_veh_ab == 1 else "s"}.' if ab else '.'
+        if ab:
+            f += ' ' + mayuscula(tipo_abortadas(ab, sum(1 for _, s in abortadas if not s['manual'])))
+        frases.append(f)
+    por_v = {}
+    for v, ep in inh:
+        por_v.setdefault(v['nombre'], []).append(ep)
+    if por_v:
+        frases += [f'{nombre}: {texto_inhibicion(eps)[0].lower()}{texto_inhibicion(eps)[1:]}.' for nombre, eps in sorted(por_v.items())]
+    else:
+        frases.append('No se usó el botón de inhibir la regeneración.')
+    if no_realizadas:
+        frases.append('Sin regenerar al cierre: ' + ', '.join(
+            f'{v["nombre"]} ({"lámpara DPF encendida, " if r["lampara"] else ""}hollín {f_pct(r["hollin"])})' for v, r, _ in no_realizadas) + '.')
+    if vehiculos_alta:
+        frases.append('Hollín en zona de lámpara al cierre: ' + ', '.join(f'{v["nombre"]} ({f_pct(v["r"]["hollin"])})' for v in vehiculos_alta) + '.')
+    return frases
+
+
+def fila_inhibicion(v, ep):
     e = html.escape
+    fin = 'seguía al cierre' if ep['hasta'] is None else ep['hasta'].astimezone(TZ).strftime('%H:%M')
+    if ep['freno']:
+        al_oprimir = '<b style="color:#DC2626">Frenó una regeneración en curso</b>'
+    else:
+        al_oprimir = 'Regeneración pedida (testigo en 2)' if ep['pedida'] else 'Sin regeneración en curso'
+    return (f'<tr><td><b class="mv">{e(v["nombre"])}</b><br><span class="g">{e(v["marca"])}</span></td>'
+            f'<td>{ep["desde"].astimezone(TZ):%d/%m %H:%M} – {fin}</td>'
+            f'<td class="c">{ep["veces"]}</td><td>{f_dur(ep["minutos"])}</td><td>{al_oprimir}</td>'
+            f'<td>{f_pct(ep["hollinInicio"])} → {f_pct(ep["hollinMax"])} <span class="g">(umbral {v["r"]["umbral"]:g} %)</span></td>'
+            f'<td>{"Encendida" if ep["lampara"] else "Apagada"}</td></tr>')
+
+
+def armar_html(desde, hasta, turno, generado, abortadas, no_realizadas, sin_dato, conteo, n_veh, criterios, inh, vehiculos_eval):
+    e = html.escape
+    n_veh_inh = len({v['id'] for v, _ in inh})
+    n_freno = sum(1 for _, ep in inh if ep['freno'])
     T = conteo['total']
     n_veh_ab = len({v['id'] for v, _ in abortadas})
-    sin_manual = sum(1 for _, s in abortadas if not s['manual'])
     resumen = [
         ('Regeneraciones en el turno', T, f_pct1(T, T), '', 'Regeneraciones que empezaron en el turno.'),
         ('Efectivas', conteo['EFECTIVA'], f_pct1(conteo['EFECTIVA'], T), '#16A34A',
          f'El hollín bajó {criterios["caidaMin"]} puntos o más y el filtro llegó a {criterios["tEfectiva"]} °C.'),
         ('Abortadas (no efectivas)', conteo['NO_EFECTIVA'], f_pct1(conteo['NO_EFECTIVA'], T), '#DC2626',
-         f'En {n_veh_ab} vehículo{"s" if n_veh_ab != 1 else ""}. Detalle en las secciones 2 y 3.'),
+         f'En {n_veh_ab} vehículo{"s" if n_veh_ab != 1 else ""}. Detalle en la sección 2 y en el anexo B.'),
         ('Sin confirmar o en curso', conteo['otras'], f_pct1(conteo['otras'], T), '',
          'El hollín bajó pero sin dato de temperatura, no hubo hollín para medir, o seguía regenerando al generar el informe.'),
         ('Vehículos sin regenerar al cierre', len(no_realizadas), '—', '#D97706' if no_realizadas else '#16A34A',
-         'Lámpara DPF encendida sin regenerar, o hollín sobre el umbral sin regeneraciones en el turno.'),
+         'Lámpara DPF encendida sin regenerar, o hollín sobre el umbral sin regeneraciones en el turno. Detalle en el anexo C.'),
+        ('Inhibiciones desde el botón', len(inh), '—', '#DC2626' if n_freno else '#D97706' if inh else '#16A34A',
+         (f'En {n_veh_inh} vehículo{"s" if n_veh_inh != 1 else ""}; {n_freno} frenaron una regeneración en curso. Detalle en el anexo A.'
+          if inh else 'No se activó el botón de inhibir la regeneración en el turno.')),
     ]
     filas_r = ''.join(f'<tr><td><b>{e(t)}</b></td><td class="c"><b style="font-size:13px;color:{col or "#1E293B"}">{n}</b></td>'
-                      f'<td class="c">{p}</td><td>{e(txt)}</td></tr>' for t, n, p, col, txt in resumen)
+                      f'<td class="c">{p}</td><td>{e(txt)}</td></tr>' for t, n, p, col, txt in resumen
+                      if n or t != 'Sin confirmar o en curso')
     filas_a = ''.join(
-        f'<tr><td><b>{e(v["nombre"])}</b><br><span class="g">{e(v["marca"])}</span></td><td>{f_ms(s["desde"])}</td>'
+        f'<tr><td><b class="mv">{e(v["nombre"])}</b><br><span class="g">{e(v["marca"])}</span></td><td>{f_ms(s["desde"])}</td>'
         f'<td>{f_dur(s["minutos"])}</td><td>{e(mayuscula(s["etiqueta"].split(" · ", 1)[-1]))}</td>'
         f'<td>{f_pct(s["hollinAntes"])} → {f_pct(s["hollinMin"])}</td>'
         f'<td>{"—" if s["tempMax"] is None else str(round(s["tempMax"])) + " °C"}</td><td>{"Sí" if s["manual"] else "No"}</td></tr>'
         for v, s in sorted(abortadas, key=lambda x: (x[0]['nombre'], x[1]['desde'])))
     filas_n = ''.join(
-        f'<tr><td><b>{e(v["nombre"])}</b><br><span class="g">{e(v["marca"])}</span></td><td>{e(sit)}</td>'
+        f'<tr><td><b class="mv">{e(v["nombre"])}</b><br><span class="g">{e(v["marca"])}</span></td><td>{e(sit)}</td>'
         f'<td>{f_ms(r["lampara"]["desde"]) if r["lampara"] else "—"}</td>'
         f'<td>{(str(round(r["lampara"]["horasMotor"], 1)).replace(".", ",") + " h") if r["lampara"] else "—"}</td>'
         f'<td>{f_pct(r["hollin"])} <span class="g">(umbral {r["umbral"]:g} %)</span></td></tr>'
         for v, r, sit in no_realizadas)
+    filas_i = ''.join(fila_inhibicion(v, ep) for v, ep in sorted(inh, key=lambda x: (x[0]['nombre'], x[1]['desde'])))
     vacio = '<p class="vacio">Ninguna en el turno.</p>'
+    ids_nr = {v['id'] for v, _, _ in no_realizadas}
+    ids_con_novedad = {v['id'] for v, _ in abortadas} | {v['id'] for v, _ in inh}
+    alta = [v for v in vehiculos_eval if v['id'] in ids_con_novedad and v['id'] not in ids_nr
+            and prioridad(v['r'], criterios) == 'ALTA']
+    importante = ''.join(f'<li>{e(x)}</li>' for x in lo_importante(conteo, abortadas, no_realizadas, inh, alta))
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>
 body {{ font-family: Arial, Helvetica, sans-serif; color: #1E293B; font-size: 11px; }}
 .cinta {{ color: #0284C7; font-size: 10px; font-weight: 700; letter-spacing: 0.08em; }}
 h1 {{ font-size: 21px; margin: 2px 0 0; }} .sub {{ color: #334155; margin: 5px 0 0; padding-bottom: 8px; border-bottom: 3px solid #0F172A; }}
 h2 {{ font-size: 13px; margin: 18px 0 6px; padding-bottom: 4px; border-bottom: 1px solid #CBD5E1; text-transform: uppercase; letter-spacing: 0.03em; }}
-.g {{ color: #64748B; font-size: 9.5px; }} .c {{ text-align: center; }}
+.g {{ color: #64748B; font-size: 9.5px; }} .c {{ text-align: center; }} .mv, .c .g {{ white-space: nowrap; }}
+tr {{ page-break-inside: avoid; }}
 table {{ width: 100%; border-collapse: collapse; }} th {{ text-align: left; background: #0F172A; color: #FFFFFF; padding: 6px; font-size: 10px; }}
 td {{ padding: 6px; border: 1px solid #E2E8F0; vertical-align: top; }} .vacio {{ color: #64748B; font-style: italic; }}
-.recuadro {{ margin-top: 14px; padding: 9px 12px; background: #F1F5F9; border-left: 4px solid #0284C7; line-height: 1.5; }}
-.criterios {{ page-break-before: always; font-size: 10px; line-height: 1.5; color: #334155; }}
+.importante {{ margin: 12px 0 4px; padding: 10px 14px; background: #FEF2F2; border-left: 5px solid #DC2626; font-size: 12px; line-height: 1.55; }}
+.importante ul {{ margin: 4px 0 0; padding-left: 18px; }} .importante b.t {{ font-size: 12.5px; }}
+.anexo {{ page-break-before: always; }}
+.criterios {{ font-size: 10px; line-height: 1.5; color: #334155; }}
 .criterios h3 {{ font-size: 11.5px; margin: 12px 0 4px; color: #1E293B; }} .criterios p, .criterios ul {{ margin: 4px 0; }}
 .criterios ul {{ padding-left: 18px; }} .criterios li {{ margin-bottom: 4px; }}
 .motivos {{ margin: 6px 0; }} .motivos td:first-child {{ width: 34%; }} .col {{ color: #475569; }}
@@ -331,21 +475,24 @@ td {{ padding: 6px; border: 1px solid #E2E8F0; vertical-align: top; }} .vacio {{
 <p class="sub"><b>Turno:</b> {turno.capitalize()} ({desde:%d/%m/%Y %H:%M} – {hasta:%d/%m/%Y %H:%M}, hora Bogotá) &nbsp;|&nbsp;
 <b>Vehículos evaluados:</b> {n_veh - len(sin_dato)} &nbsp;|&nbsp; <b>Corte:</b> {generado:%d/%m/%Y %H:%M}</p>
 
+<div class="importante"><b class="t">Lo importante del turno</b><ul>{importante}</ul></div>
+
 <h2>1. Resumen del turno</h2>
 <table><tr><th>Indicador</th><th class="c">Cantidad</th><th class="c">Proporción</th><th>Qué significa</th></tr>{filas_r}</table>
 
-<h2>2. Seguimiento por vehículo</h2>
-{html_vehiculos(abortadas, no_realizadas, criterios)}
+<h2>2. Vehículos con novedad</h2>
+{html_vehiculos(abortadas, no_realizadas, criterios, inh)}
 
-<h2>3. Detalle de cada regeneración abortada ({len(abortadas)})</h2>
+<div class="anexo">
+<h2>Anexo A. Inhibiciones desde el botón ({len(inh)})</h2>
+{'<table><tr><th>Móvil</th><th>Inicio – fin</th><th class="c">Veces</th><th>Tiempo inhibido</th><th>Al oprimirlo</th><th>Hollín inicio → máx.</th><th>Lámpara DPF</th></tr>' + filas_i + '</table>' if inh else '<p class="vacio">No se usó el botón de inhibir en el turno.</p>'}
+
+<h2>Anexo B. Detalle de cada regeneración abortada ({len(abortadas)})</h2>
 {'<table><tr><th>Móvil</th><th>Inicio</th><th>Duración</th><th>Motivo</th><th>Hollín antes → mínimo</th><th>Temp. máx. DPF</th><th>Interruptor manual</th></tr>' + filas_a + '</table>' if abortadas else vacio}
 
-<h2>4. Vehículos sin regenerar al cierre ({len(no_realizadas)})</h2>
+<h2>Anexo C. Vehículos sin regenerar al cierre ({len(no_realizadas)})</h2>
 {'<table><tr><th>Móvil</th><th>Situación</th><th>Lámpara encendida desde</th><th>Horas de motor con lámpara</th><th>Hollín al cierre</th></tr>' + filas_n + '</table>' if no_realizadas else vacio}
-
-{f'<div class="recuadro"><b>Tipo de regeneración:</b> {tipo_abortadas(len(abortadas), sin_manual)} '
- 'Al conductor solo se le pide la regeneración manual cuando la lámpara DPF está encendida. '
- 'La explicación completa está en la página siguiente.</div>' if abortadas else ''}
+</div>
 {html_criterios(criterios)}
 </body></html>"""
 
@@ -370,10 +517,15 @@ def main():
     ap = argparse.ArgumentParser(description='Informe de turno: regeneraciones DPF abortadas y no realizadas (Bogotá).')
     ap.add_argument('--telegram', action='store_true', help='Mandar el PDF por el bot de Telegram.')
     ap.add_argument('--auto', action='store_true', help='Una vez por turno, en las 4 h siguientes al cierre (para el bot).')
+    ap.add_argument('--al', help='Armar el informe como si fuera esta hora de Bogotá, "AAAA-MM-DD HH:MM" (ejemplos; no envía).')
     args = ap.parse_args()
     _probar_turnos()
+    _probar_inhibiciones()
 
     ahora = datetime.now(timezone.utc)
+    if args.al:
+        ahora = datetime.strptime(args.al, '%Y-%m-%d %H:%M').replace(tzinfo=TZ).astimezone(timezone.utc)
+        args.auto = args.telegram = False
     desde, hasta, turno = ultimo_turno(ahora.astimezone(TZ))
     clave = hasta.strftime('%Y-%m-%d %H:%M')
     if args.auto and (cargar_estado().get('ultimo') == clave or ahora - hasta > timedelta(hours=HORAS_TARDE_MAX)):
@@ -393,10 +545,13 @@ def main():
     def html_de(res):
         ab, nr, sd, conteo = clasificar(vehiculos, res)
         resumen.update(ab=len(ab), nr=len(nr), sd=len(sd), total=conteo['total'])
-        return armar_html(desde, hasta, turno, ahora.astimezone(TZ), ab, nr, sd, conteo, len(vehiculos), res['criterios'])
+        inh = [(v, ep) for v in vehiculos if 'r' in v for ep in inhibiciones(v.get('filas', {}), desde, hasta)]
+        resumen.update(inh=len(inh))
+        return armar_html(desde, hasta, turno, ahora.astimezone(TZ), ab, nr, sd, conteo, len(vehiculos), res['criterios'], inh,
+                          [v for v in vehiculos if v['nombre'] not in sd])
 
     evaluar_y_pdf(entrada, html_de, ruta)
-    print(f'{ruta.name}: {resumen["ab"]} abortadas, {resumen["nr"]} no realizadas, {resumen["total"]} regeneraciones en el turno, '
+    print(f'{ruta.name}: {resumen["ab"]} abortadas, {resumen["nr"]} no realizadas, {resumen["inh"]} inhibiciones, {resumen["total"]} regeneraciones en el turno, '
           f'{resumen["sd"]} vehículos sin datos.')
     if not args.auto:
         try:
@@ -406,7 +561,7 @@ def main():
             print(f'(no se pudo copiar a Descargas: {e})')
     if args.telegram:
         caption = (f'Regeneraciones DPF Bogotá · turno de {turno} ({desde:%d/%m %H:%M} a {hasta:%d/%m %H:%M}): '
-                   f'{resumen["ab"]} abortadas, {resumen["nr"]} no realizadas. Para reenviar a Mantenimiento y Operaciones.')
+                   f'{resumen["ab"]} abortadas, {resumen["nr"]} no realizadas, {resumen["inh"]} inhibiciones desde el botón. Para reenviar a Mantenimiento y Operaciones.')
         if enviar_pdf(ruta, caption):
             RUTA_ESTADO.write_text(json.dumps({'ultimo': clave}), encoding='utf-8')
             print('Telegram: enviado.')
