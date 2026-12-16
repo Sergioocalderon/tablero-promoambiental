@@ -411,6 +411,12 @@ def fila_inhibicion(v, ep):
             f'<td>{"Encendida" if ep["lampara"] else "Apagada"}</td></tr>')
 
 
+def fechas_turno(desde, hasta):
+    """Solo fechas, sin horas (pedido del usuario 16/12): una si el turno cae en un solo día."""
+    d, h = f'{desde:%d/%m/%Y}', f'{hasta:%d/%m/%Y}'
+    return d if d == h else f'{d} – {h}'
+
+
 def armar_html(desde, hasta, turno, generado, abortadas, no_realizadas, sin_dato, conteo, n_veh, criterios, inh, vehiculos_eval):
     e = html.escape
     n_veh_inh = len({v['id'] for v, _ in inh})
@@ -472,8 +478,7 @@ td {{ padding: 6px; border: 1px solid #E2E8F0; vertical-align: top; }} .vacio {{
 </style></head><body>
 <div class="cinta">SEGUIMIENTO DE FLOTA · TELEMETRÍA GEOTAB</div>
 <h1>Informe de Regeneraciones DPF – {CIUDAD}</h1>
-<p class="sub"><b>Turno:</b> {turno.capitalize()} ({desde:%d/%m/%Y %H:%M} – {hasta:%d/%m/%Y %H:%M}, hora Bogotá) &nbsp;|&nbsp;
-<b>Vehículos evaluados:</b> {n_veh - len(sin_dato)} &nbsp;|&nbsp; <b>Corte:</b> {generado:%d/%m/%Y %H:%M}</p>
+<p class="sub"><b>Turno:</b> {turno.capitalize()} ({fechas_turno(desde, hasta)})</p>
 
 <div class="importante"><b class="t">Lo importante del turno</b><ul>{importante}</ul></div>
 
