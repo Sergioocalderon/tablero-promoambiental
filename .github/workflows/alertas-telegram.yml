@@ -302,6 +302,54 @@ jobs:
             gh cache delete "$id" || echo "  -> ya no existia: $id"
           done
 
+      # --- Informe de turno: regeneraciones DPF abortadas y no realizadas, Bogota (2026-12-11) ---
+      # PDF a las 06:00 (turno de noche) y a las 14:00 (turno de dia) para reenviar a Mantenimiento y
+      # Operaciones. El script sale enseguida salvo una vez por turno; el estado viaja en el cache regen-turno-.
+      - name: Restaurar estado del informe de turno
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: reportes/estado_informe_regen_turno.json
+          key: regen-turno-${{ github.run_id }}
+          restore-keys: |
+            regen-turno-
+
+      - name: Informe de turno de regeneraciones DPF
+        id: regenturno
+        if: always()
+        continue-on-error: true
+        working-directory: herramientas
+        run: python informe_regeneraciones_turno.py --auto --telegram
+        env:
+          INFORME_ELABORADO_POR: ${{ vars.INFORME_ELABORADO_POR }}   # firma del pie del PDF (variable del repo: el repo es publico)
+          GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
+          GEOTAB_CONTRASENA: ${{ secrets.GEOTAB_CONTRASENA }}
+          GEOTAB_DATABASE: ${{ secrets.GEOTAB_DATABASE }}
+          GEOTAB_SERVER: ${{ secrets.GEOTAB_SERVER }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+      - name: Guardar estado del informe de turno
+        if: always() && steps.regenturno.outputs.generado == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: reportes/estado_informe_regen_turno.json
+          key: regen-turno-${{ github.run_id }}
+
+      - name: Limpiar caches viejos del informe de turno
+        if: always() && steps.regenturno.outputs.generado == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IDS_A_BORRAR=$(gh cache list --key regen-turno- --limit 100 --json id,createdAt \
+            | jq -r 'sort_by(.createdAt) | reverse | .[1:][] | .id')
+          for id in $IDS_A_BORRAR; do
+            gh cache delete "$id" || echo "  -> ya no existia: $id"
+          done
+
       # --- Aviso inmediato al cruzar 80 % de hollin (2026-10-13) --------------------
       # En cada corrida (cada 5 min) mira el hollin de las ultimas 3 h y avisa SOLO de los
       # vehiculos que acaban de cruzar el umbral, una vez por cruce (el mensaje diario por
