@@ -3,7 +3,7 @@
 Pedido del usuario (2026-12-11): un informe en la mañana y otro en la tarde para Mantenimiento y Operaciones;
 llega como PDF por el bot de Telegram y el usuario lo reenvía.
 
-  - 04:00 cubre el turno de noche (14:00 de ayer a 04:00); 14:00 cubre el turno de día (04:00 a 14:00). Hora Bogotá.
+  - 04:30 cubre el turno de noche (17:00 de ayer a 04:30); 17:00 cubre el turno de día (04:30 a 17:00). Hora Bogotá.
   - Mismos criterios del add-in Seguimiento de Regeneraciones DPF: se carga su js en un navegador sin pantalla y se llama a
     su entrada `informeTurno` (como imagen_expediente.py), así el informe no puede contradecir al tablero.
       Abortada     = regeneración (testigo en 1) que EMPEZÓ en el turno y quedó "✗ No efectiva": menos de 2 min, no
@@ -40,7 +40,8 @@ import reporte_regeneracion_ciudades as rrc  # noqa: E402
 
 TZ = ZoneInfo('America/Bogota')
 CIUDAD = 'Bogotá (Distrito)'
-HORAS_CORTE = (4, 14)
+CORTE_NOCHE = (4, 30)                 # (hora, minuto) en que cierra el turno de noche y sale su PDF
+CORTE_DIA = (17, 0)                   # (hora, minuto) en que cierra el turno de día y sale su PDF
 HORAS_TARDE_MAX = 4                   # pasado esto sin enviar (bot caído), ese turno ya no se manda
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
 NO_EFECTIVA = {'ABORTADA', 'SIN_CALENTAR', 'INCOMPLETA', 'BAJO_POCO', 'BAJO_T_BAJA'}
@@ -51,23 +52,24 @@ VEHICULOS_POR_LLAMADA = 8
 
 def ultimo_turno(ahora_bog):
     """(desde, hasta, nombre) del último turno cerrado, en hora Bogotá."""
-    hoy = ahora_bog.replace(minute=0, second=0, microsecond=0)
-    if ahora_bog.hour >= 14:
-        hasta = hoy.replace(hour=14)
-    elif ahora_bog.hour >= 4:
-        hasta = hoy.replace(hour=4)
-    else:
-        hasta = (hoy - timedelta(days=1)).replace(hour=14)
-    desde = hasta - timedelta(hours=10 if hasta.hour == 14 else 14)
-    return desde, hasta, 'día' if hasta.hour == 14 else 'noche'
+    hoy = ahora_bog.replace(hour=0, minute=0, second=0, microsecond=0)
+    corte_noche = hoy.replace(hour=CORTE_NOCHE[0], minute=CORTE_NOCHE[1])
+    corte_dia = hoy.replace(hour=CORTE_DIA[0], minute=CORTE_DIA[1])
+    if ahora_bog >= corte_dia:
+        return corte_noche, corte_dia, 'día'
+    if ahora_bog >= corte_noche:
+        return corte_dia - timedelta(days=1), corte_noche, 'noche'
+    return corte_noche - timedelta(days=1), corte_dia - timedelta(days=1), 'día'
 
 
 def _probar_turnos():
     def t(h, m=0):
         return datetime(2026, 12, 11, h, m, tzinfo=TZ)
-    assert ultimo_turno(t(3, 59)) == (t(4) - timedelta(days=1), t(14) - timedelta(days=1), 'día')
-    assert ultimo_turno(t(4, 1)) == (t(14) - timedelta(days=1), t(4), 'noche')
-    assert ultimo_turno(t(14)) == (t(4), t(14), 'día')
+    ayer = timedelta(days=1)
+    assert ultimo_turno(t(4, 29)) == (t(4, 30) - ayer, t(17) - ayer, 'día')
+    assert ultimo_turno(t(4, 30)) == (t(17) - ayer, t(4, 30), 'noche')
+    assert ultimo_turno(t(16, 59)) == (t(17) - ayer, t(4, 30), 'noche')
+    assert ultimo_turno(t(17)) == (t(4, 30), t(17), 'día')
     assert tipo_abortadas(10, 10).startswith('las 10 abortadas fueron automáticas (las inició')
     assert tipo_abortadas(1, 1).startswith('la abortada fue automática (la inició')
     assert tipo_abortadas(3, 2) == 'de las 3 abortadas, 2 fueron automáticas (las inició el motor) y 1 manual (el conductor oprimió el interruptor).'
@@ -373,7 +375,7 @@ def main():
 
     ahora = datetime.now(timezone.utc)
     desde, hasta, turno = ultimo_turno(ahora.astimezone(TZ))
-    clave = hasta.strftime('%Y-%m-%d %H')
+    clave = hasta.strftime('%Y-%m-%d %H:%M')
     if args.auto and (cargar_estado().get('ultimo') == clave or ahora - hasta > timedelta(hours=HORAS_TARDE_MAX)):
         print(f'Informe de turno: el de {clave} ya se envió o ya pasó su hora.')
         rrc.avisar_github(False)
