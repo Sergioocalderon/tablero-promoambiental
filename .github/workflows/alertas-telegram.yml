@@ -29,6 +29,7 @@ jobs:
       # playwright (2026-11-28): la imagen del expediente que acompaña el aviso de cruce de hollín se dibuja con el js del
       # add-in en el Google Chrome que ya trae ubuntu-latest (herramientas/imagen_expediente.py); no se descarga navegador.
       - run: pip install mygeotab pandas requests reportlab python-dotenv playwright cryptography
+        timeout-minutes: 10
 
       - name: Restaurar estado de notificaciones ya enviadas
         uses: actions/cache/restore@v4
@@ -42,6 +43,7 @@ jobs:
 
       - name: Bot de alertas
         id: bot
+        timeout-minutes: 10
         run: python telegram_alertas.py
         env:
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
@@ -83,6 +85,7 @@ jobs:
         if: always()
         continue-on-error: true
         working-directory: herramientas
+        timeout-minutes: 20
         run: python vigilancia_cumplimiento_regeneracion.py --una-vez --dias-backfill 13
         env:
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
@@ -133,6 +136,7 @@ jobs:
         if: always()
         continue-on-error: true
         working-directory: herramientas
+        timeout-minutes: 20
         run: python picos_velocidad.py --una-vez
         env:
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
@@ -162,6 +166,7 @@ jobs:
         if: always()
         continue-on-error: true
         working-directory: herramientas
+        timeout-minutes: 20
         run: python reporte_scr_nox.py --semanal --telegram
         env:
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
@@ -227,6 +232,7 @@ jobs:
         if: always()
         continue-on-error: true
         working-directory: herramientas
+        timeout-minutes: 20
         run: python vigilancia_senales_motor.py --diario
         env:
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
@@ -277,6 +283,7 @@ jobs:
         if: always()
         continue-on-error: true
         working-directory: herramientas
+        timeout-minutes: 20
         run: python reporte_regeneracion_ciudades.py --diario --telegram
         env:
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
@@ -324,6 +331,7 @@ jobs:
         if: always()
         continue-on-error: true
         working-directory: herramientas
+        timeout-minutes: 20
         run: python informe_regeneraciones_turno.py --auto --telegram
         env:
           INFORME_ELABORADO_POR: ${{ vars.INFORME_ELABORADO_POR }}   # firma del pie del PDF (variable del repo: el repo es publico)
@@ -374,6 +382,7 @@ jobs:
         if: always()
         continue-on-error: true
         working-directory: herramientas
+        timeout-minutes: 20
         run: python reporte_regeneracion_ciudades.py --cruces
         env:
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
@@ -422,6 +431,7 @@ jobs:
         if: always()
         continue-on-error: true
         working-directory: herramientas
+        timeout-minutes: 20
         run: python reporte_regeneracion_ciudades.py --regen-activa
         env:
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
@@ -487,6 +497,8 @@ jobs:
           if [ "${{ job.status }}" != "success" ]; then sleep 120; fi
           gh workflow run alertas-telegram.yml --ref main --repo "${{ github.repository }}"
 
+      # timeout-minutes (2026-12-19): sin él, un Chrome o una consulta colgada dejaba la cadena parada hasta 6 h sin error.
+      # Medido en 25 corridas: el bot tarda <= 32 s y los demás pasos < 10 s; 10/20 min solo cortan un cuelgue.
       # Los pasos de arriba llevan continue-on-error (uno que falla no frena a los demás) y el bot atrapa el error de cada
       # aviso: antes la corrida salía en verde aunque un aviso llevara días fallando. Va DESPUÉS de lanzar la siguiente
       # corrida para no frenar la cadena (ese paso espera 2 min si el job ya falló). El bot además avisa por Telegram.

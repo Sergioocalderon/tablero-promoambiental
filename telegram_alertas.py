@@ -215,6 +215,16 @@ def guardar_estado(estado):
 _CHAT_IDS_SUSCRITOS = []
 
 
+def enviar_a_chat(token, chat_id, texto):
+    """Respuesta a UN chat (comandos del bot). Nunca lanza: devuelve True si Telegram la aceptó."""
+    try:
+        return requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                             json={"chat_id": chat_id, "text": texto}, timeout=15).ok
+    except requests.RequestException as e:
+        print(f"*** Error de red respondiendo a chat_id={chat_id}: {e} ***")
+        return False
+
+
 def _chat_ids_destino():
     """Lista final de chat_id a los que se manda cada alerta: los fijos en
     TELEGRAM_CHAT_ID (separados por coma, ej. '111111,222222') mas los que se
@@ -246,11 +256,15 @@ def enviar_telegram(texto, solo_fijos=False):
     ok_alguno = False
     fijos = [c.strip() for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
     for chat_id in (fijos if solo_fijos else _chat_ids_destino()):
-        resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": texto},
-            timeout=15,
-        )
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": texto},
+                timeout=15,
+            )
+        except requests.RequestException as e:   # un chat caído no debe impedir avisar a los demás
+            print(f"*** Error de red enviando a Telegram (chat_id={chat_id}): {e} ***")
+            continue
         if resp.ok:
             ok_alguno = True
         else:
@@ -263,12 +277,16 @@ def enviar_foto_telegram(png_bytes, caption=''):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     ok_alguno = False
     for chat_id in _chat_ids_destino():
-        resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendPhoto",
-            data={"chat_id": chat_id, "caption": caption[:1024]},
-            files={"photo": ("expediente.png", png_bytes, "image/png")},
-            timeout=60,
-        )
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendPhoto",
+                data={"chat_id": chat_id, "caption": caption[:1024]},
+                files={"photo": ("expediente.png", png_bytes, "image/png")},
+                timeout=60,
+            )
+        except requests.RequestException as e:
+            print(f"*** Error de red enviando foto a Telegram (chat_id={chat_id}): {e} ***")
+            continue
         if resp.ok:
             ok_alguno = True
         else:
@@ -387,10 +405,12 @@ def responder_mensajes_nuevos(api, estado):
                 ruta_pdf = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False).name
                 generar_pdf_reporte_velocidad(api, ruta_pdf, inicio_turno_actual, ahora_local)
                 nombre_archivo = f"reporte_velocidad_{ahora_local.strftime('%Y%m%d_%H%M')}.pdf"
-                _enviar_documento_telegram(chat_id, ruta_pdf, nombre_archivo, "🚨 Excesos de velocidad (turno en curso)")
+                if not _enviar_documento_telegram(chat_id, ruta_pdf, nombre_archivo, "🚨 Excesos de velocidad (turno en curso)"):
+                    raise RuntimeError("Telegram no aceptó el PDF")
                 print(f"Reporte de velocidad PDF enviado a chat_id={chat_id}")
             except Exception as e:
                 print(f"*** No se pudo generar/enviar el reporte de velocidad PDF a chat_id={chat_id}: {e} ***")
+                enviar_a_chat(token, chat_id, "❌ No se pudo generar o enviar el reporte. Intenta de nuevo en unos minutos.")
             finally:
                 if ruta_pdf and os.path.exists(ruta_pdf):
                     os.remove(ruta_pdf)
@@ -409,10 +429,12 @@ def responder_mensajes_nuevos(api, estado):
                 ruta_pdf = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False).name
                 generar_pdf_reporte_fallas(api, ruta_pdf)
                 nombre_archivo = f"reporte_fallas_{datetime.now(ZONA_BOGOTA).strftime('%Y%m%d_%H%M')}.pdf"
-                _enviar_documento_telegram(chat_id, ruta_pdf, nombre_archivo, "📄 Reporte de fallas activas")
+                if not _enviar_documento_telegram(chat_id, ruta_pdf, nombre_archivo, "📄 Reporte de fallas activas"):
+                    raise RuntimeError("Telegram no aceptó el PDF")
                 print(f"Reporte PDF enviado a chat_id={chat_id}")
             except Exception as e:
                 print(f"*** No se pudo generar/enviar el reporte PDF a chat_id={chat_id}: {e} ***")
+                enviar_a_chat(token, chat_id, "❌ No se pudo generar o enviar el reporte. Intenta de nuevo en unos minutos.")
             finally:
                 if ruta_pdf and os.path.exists(ruta_pdf):
                     os.remove(ruta_pdf)
@@ -489,11 +511,20 @@ def responder_mensajes_nuevos(api, estado):
                         texto_resp = f"'{vehiculo.get('name')}' ya estaba en seguimiento."
                     else:
                         seguidos.append({"device_id": vehiculo['id'], "nombre": vehiculo.get('name', vehiculo['id'])})
+                        ciudad = None
+                        if CIUDAD_FILTRO:
+                            try:
+                                ciudad, _ = resolver_ciudad_tipologia(vehiculo.get('groups'), obtener_mapa_grupos(api))
+                            except Exception as e:
+                                print(f"*** /seguir: no se pudo resolver la ciudad de {vehiculo.get('name')}: {e} ***")
+                        fuera = ciudad is not None and ciudad != CIUDAD_FILTRO
                         texto_resp = (
                             f"🎯 Ahora estás siguiendo a '{vehiculo.get('name')}' con urgencia.\n"
                             "Cualquier falla nueva (con PDF), sobre-revolución o DPF pendiente de este "
                             "vehículo se avisa destacada a todos los suscriptores.\n"
                             f"Para quitarlo: /dejarseguir {vehiculo.get('name', '')}"
+                            + (f"\n⚠️ Ojo: este vehículo es de {ciudad} y hoy el bot solo vigila {CIUDAD_FILTRO}: "
+                               "sus fallas y su DPF NO se van a avisar." if fuera else "")
                         )
                 elif parecidos:
                     lista = ", ".join(parecidos)
@@ -645,8 +676,8 @@ def _obtener_eventos_regla(api, nombre_regla, f_inicio, f_fin, duracion_minima_s
     reglas = api_get_con_reintentos(api, 'Rule')
     regla = next((r for r in reglas if r.get('name', '').strip().upper() == nombre_regla.strip().upper()), None)
     if not regla:
-        print(f"*** No se encontro la regla '{nombre_regla}' ***")
-        return []
+        # Antes devolvía [] (igual que "sin eventos"): la regla de velocidad se borró y el reporte salió vacío semanas.
+        raise RuntimeError(f"No existe en Geotab la regla '{nombre_regla}' (¿la renombraron o borraron?)")
 
     eventos = api_get_con_reintentos(api, 'ExceptionEvent', search={
         'ruleSearch': {'id': regla['id']},
@@ -851,7 +882,7 @@ def obtener_mapa_grupos(api):
     by_id = {g['id']: g for g in grupos if isinstance(g, dict)}
     raiz = next((g for g in grupos if g.get('name', '').strip().startswith('*')), None)
     if not raiz:
-        return {}
+        raise RuntimeError("No hay grupo raíz '*' en Geotab: sin él ningún vehículo tiene ciudad y los avisos se callan")
 
     def obtener_id(referencia):
         return referencia['id'] if isinstance(referencia, dict) else referencia
@@ -1199,7 +1230,7 @@ def clasificar_criticidad_ralenti(duracion_min):
 #
 # Como se define "resuelto": el testigo (2109) se prende, y se busca despues
 # el primer 'regeneracion activa confirmada' (2740==1 -- OJO que 2740 tiene un
-# tercer valor, 2=inhibida, que NO es lo mismo y no cuenta) o el interruptor
+# tercer valor, 2=necesaria (la pide, no la ejecuta), que NO es lo mismo y no cuenta) o el interruptor
 # de fuerza (2992==1).
 #
 # UMBRAL_SIN_REGENERAR_MINUTOS = 20, a pedido explicito del usuario -- no es
@@ -1237,7 +1268,7 @@ def vehiculos_compactadores_bogota_con_dpf(devices, mapa_grupos):
 
 def _episodios_de_encendido(puntos, gap_max_horas=1):
     """Agrupa lecturas consecutivas en valor exacto 1 (no >=1, para no
-    confundir con el 2=inhibida de 2740) separadas por menos de gap_max_horas
+    confundir con el 2=necesaria de 2740) separadas por menos de gap_max_horas
     en un solo episodio; devuelve el momento de inicio de cada uno."""
     episodios = []
     en_episodio = False
@@ -1365,7 +1396,8 @@ def revisar_regeneracion_pendiente(api, claves_ya_notificadas):
 # Regeneraciones seguidas: un vehículo que regenera muchas veces el mismo día no está limpiando bien el DPF
 # (o el sensor de hollín miente). Calibrado 2026-11-19 con 30 días de flota: lo normal es 1-2 sesiones al día;
 # ">= 3 en el mismo día" pasó 13 veces en 30 días (~0,4 avisos/día) en 4 vehículos, casi todo 1148-NWW623.
-# Sesión = diagnóstico de regeneración activa >= 1 (1 activa, 2 necesaria); cortes < 15 min son la misma sesión.
+# Sesión = diagnóstico de regeneración activa == 1. El 2 ("necesaria") solo la pide: no cuenta, igual que las
+# "regeneraciones de hoy" del add-in Seguimiento DPF. Cortes < 15 min son la misma sesión.
 ALERTA_REGEN_SEGUIDAS = True
 MIN_REGENERACIONES_DIA = 3
 GAP_FUSION_REGEN_MIN = 15
@@ -1375,12 +1407,12 @@ def sesiones_regeneracion(puntos):
     """[(dateTime, valor)] ordenados -> [inicio de cada sesión], fusionando cortes < GAP_FUSION_REGEN_MIN."""
     sesiones, ini, ultimo_fin = [], None, None
     for t, v in puntos:
-        if v >= 1 and ini is None:
+        if v == 1 and ini is None:
             if ultimo_fin is not None and (t - ultimo_fin).total_seconds() < GAP_FUSION_REGEN_MIN * 60:
                 ini = sesiones.pop()   # retoma la sesión anterior
             else:
                 ini = t
-        elif v < 1 and ini is not None:
+        elif v != 1 and ini is not None:
             sesiones.append(ini); ultimo_fin = t; ini = None
     if ini is not None:
         sesiones.append(ini)
@@ -1555,7 +1587,8 @@ def revisar_umbral_regeneracion(api, previo):
     ahora_ms = int(ahora.timestamp() * 1000)
     hasta_prev = pd.to_datetime(previo.get('hasta')) if previo.get('hasta') else None
     if hasta_prev is not None and ahora - hasta_prev.to_pydatetime() < timedelta(hours=UMBRAL_REGEN_VENTANA_H):
-        f_ini = hasta_prev.to_pydatetime() - timedelta(minutes=10)   # traslape: lecturas que llegan tarde
+        # traslape de 10 min para lecturas que llegan tarde; tope de UMBRAL_REGEN_ARRANQUE_H tras una caída larga de la cadena
+        f_ini = max(hasta_prev.to_pydatetime() - timedelta(minutes=10), ahora - timedelta(hours=UMBRAL_REGEN_ARRANQUE_H))
         episodios = dict(previo.get('episodios') or {})
     else:
         f_ini = ahora - timedelta(hours=UMBRAL_REGEN_ARRANQUE_H)
@@ -1565,6 +1598,8 @@ def revisar_umbral_regeneracion(api, previo):
     filas = api_get_con_reintentos(api, 'StatusData', {
         'diagnosticSearch': {'id': ID_UMBRAL_REGEN},
         'fromDate': f_ini.strftime('%Y-%m-%dT%H:%M:%S.%fZ'), 'toDate': ahora.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}) or []
+    if len(filas) >= 50000:   # Geotab cortó la respuesta: avanzar 'hasta' perdería para siempre las lecturas que faltan
+        raise RuntimeError(f"Umbral de regeneración: {len(filas)} lecturas desde {f_ini:%d/%m %H:%M} UTC, tope de Geotab")
     nuevas = {}
     for f in filas:
         id_veh = (f.get('device') or {}).get('id')
@@ -2272,13 +2307,17 @@ def _enviar_reporte_velocidad_completo(api, desde_local, hasta_local, nombre_arc
 
 def _enviar_documento_telegram(chat_id, ruta_archivo, nombre_archivo, caption=None):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
-    with open(ruta_archivo, 'rb') as f:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendDocument",
-            data={"chat_id": chat_id, "caption": caption or ""},
-            files={"document": (nombre_archivo, f, "application/pdf")},
-            timeout=60,
-        )
+    try:
+        with open(ruta_archivo, 'rb') as f:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendDocument",
+                data={"chat_id": chat_id, "caption": caption or ""},
+                files={"document": (nombre_archivo, f, "application/pdf")},
+                timeout=60,
+            )
+    except requests.RequestException as e:
+        print(f"*** Error de red enviando documento a Telegram (chat_id={chat_id}): {e} ***")
+        return False
     if not resp.ok:
         print(f"*** Error enviando documento a Telegram (chat_id={chat_id}): {resp.status_code} {resp.text} ***")
     return resp.ok
