@@ -142,16 +142,18 @@ def cargar_estado():
         "vehiculos_seguimiento": [], "seguimiento_fallas_notificadas": [],
         "seguimiento_revolucion_notificados": [], "seguimiento_dpf_notificados": [],
         "chip_nfc_notificados": [], "regen_seguidas_notificados": [],
-        "fallas_ultimo_aviso": {}, "hollin_parar_activos": [], "umbral_regen": {},
+        "fallas_ultimo_aviso": {}, "hollin_parar_activos": [], "umbral_regen": {}, "errores_avisados": {},
     }
+    # En Actions el estado solo vive en la caché: si no está, se perdieron suscriptores y /seguir (main() lo avisa).
+    perdido = dict(default, _estado_perdido=True) if os.environ.get("GITHUB_ACTIONS") else default
     if not os.path.exists(ESTADO_PATH):
-        return default
+        return perdido
     try:
         with open(ESTADO_PATH, "r", encoding="utf-8") as f:
             datos = json.load(f)
         if not isinstance(datos, dict):
             print(f"*** Estado en '{ESTADO_PATH}' tiene formato viejo/invalido (no es un dict) -- se ignora. ***")
-            return default
+            return perdido
         estado = dict(default)
         for clave in (
             "revolucion_notificados", "fallas_activas", "suscriptores", "regeneracion_dpf_notificados",
@@ -171,13 +173,15 @@ def cargar_estado():
             estado["fallas_ultimo_aviso"] = datos["fallas_ultimo_aviso"]
         if isinstance(datos.get("umbral_regen"), dict):
             estado["umbral_regen"] = datos["umbral_regen"]
+        if isinstance(datos.get("errores_avisados"), dict):
+            estado["errores_avisados"] = datos["errores_avisados"]
         valor_update_id = datos.get("ultimo_update_id_procesado")
         if isinstance(valor_update_id, int):
             estado["ultimo_update_id_procesado"] = valor_update_id
         return estado
     except Exception as e:
         print(f"*** No se pudo leer '{ESTADO_PATH}' ({e}) -- se sigue con estado vacio. ***")
-        return default
+        return perdido
 
 
 def guardar_estado(estado):
@@ -199,6 +203,7 @@ def guardar_estado(estado):
         "fallas_ultimo_aviso": estado.get("fallas_ultimo_aviso", {}),
         "hollin_parar_activos": estado.get("hollin_parar_activos", []),
         "umbral_regen": estado.get("umbral_regen", {}),
+        "errores_avisados": estado.get("errores_avisados", {}),
     }
     with open(ESTADO_PATH, "w", encoding="utf-8") as f:
         json.dump(estado_a_guardar, f)
@@ -231,14 +236,16 @@ def _chat_ids_destino():
     return list(dict.fromkeys(chat_ids_fijos + suscritos))
 
 
-def enviar_telegram(texto):
+def enviar_telegram(texto, solo_fijos=False):
     """Manda el mismo mensaje a todos los chat_id de _chat_ids_destino(), sin
     necesitar que compartan un grupo. Devuelve True si se le pudo mandar a al menos
     uno -- si se exigiera que le llegue a TODOS, un solo destinatario con problemas
-    (bloqueo el bot, chat_id invalido) haria que el evento se reintente sin parar."""
+    (bloqueo el bot, chat_id invalido) haria que el evento se reintente sin parar.
+    solo_fijos: solo a TELEGRAM_CHAT_ID (avisos internos del bot, no para los suscritos)."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     ok_alguno = False
-    for chat_id in _chat_ids_destino():
+    fijos = [c.strip() for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
+    for chat_id in (fijos if solo_fijos else _chat_ids_destino()):
         resp = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={"chat_id": chat_id, "text": texto},
@@ -2895,12 +2902,40 @@ def revisar_chip_nfc(api, claves_ya_notificadas, ahora_local=None):
     return nuevas
 
 
+
+REAVISO_ERROR_HORAS = 6   # el bot corre cada ~2 min: un error fijo se recuerda cada 6 h, no en cada corrida
+
+
+def _avisar_errores(estado, errores):
+    """errores: {nombre del aviso: error}. Lo deja en el log de Actions y lo manda a los chats fijos, máx. una vez cada
+    REAVISO_ERROR_HORAS por aviso. Antes un aviso que fallaba solo hacía print: podía callarse días sin que nadie lo
+    notara. Nunca lanza (corre justo antes de guardar el estado)."""
+    try:
+        avisados = estado.setdefault('errores_avisados', {})
+        ahora = datetime.now(timezone.utc)
+        for nombre, e in errores.items():
+            print(f"::error::{nombre}: {str(e)[:300]}")
+            previo = avisados.get(nombre)
+            if previo and ahora - datetime.fromisoformat(previo) < timedelta(hours=REAVISO_ERROR_HORAS):
+                continue
+            texto = (f"⚠️ Falla interna del bot — {nombre}\n{str(e)[:300]}\n"
+                     f"Mientras siga así, ese aviso NO llega. Se recuerda cada {REAVISO_ERROR_HORAS} h.")
+            if enviar_telegram(texto, solo_fijos=True):
+                avisados[nombre] = ahora.isoformat()
+    except Exception as e2:
+        print(f"*** No se pudo avisar de los errores del bot: {e2} ***")
+
+
 def main():
     api = conectar_geotab()
     estado = cargar_estado()
     print(f"Estado cargado: {len(estado['revolucion_notificados'])} eventos de revolucion, "
           f"{len(estado['fallas_activas'])} fallas ya notificadas antes, "
           f"{len(estado['regeneracion_dpf_notificados'])} regeneraciones DPF ya notificadas antes.")
+    errores = {}   # aviso -> error de esta corrida; _avisar_errores lo manda a los chats fijos y el workflow sale en rojo
+    if estado.pop('_estado_perdido', False):
+        errores['Estado del bot'] = ('no se encontró el estado guardado (caché de GitHub): la lista de suscritos por /start '
+                                     'y los vehículos en /seguir quedaron vacíos; hay que volver a escribirlos')
 
     # Se guarda el estado pase lo que pase (incluso si algo falla a mitad de camino),
     # para no volver a notificar lo que ya se envio en esta misma corrida. Sin esto,
@@ -2918,10 +2953,17 @@ def main():
 
         # Se pide UNA sola vez y se reparte a revisar_fallas_activas y a
         # revisar_seguimiento -- ver nota en revisar_fallas_activas.
-        activas, devices_falla, dic_diag, dic_fm, mapa_grupos_falla = _obtener_fallas_activas(api)
+        # Aislada: si falla, antes tumbaba todos los avisos de abajo (hollín, umbral, chip, seguimiento).
+        try:
+            activas, devices_falla, dic_diag, dic_fm, mapa_grupos_falla = _obtener_fallas_activas(api)
+        except Exception as e:
+            errores['Fallas activas (consulta a Geotab)'] = e
+            activas = None
 
         claves_fallas_previas = set(estado['fallas_activas'])
-        if AVISO_FALLAS_ACTIVAS:
+        if activas is None:
+            claves_fallas_actuales = set()   # sin datos esta corrida: no se toca la memoria de "ya vistas"
+        elif AVISO_FALLAS_ACTIVAS:
             ultimo_aviso = estado.setdefault('fallas_ultimo_aviso', {})
             claves_fallas_actuales, _ = revisar_fallas_activas(
                 api, activas, devices_falla, dic_diag, dic_fm, mapa_grupos_falla, claves_fallas_previas, ultimo_aviso
@@ -2947,28 +2989,31 @@ def main():
         # proxima vez que volviera a 'Active', mandando la misma falla una y otra vez.
         estado['fallas_activas'] = list(claves_fallas_previas | claves_fallas_actuales)
 
-        claves_dpf_previas = set(estado['regeneracion_dpf_notificados'])
-        claves_dpf_nuevas = revisar_regeneracion_pendiente(api, claves_dpf_previas)
-        estado['regeneracion_dpf_notificados'] = list(claves_dpf_previas | set(claves_dpf_nuevas))
+        try:
+            claves_dpf_previas = set(estado['regeneracion_dpf_notificados'])
+            claves_dpf_nuevas = revisar_regeneracion_pendiente(api, claves_dpf_previas)
+            estado['regeneracion_dpf_notificados'] = list(claves_dpf_previas | set(claves_dpf_nuevas))
+        except Exception as e:
+            errores['Regeneración DPF pendiente'] = e
 
         if ALERTA_REGEN_SEGUIDAS:
             try:
                 claves_seg_previas = set(estado.get('regen_seguidas_notificados', []))
                 estado['regen_seguidas_notificados'] = list(claves_seg_previas | set(revisar_regeneraciones_seguidas(api, claves_seg_previas)))
             except Exception as e:
-                print(f"*** Aviso de regeneraciones seguidas fallo en esta corrida: {e} ***")
+                errores['Regeneraciones seguidas'] = e
 
         if ALERTA_HOLLIN_PARAR:
             try:
                 estado['hollin_parar_activos'] = sorted(revisar_hollin_parar(api, set(estado.get('hollin_parar_activos', []))))
             except Exception as e:
-                print(f"*** Aviso de hollín para parar fallo en esta corrida: {e} ***")
+                errores['Hollín: parar el vehículo'] = e
 
         if ALERTA_UMBRAL_REGEN:
             try:
                 estado['umbral_regen'] = revisar_umbral_regeneracion(api, estado.get('umbral_regen') or {})
             except Exception as e:
-                print(f"*** Aviso de umbral de regeneración fallo en esta corrida: {e} ***")
+                errores['Umbral de regeneración'] = e
 
         if ALERTA_TEMPERATURA_MOTOR:
             claves_temp_previas = set(estado.get('temperatura_motor_notificados', []))
@@ -2980,12 +3025,15 @@ def main():
                 claves_chip_previas = set(estado.get('chip_nfc_notificados', []))
                 estado['chip_nfc_notificados'] = list(claves_chip_previas | set(revisar_chip_nfc(api, claves_chip_previas)))
             except Exception as e:
-                print(f"*** Aviso de chip NFC fallo en esta corrida: {e} ***")
+                errores['Chip NFC sin pasar'] = e
 
-        try:
-            revisar_seguimiento(api, estado, activas, devices_falla, dic_diag, dic_fm, mapa_grupos_falla)
-        except Exception as e:
-            print(f"*** Seguimiento de vehiculos puntuales fallo en esta corrida: {e} ***")
+        # Con la consulta de fallas caída se salta: con 'activas' vacía el seguimiento creería que todo se resolvió
+        # y re-avisaría cada código al volver (su memoria es "lo activo ahora", no "ya avisado").
+        if activas is not None:
+            try:
+                revisar_seguimiento(api, estado, activas, devices_falla, dic_diag, dic_fm, mapa_grupos_falla)
+            except Exception as e:
+                errores['Seguimiento /seguir'] = e
 
         ahora_local = datetime.now(ZONA_BOGOTA)
         if ALERTAS_SOBRE_REVOLUCION or PDF_FALLAS_RESUMENES:
@@ -2997,7 +3045,11 @@ def main():
         else:
             estado['ultimo_turno_fin'] = _limites_turno(ahora_local)[1].isoformat()
     finally:
+        _avisar_errores(estado, errores)
         guardar_estado(estado)
+        if os.environ.get('GITHUB_OUTPUT'):   # el último paso del workflow marca la corrida en rojo si hay errores
+            with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+                f.write(f"errores={len(errores)}\n")
 
 
 if __name__ == "__main__":
