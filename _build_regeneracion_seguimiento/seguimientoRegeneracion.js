@@ -168,13 +168,25 @@ geotab.addin.seguimientoRegeneracion = function () {
     return { valor: validas[n - 1][1], t: validas[n - 1][0], desde: validas[i + 1][0] };
   }
 
-  // Lecturas para dibujar la gráfica: las limpias más las de techo que se repiten (>= 2 seguidas).
+  // Lecturas para dibujar la gráfica: como limpiarLecturasHollin, más las de techo que se repiten (>= 2 seguidas).
+  // v1.67 (caso 1156-NWX542, 23/12): una subida brusca solo es ruido si la lectura siguiente no la repite. El motor
+  // recalcula el hollín tras regenerar (11 -> 35 -> 85 -> 85 -> 78 % en 4 min) y la gráfica se quedaba en 35 % con la
+  // tarjeta en 85 %. Si es la última lectura se muestra: aún no hay con qué llamarla ruido y la tarjeta ya la usa.
+  // Solo afecta el dibujo; la detección de regeneraciones sigue con limpiarLecturasHollin (igual que el Python).
   function lecturasParaGrafica(lecturas) {
-    var extra = [];
-    for (var i = 1; i < lecturas.length; i++) {
-      if (lecturas[i][1] >= UMBRAL_TECHO_PCT && lecturas[i - 1][1] >= UMBRAL_TECHO_PCT) extra.push(lecturas[i]);
+    var salida = [], ant = null;
+    for (var i = 0; i < lecturas.length; i++) {
+      var t = lecturas[i][0], v = lecturas[i][1], sig = lecturas[i + 1];
+      if (v >= UMBRAL_TECHO_PCT) {
+        if (i > 0 && lecturas[i - 1][1] >= UMBRAL_TECHO_PCT) salida.push(lecturas[i]);
+        continue;
+      }
+      var salto = ant && v - ant[1] >= SALTO_RUIDO_PP && (t - ant[0]) / 1000 <= SALTO_RUIDO_SEG;
+      if (salto && sig && !(sig[1] < UMBRAL_TECHO_PCT && Math.abs(sig[1] - v) < SALTO_RUIDO_PP)) continue;
+      ant = lecturas[i];
+      salida.push(ant);
     }
-    return limpiarLecturasHollin(lecturas).concat(extra).sort(function (a, b) { return a[0] - b[0]; });
+    return salida;
   }
 
   function mediana(valores) {
@@ -1159,7 +1171,8 @@ geotab.addin.seguimientoRegeneracion = function () {
     var r = analizarVehiculo(v, sen, ahora - DIAS_HISTORIA_LAMPARA * MS_DIA, ahora, ahora);
     r.tieneRegen = sen.regen.length > 0;
     r.regen = analizarRegeneracionActiva(sen.regen, sen.hollin, sen.interruptor, ahora, sen.ignicion);
-    r.regenHoy = r.tieneRegen ? regeneracionesHoy(sen.regen, ahora) : null;
+    if (manualNoArranco(r, ahora)) r.estado = estadoNoArranco(r);
+    r.regenHoy = r.tieneRegen ? regeneracionesHoy(sen.regen, ahora, sen.ignicion) : null;
     r.lamparaUltima = sen.lampara.length ? sen.lampara[sen.lampara.length - 1] : null;
     r.boton = resultadoBoton(sen.interruptor, sen.hollin, ahora);
     r.ancestros = v.ancestros;   // filtro "Grupos" de MyGeotab
@@ -1170,15 +1183,32 @@ geotab.addin.seguimientoRegeneracion = function () {
   // hoy; cortes de hasta 15 min son la misma regeneración (medido en 48 h de la flota: 190 tramos sueltos -> 161 unidos,
   // casi igual uniendo 30 min). El tramo termina en la lectura siguiente al último 1, o sigue abierto si es la última.
   var REGEN_UNIR_MIN = 15;
-  function regeneracionesHoy(regen, ahoraMs) {
+  // v1.68 (2026-12-23): al dar encendido el testigo marca 1 unos 50 s y pasa a 2 o a 0: es el chequeo del arranque, no
+  // una regeneración. Medido en 23 vehículos (17-08 a 20-12): 1639 de 4659 tramos del testigo en 1 (35 %) duran 45-56 s
+  // y empiezan 7-13 s después de encender; casi no hay tramos entre 56 y 300 s. Se descarta el tramo cerrado de <= 90 s
+  // que empieza <= 30 s después de un encendido. Misma regla en telegram_alertas.py (es_parpadeo_encendido).
+  var PARPADEO_TRAS_ENCENDIDO_S = 30, PARPADEO_MAX_S = 90;
+  function esParpadeoEncendido(desde, hasta, ignicion) {
+    if (hasta - desde > PARPADEO_MAX_S * 1000) return false;
+    return (ignicion || []).some(function (m, i) {
+      return i > 0 && m[1] === 1 && ignicion[i - 1][1] < 1 && desde >= m[0] && desde - m[0] <= PARPADEO_TRAS_ENCENDIDO_S * 1000;
+    });
+  }
+  function regeneracionesHoy(regen, ahoraMs, ignicion) {
     var d = new Date(ahoraMs - 5 * MS_HORA);
     d.setUTCHours(0, 0, 0, 0);
-    var dia = d.getTime() + 5 * MS_HORA, tramos = [];
-    regen.forEach(function (m, i) {
-      if (m[1] !== 1) return;
-      var fin = i + 1 < regen.length ? regen[i + 1][0] : m[0], ult = tramos[tramos.length - 1];
-      if (ult && m[0] - ult[1] <= REGEN_UNIR_MIN * MS_MIN) ult[1] = Math.max(ult[1], fin);
-      else tramos.push([m[0], fin]);
+    var dia = d.getTime() + 5 * MS_HORA, crudos = [], tramos = [], ini = null;
+    // Tramo crudo: del primer 1 a la lectura siguiente distinta de 1; si sigue en 1, hasta su última lectura (abierto).
+    regen.forEach(function (m) {
+      if (m[1] === 1) { if (ini === null) ini = m[0]; }
+      else if (ini !== null) { crudos.push([ini, m[0], false]); ini = null; }
+    });
+    if (ini !== null) crudos.push([ini, regen[regen.length - 1][0], true]);
+    crudos.forEach(function (c) {
+      if (!c[2] && esParpadeoEncendido(c[0], c[1], ignicion)) return;
+      var ult = tramos[tramos.length - 1];
+      if (ult && c[0] - ult[1] <= REGEN_UNIR_MIN * MS_MIN) ult[1] = Math.max(ult[1], c[1]);
+      else tramos.push([c[0], c[1]]);
     });
     return tramos.filter(function (t) { return t[1] >= dia; }).length;
   }
@@ -1406,10 +1436,18 @@ geotab.addin.seguimientoRegeneracion = function () {
     if (techoReciente) hollinAhora = techo.valor;
     var bajoDesdeInicio = antes !== null && hollinAhora !== null ? antes - hollinAhora : null;
 
+    // v1.62 (caso 1153-NWX416, 18/12): manual oprimida a las 01:03 con el testigo en 1 y la tabla ya decía "Validar el sistema"
+    // (hollín 122 %) mientras el expediente decía "Manual en curso". Recién oprimida se le dan REGEN_ATENCION_MIN para bajar el
+    // hollín; después sí se pide revisar. En el tope del sensor (techo) no hay gracia: con >= 199 % la manual no entra.
+    var graciaManual = manual && testigo === 1 && !techoReciente && (ahoraMs - tipo.ultima) / MS_MIN < REGEN_ATENCION_MIN;
     var estado;
     if (edad > REGEN_SIN_LECTURAS_MIN) {
       estado = { codigo: 'SIN_LECTURAS', nivel: 0, etiqueta: 'Sin lecturas',
         texto: 'El testigo quedó en activo pero no llegan lecturas nuevas hace ' + fmtMinutos(edad) + ': motor apagado o testigo pegado.' };
+    } else if (graciaManual) {
+      estado = { codigo: 'EN_CURSO', nivel: 1, tono: 'regen', etiqueta: 'Manual en curso',
+        texto: 'Se oprimió la manual el ' + fmtFecha(tipo.ultima) + ' y está regenerando' + (hollinAhora !== null ? ' (hollín ' + Math.round(hollinAhora) + ' %)' : '') +
+          '. Si a las ' + fmtFecha(tipo.ultima + REGEN_ATENCION_MIN * MS_MIN).slice(-5) + ' el hollín no bajó, revisar el vehículo.' };
     } else if (hollinAhora !== null && hollinAhora >= REGEN_HOLLIN_VALIDAR) {
       estado = { codigo: 'VALIDAR', nivel: 4, tono: 2, etiqueta: 'Validar el sistema',
         texto: techoReciente
@@ -1454,8 +1492,24 @@ geotab.addin.seguimientoRegeneracion = function () {
       hollinActual: actual ? { valor: actual[1], t: actual[0] } : null, motorApagado: apagado, rebote: rebote,
       // Pico solo si el hollín subió sobre el inicio y ya bajó al menos REGEN_BAJA_DESDE_PICO_PP desde ahí (y no volvió a subir).
       hollinPico: !rebote && pico !== null && actual && pico > (antes === null ? actual[1] : Math.max(antes, actual[1])) && pico - actual[1] >= REGEN_BAJA_DESDE_PICO_PP ? pico : null,
-      ultima: regen[regen.length - 1][0], edad: edad, estado: estado, tipo: tipo, consejo: consejo, llamar: llamar, testigo: testigo
+      ultima: regen[regen.length - 1][0], edad: edad, estado: estado, tipo: tipo, consejo: consejo, llamar: llamar, testigo: testigo, testigoDesde: testigoDesde
     };
+  }
+
+  // v1.57 (caso 1148-NWW623, 15/12): interruptor oprimido a las 22:09, testigo en 1 un minuto y en 2 ("necesaria") desde las 22:10;
+  // la lámpara decía "Manual en curso" 2 h con el hollín subiendo de 166 a 196 %. Con el testigo en 2 la manual NO está corriendo.
+  // v1.59: 30 min, no 10. Simulación 17/12 con 154 intentos reales (testigo en 2, 90 d): la regeneración tarda una mediana de
+  // 22 min en arrancar (75 % antes de 30 min). Con 10 min, 80 de 119 "no arrancó" eran falsos; con 30 min, 25 de 50.
+  var MANUAL_GRACIA_MIN = 30;
+  function manualNoArranco(r, ahora) {
+    var ab = r.abierto, g = r.regen;
+    return !!(ab && r.estado.codigo === 'EN_CURSO' && ab.interruptorDesde !== null && (ahora - ab.interruptorDesde) / MS_MIN >= MANUAL_GRACIA_MIN &&
+      g && g.testigo === 2 && g.estado.codigo !== 'SIN_LECTURAS');
+  }
+  function estadoNoArranco(r) {
+    return { codigo: 'NO_ARRANCO', nivel: 3, tono: 2, etiqueta: 'Manual no arrancó',
+      texto: 'Se oprimió la manual el ' + fmtFecha(r.abierto.interruptorDesde) + ', pero el motor no la está haciendo. ' +
+        'Confirmar con el conductor que el carro sigue quieto, frenado y sin acelerar; si no arranca, taller.' };
   }
 
   // --- Clasificación para el tablero ------------------------------------------------
@@ -1920,7 +1974,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     if (G && G.llamar) return { grupo: 'LLAMAR', estado: G.estado, texto: G.consejo };
     if (L && (L.codigo === 'AVISAR' || L.codigo === 'ESCALADO')) return { grupo: 'LLAMAR', estado: L, texto: L.texto };
     if (G && (G.estado.codigo === 'VALIDAR' || G.estado.codigo === 'ATENCION' || G.estado.codigo === 'PROLONGADA')) return { grupo: 'REVISAR', estado: G.estado, texto: G.consejo };
-    if (L && L.codigo === 'TALLER') return { grupo: 'REVISAR', estado: L, texto: L.texto };
+    if (L && (L.codigo === 'TALLER' || L.codigo === 'NO_ARRANCO')) return { grupo: 'REVISAR', estado: L, texto: L.texto };
     // v1.56: umbral 1 h sobre 100 % = pedir la regeneración estacionada hoy. No si ya está regenerando (testigo 1, con lecturas).
     if (umbralPendiente(r) && !(G && G.testigo === 1 && G.estado.codigo !== 'SIN_LECTURAS')) {
       return { grupo: 'LLAMAR', estado: ESTADO_UMBRAL, texto: textoUmbralRegen(r.umbralRegen) + '. Pedir hoy una regeneración estacionada al terminar el turno.' };
@@ -2556,10 +2610,26 @@ geotab.addin.seguimientoRegeneracion = function () {
     var estado = ab ? r.estado : (rg ? rg.estado : (soloUmbral ? ESTADO_UMBRAL : null));
     var notas = [];
     if (r.umbralRegen && r.umbralRegen.desde !== null) notas.push(textoUmbralRegen(r.umbralRegen) + '.');
-    if (ab && ab.interruptorDesde !== null) notas.push('Interruptor manual activo desde ' + fmtFechaSeg(ab.interruptorDesde) + ' (hace ' + fmtDuracion(ab.horasDesdeInterruptor) + ').');
-    if (ab && rg) notas.push('El testigo de regeneración está activo desde ' + (rg.desdeAntes ? 'antes del ' : '') + fmtFechaSeg(rg.inicio) + ' (' + rg.tipo.etiqueta.toLowerCase() + ').');
+    if (ab && ab.interruptorDesde !== null) notas.push('Interruptor manual oprimido ' + fmtFechaSeg(ab.interruptorDesde) + ' (hace ' + fmtDuracion(ab.horasDesdeInterruptor) + ').');
+    // v1.57: con el testigo en 2 no se dice "activo": el motor la pide pero no regenera.
+    if (ab && rg) notas.push(rg.testigo === 2
+      ? 'El testigo de regeneración está en "necesaria" (pedida, sin hacer) desde ' + fmtFechaSeg(rg.testigoDesde) + '.'
+      // v1.65 (caso 1153, 18/12): testigo 1 → 2 → 1. Decía "activo desde 02:56" y el Resumen 24 h "regenerando desde 03:21":
+      // se dicen las dos horas.
+      : rg.testigoDesde > rg.inicio
+        ? 'El testigo se encendió ' + (rg.desdeAntes ? 'antes del ' : 'el ') + fmtFechaSeg(rg.inicio) + ' y está regenerando desde ' + fmtFechaSeg(rg.testigoDesde) + ' (' + rg.tipo.etiqueta.toLowerCase() + ').'
+        : 'El testigo de regeneración está activo desde ' + (rg.desdeAntes ? 'antes del ' : '') + fmtFechaSeg(rg.inicio) + ' (' + rg.tipo.etiqueta.toLowerCase() + ').');
     if (!ab) notas.push(textoLamparaCerrada(r) + '.');
     if (rg && rg.motorApagado !== null) notas.push('Motor apagado desde ' + fmtFechaSeg(rg.motorApagado) + ': la regeneración quedó cortada.');
+    // v1.58: con "Manual no arrancó" la nota va en lenguaje simple (el usuario: "muy enredador"): qué se hizo, qué pasó y el hollín.
+    if (ab && r.estado.codigo === 'NO_ARRANCO') {
+      var hAntes = null;
+      puntos.forEach(function (p) { if (p[0] <= ab.interruptorDesde) hAntes = p[1]; });
+      var hAhora = puntos.length ? puntos[puntos.length - 1][1] : null;
+      var verbo = hAntes === null || hAhora === null ? '' : Math.round(hAhora) > Math.round(hAntes) ? 'subió' : Math.round(hAhora) < Math.round(hAntes) ? 'bajó' : 'sigue';
+      notas = ['Se oprimió la regeneración manual el ' + fmtFecha(ab.interruptorDesde) + ' (hace ' + fmtDuracion(ab.horasDesdeInterruptor) + '), pero el motor no la está haciendo: solo la pide.' +
+        (verbo === 'sigue' ? ' El hollín sigue en ' + fmtPct(hAhora) + '.' : verbo ? ' Desde entonces el hollín ' + verbo + ' de ' + fmtPct(hAntes) + ' a ' + fmtPct(hAhora) + '.' : '')];
+    }
 
     var m = {
       r: r, ahora: ahora,
@@ -2567,7 +2637,9 @@ geotab.addin.seguimientoRegeneracion = function () {
       placa: partes.length > 1 ? partes.slice(1).join('-') : '',
       chipTexto: estado ? estado.etiqueta.toUpperCase() : (r.proximo ? 'PRÓXIMO' : 'NORMAL'),
       chipNivel: estado ? (estado.tono !== undefined ? estado.tono : estado.nivel) : (r.proximo ? 'prox' : 0),
-      titulo: ab ? 'LÁMPARA DPF ENCENDIDA — ' + r.estado.etiqueta.toUpperCase()
+      // v1.65: el episodio sigue abierto hasta que termine la regeneración, pero la lámpara se apaga al oprimir la manual;
+      // "ENCENDIDA" contradecía el "Lámpara DPF apagada" del Resumen 24 h.
+      titulo: ab ? 'LÁMPARA DPF ' + (r.lamparaUltima && r.lamparaUltima[1] === 0 ? '(APAGADA ' + fmtFecha(r.lamparaUltima[0]).slice(-5) + ')' : 'ENCENDIDA') + ' — ' + r.estado.etiqueta.toUpperCase()
         : (rg ? 'REGENERACIÓN ACTIVA — ' + rg.estado.etiqueta.toUpperCase()
           : soloUmbral ? 'REGENERACIÓN PENDIENTE — UMBRAL ' + Math.round(r.umbralRegen.valor) + ' %'
           : !r.hollinActual ? 'SIN HOLLÍN RECIENTE'
@@ -2915,6 +2987,8 @@ geotab.addin.seguimientoRegeneracion = function () {
       var ult = regen[regen.length - 1][0];
       crudas.push({ desde: ini, hasta: (ahoraMs - ult) / MS_MIN > REGEN_SIN_LECTURAS_MIN ? ult : ahoraMs, abierta: true });
     }
+    // v1.68: el parpadeo de ~50 s al encender no es regeneración; antes salía como "Abortada (menos de 2 min)".
+    crudas = crudas.filter(function (s) { return s.abierta || !esParpadeoEncendido(s.desde, s.hasta, ignicion); });
     // v1.56 (caso 1148, 10-12): el testigo no manda lectura al apagar; la sesión iba hasta la siguiente lectura al día
     // siguiente ("8 h 6 min" que fueron 3 min). Se corta en el primer apagado de motor dentro de la sesión.
     crudas.forEach(function (s) {
@@ -3576,6 +3650,10 @@ geotab.addin.seguimientoRegeneracion = function () {
     });
     pintarSolo();
     botones.appendChild(botonSolo);
+    var botonResumen = botonExpediente('Resumen ' + RES24_H + ' h', 'reloj', 'gris');   // v1.60
+    botonResumen.title = 'Regeneraciones, códigos de falla y estado de las últimas ' + RES24_H + ' h en una imagen.';
+    botonResumen.addEventListener('click', function () { abrirResumen24h(r); });
+    botones.appendChild(botonResumen);
     botones.appendChild(botonCopiar);
     botones.appendChild(botonDescargar);
     botones.appendChild(botonCerrar);
@@ -3766,8 +3844,12 @@ geotab.addin.seguimientoRegeneracion = function () {
         (fallas || []).forEach(function (f) {
           var d = f.diagnostic && f.diagnostic.id, m = (f.failureMode && f.failureMode.id) || '';
           if (!d) return;
-          var t = new Date(f.dateTime).getTime(), g = grupos[d + '|' + m] || (grupos[d + '|' + m] = { diag: d, modo: m, n: 0, primera: t, ultima: t });
-          g.n++;
+          var t = new Date(f.dateTime).getTime(), g = grupos[d + '|' + m] || (grupos[d + '|' + m] = { diag: d, modo: m, n: 0, primera: t, ultima: t, tEstado: -Infinity });
+          // v1.64 (caso 1158, 18/12): Geotab manda un registro al activarse y otro "None" al apagarse; contar los dos daba
+          // "16×" para 8 activaciones. Se cuentan solo las activaciones y se guarda el último estado recibido.
+          var apagado = f.faultState === 'None' || f.faultState === 'Inactive';
+          if (!apagado) g.n++;
+          if (t >= g.tEstado) { g.tEstado = t; g.apagado = apagado; }
           g.primera = Math.min(g.primera, t);
           g.ultima = Math.max(g.ultima, t);
           diags[d] = true;
@@ -3781,9 +3863,11 @@ geotab.addin.seguimientoRegeneracion = function () {
         ]).then(function (resp) {
           var info = {};
           resp[0].concat(resp[1]).forEach(function (r) { if (r && r[0]) info[r[0].id] = r[0]; });
-          return Object.keys(grupos).map(function (k) {
+          // Un código que en el período solo se apagó (se había activado antes) no cuenta como visto en el período.
+          return Object.keys(grupos).filter(function (k) { return grupos[k].n > 0; }).map(function (k) {
             var g = grupos[k], d = info[g.diag] || {}, m = info[g.modo] || {};
-            return { nombre: d.name || g.diag, spn: d.code, fmi: m.code, n: g.n, primera: g.primera, ultima: g.ultima, escape: PATRON_ESCAPE.test(d.name || '') };
+            return { nombre: d.name || g.diag, spn: d.code, fmi: m.code, n: g.n, primera: g.primera, ultima: g.ultima, escape: PATRON_ESCAPE.test(d.name || ''), apagado: g.apagado,
+              tipo: d.diagnosticType };   // v1.60: el Resumen 24 h deja solo 'SuspectParameter' (SPN/FMI del motor)
           }).sort(function (a, b) { return b.ultima - a.ultima; });
         });
       });
@@ -4197,6 +4281,442 @@ geotab.addin.seguimientoRegeneracion = function () {
     document.body.appendChild(marco);
   }
 
+  // --- Resumen 24 h (v1.60, pedido del usuario 18/12) -----------------------------------------------------------------------
+  // Imagen de UN vehículo con lo de las últimas 24 h: regeneraciones (completas / no calentaron / abortadas), códigos de falla
+  // del motor y el estado actual. Para mandarla cuando la pidan, con un clic desde la Ficha o desde el expediente.
+  // "Completa" = el filtro sumó RES24_MIN_COMPLETA min o más sobre HIST_T_EFECTIVA °C (cada lectura de temperatura vale hasta
+  // la siguiente: se registra al cambiar). No es el "✓ Efectiva" del historial, que además exige que baje el hollín: con el
+  // filtro ya limpio (0 → 0 %) una regeneración que calentó bien sale "No efectiva" (caso 1158, 14/12). Por eso aquí se
+  // llaman "Completas" y no "Efectivas", para que no contradigan la lista de la Ficha.
+  var RES24_H = 24, RES24_MIN_COMPLETA = 10, RES24_MAX_CODIGOS = 6, RES24_W = 1100;
+  // Subidas y bajadas del hollín (v1.61): movimientos de RES24_TRAMO_PP puntos o más (mismo corte que REGEN_CAIDA_MIN_PP);
+  // los vaivenes menores quedan dentro del tramo. Un salto de RES24_SALTO_PP o más en menos de 2 min se marca como salto de lectura.
+  var RES24_TRAMO_PP = 10, RES24_SALTO_PP = 30, RES24_MAX_TRAMOS = 16;
+  var RES24_COLOR = { completa: D.verde, fria: '#F5A524', abortada: D.rojo, sintemp: D.muted, curso: D.azul };
+  var RES24_NOMBRE = {
+    completa: 'Completas (≥' + RES24_MIN_COMPLETA + ' min sobre ' + HIST_T_EFECTIVA + ' °C)', fria: 'No calentaron lo suficiente',
+    abortada: 'Abortadas (menos de ' + HIST_ABORTADA_MIN + ' min)', sintemp: 'Sin dato de temperatura', curso: 'En curso'
+  };
+
+  function minutosSobre(temp, desde, hasta, nivel) {
+    var ms = 0;
+    temp.forEach(function (p, i) {
+      var fin = Math.min(i + 1 < temp.length ? temp[i + 1][0] : hasta, hasta), ini = Math.max(p[0], desde);
+      if (p[1] >= nivel && fin > ini) ms += fin - ini;
+    });
+    return ms / MS_MIN;
+  }
+
+  function datosResumen24h(id, ahora) {
+    var desde = ahora - RES24_H * MS_HORA, antes = desde - 6 * MS_HORA;   // 6 h antes: testigo ya encendido y hollín previo
+    return Promise.all([
+      senalDeVehiculo(ID_DIAG_REGEN_ACTIVA, id, antes, ahora),
+      senalDeVehiculo(ID_DIAG_HOLLIN, id, antes, ahora),
+      senalDeVehiculo(ID_DIAG_TEMP_DPF, id, antes, ahora).catch(function () { return []; }),
+      senalDeVehiculo(ID_DIAG_INTERRUPTOR, id, antes, ahora),
+      senalDeVehiculo(ID_DIAG_IGNICION, id, antes, ahora).catch(function () { return []; }),
+      codigosDeFalla(id, desde, ahora)
+    ]).then(function (s) {
+      var temp = s[2], ign = s[4];
+      // El testigo puede quedar en 1 en el mismo segundo en que se apaga el motor; el corte por ignición de sesionesHistorial
+      // no lo ve y sale una "regeneración" de horas con el motor apagado (1158, 25/11: 18 h a 22 °C). Esas no se cuentan.
+      function motorApagadoAlEmpezar(x) {
+        var v = null;
+        ign.forEach(function (m) { if (m[0] <= x.desde + MS_MIN) v = m[1]; });
+        return v === 0 && x.minutos > 120;
+      }
+      var ses = sesionesHistorial(s[0], s[1], temp, s[3], ahora, ign).filter(function (x) { return x.desde >= desde && !motorApagadoAlEmpezar(x); });
+      ses.forEach(function (x) {
+        x.min450 = temp.length ? minutosSobre(temp, x.desde, x.hasta, HIST_T_EFECTIVA) : null;   // sin lecturas no se inventa
+        x.clase = x.resultado === 'EN_CURSO' ? 'curso' : x.resultado === 'ABORTADA' ? 'abortada'
+          : x.min450 === null ? 'sintemp' : x.min450 >= RES24_MIN_COMPLETA ? 'completa' : 'fria';
+      });
+      var codigos = s[5].filter(function (c) { return c.tipo === 'SuspectParameter'; })
+        .sort(function (a, b) { return (b.escape - a.escape) || (b.n - a.n); });
+      var pts = lecturasParaGrafica(s[1]).filter(function (p) { return p[0] >= desde && p[0] <= ahora; });
+      var tes = s[0].length ? s[0][s[0].length - 1].slice() : null;   // [desde, valor]: desde cuándo tiene el valor actual
+      for (var q = s[0].length - 2; tes && q >= 0 && s[0][q][1] === tes[1]; q--) tes[0] = s[0][q][0];
+      if (tes) tes[2] = q < 0;   // mismo valor en todo lo cargado: no se sabe desde cuándo
+      return { desde: desde, ahora: ahora, sesiones: ses, codigos: codigos, testigo: tes,
+        hollin: pts, tramos: tramosHollin(pts, RES24_TRAMO_PP) };
+    });
+  }
+
+  function xml(t) { return String(t).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  // Ancho aproximado (no hay medidor de texto en SVG): las mayúsculas ocupan más que las minúsculas.
+  function anchoTexto(t, px, negrita) {
+    var u = String(t).split('').reduce(function (a, ch) { return a + (ch !== ch.toLowerCase() ? 0.68 : 0.52); }, 0);
+    return u * px * (negrita ? 1.06 : 1);
+  }
+  function recortar(t, n) { t = String(t); return t.length > n ? t.slice(0, n - 1) + '…' : t; }
+
+  function chipsResumen24h(r, d) {
+    var VERDE = ['#34D399', 'rgba(16,185,129,0.14)'], AMBAR = ['#FBBF24', 'rgba(245,158,11,0.14)'], ROJO = [D.rojoTxt, 'rgba(255,77,79,0.14)'],
+      AZUL = [D.azul, 'rgba(78,168,255,0.14)'], GRIS = [D.muted, 'rgba(148,163,184,0.12)'];
+    function chip(t, tono) { return { t: t, color: tono[0], fondo: tono[1] }; }
+    // v1.65 (caso 1153, 18/12): el chip decía 150 % (lectura del último refresco del tablero) y la sección de hollín 119 %
+    // (lectura de las 03:28, traída al abrir el resumen). Se usa la más reciente de las dos, con su hora.
+    var ult = d.hollin.length ? d.hollin[d.hollin.length - 1] : null, h = r.hollinActual;
+    if (ult && (!h || ult[0] > h.t)) h = { valor: ult[1], t: ult[0] };
+    var u = r.umbralHollin, t = d.testigo, hv = h ? Math.round(h.valor) : null, hora = h ? ' (' + fmtFecha(h.t).slice(-5) + ')' : '';
+    // Lámpara: valor actual y desde cuándo lo tiene (serie del tablero).
+    var lam = ((datosCache && datosCache.senales[r.id]) || {}).lampara || [], l = lam.length ? lam[lam.length - 1].slice() : (r.lamparaUltima ? r.lamparaUltima.slice() : null);
+    for (var q = lam.length - 2; l && q >= 0 && lam[q][1] === l[1]; q--) l[0] = lam[q][0];
+    // v1.66 (caso 1155, 18/12): sin cambios en toda la serie, la primera lectura cargada no es "desde cuándo" (decía
+    // "apagada desde 05-dic 05:51" y llevaba apagada desde antes del 19-10).
+    var lTxt = !l ? '' : !lam.length ? ' (lectura ' + fmtFecha(l[0]) + ')' : q < 0 ? ' en los últimos ' + DIAS_HISTORIA_LAMPARA + ' días' : ' desde ' + fmtFecha(l[0]);
+    var tTxt = !t ? '' : t[2] ? ' en las últimas ' + RES24_H + ' h' : ' desde ' + fmtFecha(t[0]);
+    return [
+      !h ? chip('Hollín sin lectura reciente', GRIS)
+        : hv >= HOLLIN_LAMPARA_APROX ? chip('Hollín ' + hv + ' %' + hora + ' · nivel de lámpara', ROJO)
+        : hv >= u ? chip('Hollín ' + hv + ' %' + hora + ' · sobre el umbral de ' + u + ' %', AMBAR)
+        : chip('Hollín ' + hv + ' %' + hora + ' · bajo el umbral de ' + u + ' %', VERDE),
+      !l ? chip('Lámpara DPF sin lectura', GRIS) : l[1] >= 1 ? chip('Lámpara DPF encendida' + lTxt, ROJO) : chip('Lámpara DPF apagada' + lTxt, VERDE),
+      !t ? chip('Testigo de regeneración sin lectura', GRIS)
+        : chip((t[1] === 1 ? 'Testigo: regenerando' : t[1] === 2 ? 'Testigo: pide regenerar' : 'Testigo: sin regeneración pedida') + tTxt,
+          t[1] === 1 ? AZUL : t[1] === 2 ? AMBAR : VERDE)
+    ];
+  }
+
+  function fmtHM(ms) { var p = partesBogota(ms); return pad2(p.h) + ':' + pad2(p.mi); }
+  function fmtLapso(ms) { return ms < 2 * MS_MIN ? Math.max(1, Math.round(ms / 1000)) + ' s' : fmtMinutos(ms / MS_MIN); }   // < 2 min en segundos: es el corte del salto
+
+  // Qué pasó en cada movimiento, solo hechos medidos: [regeneración en ese rato o no, salto brusco dentro del tramo si lo hubo].
+  function comentarioTramo(tr, d, pts) {
+    var dv = tr.v1 - tr.v0, hueco = 0, salto = null;
+    var ses = d.sesiones.filter(function (x) { return x.desde <= tr.t1 && x.hasta >= tr.t0; });
+    pts.forEach(function (p, i) {
+      if (!i || p[0] <= tr.t0 || p[0] > tr.t1) return;
+      var q = pts[i - 1], paso = p[1] - q[1];
+      hueco = Math.max(hueco, p[0] - q[0]);
+      // El salto más grande entre dos lecturas seguidas, en el mismo sentido del tramo y en menos de 2 min
+      if (paso * dv > 0 && Math.abs(paso) >= RES24_SALTO_PP && p[0] - q[0] < 2 * MS_MIN && (!salto || Math.abs(paso) > Math.abs(salto.paso))) salto = { paso: paso, t: p[0], lapso: p[0] - q[0] };
+    });
+    var NOMBRE = { completa: 'completa', fria: 'no calentó lo suficiente', abortada: 'abortada', sintemp: 'sin dato de temperatura', curso: 'en curso' };
+    var l1 = ses.length ? 'durante la regeneración de ' + fmtHM(ses[0].desde) + ' (' + NOMBRE[ses[0].clase] + ')' + (ses.length > 1 ? ' y ' + (ses.length - 1) + ' más' : '')
+      : 'sin testigo de regeneración en ese rato';
+    if (hueco > 3 * MS_HORA) l1 += ' · ' + fmtLapso(hueco) + ' sin lecturas en medio';
+    var l2 = salto ? (salto.paso > 0 ? 'salto de +' : 'caída de −') + Math.round(Math.abs(salto.paso)) + ' pts en ' + fmtLapso(salto.lapso) + ' a las ' + fmtHM(salto.t) : '';
+    return [l1, l2];
+  }
+
+  function seccionHollin24h(out, txt, caja, linea, r, d, X0, AN, y) {
+    var pts = d.hollin, tramos = d.tramos;
+    var alto = 72 + (pts.length ? 330 : 60);
+    var lista = tramos.length > RES24_MAX_TRAMOS
+      ? tramos.slice().sort(function (a, b) { return Math.abs(b.v1 - b.v0) - Math.abs(a.v1 - a.v0); }).slice(0, RES24_MAX_TRAMOS).sort(function (a, b) { return a.t0 - b.t0; })
+      : tramos;
+    var porCol = Math.ceil(lista.length / 2), FILA = 66;
+    if (pts.length) alto += 48 + Math.max(1, porCol) * FILA + (lista.length < tramos.length ? 26 : 0);
+    caja(X0, y, AN, alto, D.panelAlt, D.border, 12);
+    txt(X0 + 24, y + 40, 'Hollín: subidas y bajadas', 20, '#FFFFFF', ' font-weight="700"');
+    linea(X0, X0 + AN, y + 62);
+    if (!pts.length) {
+      txt(X0 + 24, y + 104, 'Sin lecturas de hollín en las ' + RES24_H + ' h.', 16, D.muted);
+      return y + alto + 20;
+    }
+
+    // Resumen en una línea
+    var sube = tramos.filter(function (t) { return t.v1 > t.v0; }), baja = tramos.filter(function (t) { return t.v1 < t.v0; });
+    var suma = function (a) { return Math.round(a.reduce(function (s, t) { return s + Math.abs(t.v1 - t.v0); }, 0)); };
+    var mx = pts.reduce(function (a, p) { return p[1] > a[1] ? p : a; }), mn = pts.reduce(function (a, p) { return p[1] < a[1] ? p : a; });
+    var ult = pts[pts.length - 1];
+    txt(X0 + 24, y + 92, 'Empezó en ' + Math.round(pts[0][1]) + ' % · máximo ' + Math.round(mx[1]) + ' % (' + fmtFecha(mx[0]) + ') · mínimo ' + Math.round(mn[1]) +
+      ' % (' + fmtFecha(mn[0]) + ') · última lectura ' + Math.round(ult[1]) + ' % (' + fmtFecha(ult[0]) + ')', 15, D.text);
+    var veces = function (a, verbo, signo) { return a.length ? verbo + ' ' + a.length + (a.length === 1 ? ' vez' : ' veces') + ' (' + signo + suma(a) + ' pts en total)' : 'no ' + verbo.toLowerCase(); };
+    var frase = veces(sube, 'Subió', '+') + ' · ' + veces(baja, 'Bajó', '−').replace(/^B/, 'b');
+    txt(X0 + 24, y + 116, frase.charAt(0).toUpperCase() + frase.slice(1), 15, D.textSoft);
+
+    // Gráfica: hollín con franjas de cada regeneración (color = su resultado) y raya del umbral de la marca
+    var gx = X0 + 64, gw = AN - 64 - 24, gy = y + 150, gh = 230, carril = y + 132;
+    var hi = Math.max(100, Math.ceil(mx[1] / 50) * 50);
+    var X = function (t) { return gx + (t - d.desde) / (d.ahora - d.desde) * gw; };
+    var Y = function (v) { return gy + gh - Math.min(Math.max(v, 0), hi) / hi * gh; };
+    for (var v = 0; v <= hi; v += hi <= 100 ? 25 : 50) {
+      out.push('<line x1="' + gx + '" x2="' + (gx + gw) + '" y1="' + Math.round(Y(v)) + '" y2="' + Math.round(Y(v)) + '" stroke="' + D.border + '" stroke-opacity="0.7"/>');
+      txt(gx - 8, Y(v) + 4, v + ' %', 12, D.muted, ' text-anchor="end"');
+    }
+    out.push('<rect x="' + gx + '" y="' + carril + '" width="' + gw + '" height="10" rx="3" fill="' + D.border + '" fill-opacity="0.5"/>');
+    txt(gx - 8, carril + 9, 'regen.', 11, D.muted, ' text-anchor="end"');
+    d.sesiones.forEach(function (x) {
+      var x1 = X(Math.max(x.desde, d.desde)), x2 = Math.max(x1 + 4, X(Math.min(x.hasta, d.ahora)));
+      out.push('<rect x="' + Math.round(x1) + '" y="' + gy + '" width="' + Math.round(x2 - x1) + '" height="' + gh + '" fill="' + RES24_COLOR[x.clase] + '" fill-opacity="0.12"/>');
+      out.push('<rect x="' + Math.round(x1) + '" y="' + carril + '" width="' + Math.round(x2 - x1) + '" height="10" rx="2" fill="' + RES24_COLOR[x.clase] + '"/>');
+    });
+    if (typeof r.umbralHollin === 'number') {
+      out.push('<line x1="' + gx + '" x2="' + (gx + gw) + '" y1="' + Math.round(Y(r.umbralHollin)) + '" y2="' + Math.round(Y(r.umbralHollin)) + '" stroke="#FBBF24" stroke-width="1.5" stroke-dasharray="6 4"/>');
+      txt(gx + gw - 4, Y(r.umbralHollin) - 6, 'umbral ' + Math.round(r.umbralHollin) + ' %', 12, '#FBBF24', ' text-anchor="end" stroke="' + D.panelAlt + '" stroke-width="3" paint-order="stroke"');
+    }
+    // Línea cortada donde no hay lecturas por más de 3 h: no se une lo que no se midió
+    var dPath = pts.map(function (p, i) { return (!i || p[0] - pts[i - 1][0] > 3 * MS_HORA ? 'M' : 'L') + Math.round(X(p[0]) * 10) / 10 + ' ' + Math.round(Y(p[1]) * 10) / 10; }).join('');
+    out.push('<path d="' + dPath + '" fill="none" stroke="' + D.azul + '" stroke-width="2" stroke-linejoin="round"/>');
+    // Horas cada 3 h
+    var t3 = Math.ceil(d.desde / (3 * MS_HORA)) * 3 * MS_HORA;
+    for (var t = t3; t <= d.ahora; t += 3 * MS_HORA) txt(X(t), gy + gh + 20, fmtHM(t), 12, D.muted, ' text-anchor="middle"');
+    // Etiquetas en los extremos de cada movimiento: primero los movimientos grandes; se salta la que choca con otra
+    var piv = [];
+    tramos.forEach(function (tr, i) {
+      if (!i) piv.push({ t: tr.t0, v: tr.v0, peso: 0, arriba: tr.v1 < tr.v0 });
+      var sig = tramos[i + 1], peso = Math.abs(tr.v1 - tr.v0) + (sig ? Math.abs(sig.v1 - sig.v0) : 0);
+      piv.push({ t: tr.t1, v: tr.v1, peso: peso, arriba: tr.v1 > tr.v0 });
+    });
+    var puestas = [];
+    piv.slice().sort(function (a, b) { return b.peso - a.peso; }).forEach(function (p) {
+      var px = X(p.t), py = p.arriba ? Y(p.v) - 8 : Y(p.v) + 18;
+      if (py < gy + 12) py = Y(p.v) + 18;
+      if (py > gy + gh - 2) py = Y(p.v) - 8;
+      if (puestas.some(function (q) { return Math.abs(q[0] - px) < 40 && Math.abs(q[1] - py) < 16; })) return;
+      puestas.push([px, py]);
+      out.push('<circle cx="' + Math.round(px) + '" cy="' + Math.round(Y(p.v)) + '" r="3.5" fill="' + D.azul + '" stroke="' + D.panelAlt + '" stroke-width="2"/>');
+      txt(Math.min(Math.max(px, gx + 16), gx + gw - 16), py, Math.round(p.v) + ' %', 12, '#FFFFFF', ' font-weight="700" text-anchor="middle" stroke="' + D.panelAlt + '" stroke-width="3" paint-order="stroke"');
+    });
+
+    // Lista de movimientos (dos columnas, en orden de hora)
+    var yl = gy + gh + 44, cw = (AN - 48 - 24) / 2;
+    linea(X0 + 24, X0 + AN - 24, yl - 14);
+    if (!lista.length) txt(X0 + 24, yl + 22, 'El hollín no se movió ' + RES24_TRAMO_PP + ' puntos o más en las ' + RES24_H + ' h.', 15, D.muted);
+    lista.forEach(function (tr, i) {
+      var col = i < porCol ? 0 : 1, fila = col ? i - porCol : i;
+      var x = X0 + 24 + col * (cw + 24), yy = yl + fila * FILA, dv = Math.round(tr.v1 - tr.v0), arriba = dv > 0;
+      txt(x, yy + 18, (arriba ? '▲ Subió ' : '▼ Bajó ') + Math.abs(dv) + ' pts', 15, arriba ? D.rojoTxt : '#34D399', ' font-weight="700"');
+      txt(x + 150, yy + 18, Math.round(tr.v0) + ' → ' + Math.round(tr.v1) + ' %', 15, '#FFFFFF', ' font-weight="700"');
+      txt(x + cw, yy + 18, fmtFecha(tr.t0) + ' → ' + fmtHM(tr.t1) + ' (' + fmtLapso(tr.t1 - tr.t0) + ')', 13, D.textSoft, ' text-anchor="end"');
+      var com = comentarioTramo(tr, d, pts);
+      txt(x, yy + 38, recortar(com[0], 72), 13, D.muted);
+      if (com[1]) txt(x, yy + 56, com[1], 13, '#FBBF24');
+    });
+    if (lista.length < tramos.length) txt(X0 + 24, yl + porCol * FILA + 12, 'Se muestran los ' + lista.length + ' movimientos más grandes de ' + tramos.length + '.', 13, D.muted);
+    return y + alto + 4;
+  }
+
+  // Devuelve { svg, W, H }. Los textos de Geotab (nombre, marca, diagnósticos) pasan por xml().
+  function svgResumen24h(r, d) {
+    var W = RES24_W, X0 = 40, AN = W - 80, out = [], y;
+    var partes = String(r.nombre).split('-'), codigo = partes[0], placa = partes.slice(1).join('-');
+    function txt(x, yy, t, px, color, extra) {
+      out.push('<text x="' + Math.round(x) + '" y="' + Math.round(yy) + '" font-size="' + px + '" fill="' + color + '"' + (extra || '') + '>' + xml(t) + '</text>');
+    }
+    function caja(x, yy, w, h, fondo, borde, rx, grosor) {
+      out.push('<rect x="' + Math.round(x) + '" y="' + Math.round(yy) + '" width="' + Math.round(w) + '" height="' + Math.round(h) + '" rx="' + (rx || 10) + '" fill="' + fondo + '"' +
+        (borde ? ' stroke="' + borde + '" stroke-width="' + (grosor || 1.5) + '"' : '') + '/>');
+    }
+    function linea(x1, x2, yy) { out.push('<line x1="' + Math.round(x1) + '" x2="' + Math.round(x2) + '" y1="' + Math.round(yy) + '" y2="' + Math.round(yy) + '" stroke="' + D.border + '"/>'); }
+    function pildora(x, yy, t, color, fondo, px) {
+      var w = anchoTexto(t, px, true) + 28;
+      caja(x, yy, w, px + 22, fondo, color, 8, 1);
+      txt(x + 14, yy + px + 6, t, px, color, ' font-weight="700"');
+      return w;
+    }
+
+    // Encabezado y banda del móvil (como el expediente)
+    txt(X0, 62, 'EXPEDIENTE DEL MÓVIL', 34, '#FFFFFF', ' font-weight="800"');
+    txt(X0, 96, 'Resumen DPF · últimas ' + RES24_H + ' h · ' + fmtFechaCompleta(d.desde) + ' al ' + fmtFechaCompleta(d.ahora) + ' · ' + r.ciudad, 16, D.muted);
+    linea(0, W, 120);
+    caja(X0, 144, AN, 96, D.panelSoft, '#3B82F6', 12, 2);
+    txt(X0 + 28, 210, 'MÓVIL ' + codigo + (placa ? ' · ' + placa : ''), 44, '#FFFFFF', ' font-weight="800"');
+    var me = modeloExpediente(r), ch = CHIP_OSCURO[me.chipNivel] || CHIP_OSCURO[0];
+    var wMarca = anchoTexto(r.marca, 17, true) + 28, xMarca = X0 + AN - 24 - wMarca;
+    pildora(xMarca, 173, r.marca, '#E2E8F0', D.border, 17);
+    var tEstado = '● ' + me.chipTexto;
+    pildora(xMarca - 14 - (anchoTexto(tEstado, 17, true) + 28), 173, tEstado, ch.texto, ch.fondo, 17);
+
+    // Estado actual
+    var cx = X0;
+    y = 264;
+    chipsResumen24h(r, d).forEach(function (c) {
+      var w = anchoTexto(c.t, 16, true) + 28;
+      if (cx + w > X0 + AN) { cx = X0; y += 52; }
+      pildora(cx, y, c.t, c.color, c.fondo, 16);
+      cx += w + 14;
+    });
+    y += 38 + 24;
+
+    // Recuadros
+    var n = { completa: 0, fria: 0, abortada: 0, sintemp: 0, curso: 0 };
+    d.sesiones.forEach(function (s) { n[s.clase]++; });
+    var total = d.sesiones.length, noComp = n.fria + n.abortada;
+    // v1.64 (pedido del usuario 18/12): solo los códigos activos a la hora (último registro de Geotab no es "apagado"), sin cantidades.
+    var activos = d.codigos.filter(function (c) { return !c.apagado; }), hora = fmtFecha(d.ahora).slice(-5);
+    var kpis = [
+      { t: 'REGENERACIONES', v: total, c: '#FFFFFF', sub: ['en ' + RES24_H + ' h' + (n.curso ? ' · ' + n.curso + ' en curso' : ''), n.sintemp ? n.sintemp + ' sin temperatura' : ''] },
+      { t: 'COMPLETAS', v: n.completa, c: D.verde, sub: [total ? Math.round(n.completa / total * 100) + ' % del total' : 'sin regeneraciones'] },
+      { t: 'NO COMPLETAS', v: noComp, c: noComp ? D.rojo : '#FFFFFF', sub: [n.fria + ' no calentaron', n.abortada + ' abortadas'] },
+      { t: 'CÓDIGOS ACTIVOS', v: activos.length, c: activos.length ? D.rojoTxt : '#FFFFFF', sub: ['a la hora (' + hora + ')'] }
+    ];
+    var kw = (AN - 60) / 4, kh = 150;
+    kpis.forEach(function (k, i) {
+      var x = X0 + i * (kw + 20);
+      caja(x, y, kw, kh, D.panelAlt, D.border, 12);
+      txt(x + 22, y + 36, k.t, 14, D.muted, ' font-weight="700" letter-spacing="0.6"');
+      txt(x + 22, y + 92, String(k.v), 48, k.c, ' font-weight="800"');
+      k.sub.filter(Boolean).forEach(function (s, j) { txt(x + 22, y + 120 + j * 20, s, 15, D.muted); });
+    });
+    y += kh + 20;
+
+    // Paneles: regeneraciones (izquierda) y códigos (derecha)
+    var pw = (AN - 20) / 2, xL = X0, xR = X0 + pw + 20;
+    var clases = ['completa', 'fria', 'abortada', 'sintemp', 'curso'].filter(function (k, i) { return i < 3 || n[k]; });
+    var filas = activos.slice(0, RES24_MAX_CODIGOS), resto = activos.length - filas.length;
+    var hP = Math.max(62 + 28 + 36 + 24 + clases.length * 38 + 60, 62 + 16 + Math.max(1, filas.length) * 66 + (resto > 0 ? 34 : 0) + 16);
+    caja(xL, y, pw, hP, D.panelAlt, D.border, 12);
+    caja(xR, y, pw, hP, D.panelAlt, D.border, 12);
+    txt(xL + 24, y + 40, 'Regeneraciones', 20, '#FFFFFF', ' font-weight="700"');
+    txt(xR + 24, y + 40, 'Códigos activos a la hora (' + hora + ')', 20, '#FFFFFF', ' font-weight="700"');
+    linea(xL, xL + pw, y + 62);
+    linea(xR, xR + pw, y + 62);
+
+    var yb = y + 90, bw = pw - 48, bx = xL + 24;
+    if (total) {
+      out.push('<clipPath id="res24barra"><rect x="' + Math.round(bx) + '" y="' + yb + '" width="' + Math.round(bw) + '" height="36" rx="8"/></clipPath><g clip-path="url(#res24barra)">');
+      clases.forEach(function (k) {
+        if (!n[k]) return;
+        var w = bw * n[k] / total;
+        out.push('<rect x="' + Math.round(bx) + '" y="' + yb + '" width="' + Math.round(w) + '" height="36" fill="' + RES24_COLOR[k] + '" stroke="' + D.panelAlt + '" stroke-width="2"/>');
+        if (w >= 26) txt(bx + w / 2, yb + 24, String(n[k]), 17, '#0F172A', ' font-weight="800" text-anchor="middle"');
+        bx += w;
+      });
+      out.push('</g>');
+    } else {
+      caja(bx, yb, bw, 36, D.panelSoft, null, 8);
+      txt(bx + bw / 2, yb + 24, 'Sin regeneraciones en las ' + RES24_H + ' h', 15, D.muted, ' text-anchor="middle"');
+    }
+    var yl = yb + 36 + 24;
+    clases.forEach(function (k, i) {
+      var yy = yl + i * 38;
+      caja(xL + 24, yy, 16, 16, RES24_COLOR[k], null, 3);
+      txt(xL + 52, yy + 14, RES24_NOMBRE[k], 16, D.text);
+      txt(xL + pw - 24, yy + 15, String(n[k]), 20, '#FFFFFF', ' font-weight="800" text-anchor="end"');
+    });
+    var yf = yl + clases.length * 38 + 4, ultima = d.sesiones.filter(function (s) { return s.clase === 'completa'; }).pop();
+    linea(xL + 24, xL + pw - 24, yf);
+    txt(xL + 24, yf + 32, ultima ? 'Última completa: ' + fmtFecha(ultima.desde) + ' · ' + Math.floor(ultima.min450) + ' min sobre ' + HIST_T_EFECTIVA + ' °C'
+      : 'Ninguna completa en las ' + RES24_H + ' h', 15, ultima ? D.textSoft : D.muted);
+
+    var yc = y + 78;
+    if (!filas.length) txt(xR + 24, yc + 36, 'Ningún código del motor activo a la hora', 16, D.muted);
+    filas.forEach(function (c, i) {
+      // **Unknown Diagnostic = código del fabricante que Geotab no describe: "Sin clasificar", no se inventa qué es
+      var sinClase = /^\*\*Unknown/i.test(c.nombre), etiqueta = c.escape ? 'Escape' : sinClase ? 'Sin clasificar' : 'Motor';
+      var yy = yc + i * 66, tw = anchoTexto(etiqueta, 13, true) + 16;
+      caja(xR + 24, yy + 10, tw, 24, c.escape ? 'rgba(255,77,79,0.16)' : sinClase ? 'rgba(148,163,184,0.14)' : 'rgba(245,158,11,0.16)', null, 5);
+      txt(xR + 32, yy + 27, etiqueta, 13, c.escape ? D.rojoTxt : sinClase ? D.muted : '#FBBF24', ' font-weight="700"');
+      // FMI 0 es un código válido (el más severo): se compara con null, no con "falsy"
+      txt(xR + 34 + tw, yy + 29, 'SPN ' + (c.spn != null ? c.spn : '—') + ' · FMI ' + (c.fmi != null ? c.fmi : '—'), 17, '#FFFFFF', ' font-weight="700"');
+      var corto = String(c.nombre).replace(/^Postratamiento 1 /i, '');
+      var desc = (sinClase ? 'Código del fabricante sin descripción' : recortar(corto.charAt(0).toUpperCase() + corto.slice(1), 40)) + ' · ';
+      // v1.64: estado del último registro de Geotab: apagado (None) o activo; activo dentro de las 24 h = confirmado.
+      txt(xR + 24, yy + 54, desc + 'último reporte ' + fmtFecha(c.ultima), 13, D.muted);
+      if (i < filas.length - 1) linea(xR + 24, xR + pw - 24, yy + 66);
+    });
+    if (resto > 0) txt(xR + 24, yc + filas.length * 66 + 24, 'y ' + resto + ' más (ver la Ficha)', 14, D.muted);
+    y += hP + 20;
+    y = seccionHollin24h(out, txt, caja, linea, r, d, X0, AN, y);
+
+    txt(X0, y + 34, 'Completa = ' + RES24_MIN_COMPLETA + ' min o más con el filtro sobre ' + HIST_T_EFECTIVA + ' °C. Abortada = menos de ' + HIST_ABORTADA_MIN +
+      ' min. Códigos activos: del motor (SPN/FMI), con último registro «activo» en las 24 h.', 13, D.faint);
+    txt(X0, y + 54, 'Hollín: subidas y bajadas de ' + RES24_TRAMO_PP + ' puntos o más; las lecturas sueltas fuera de rango no se cuentan. Seguimiento de Regeneraciones DPF · datos al ' +
+      fmtFechaCompleta(d.ahora) + '.', 13, D.faint);
+    var H = y + 80;
+    return {
+      W: W, H: H,
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" font-family="Segoe UI, Arial, Helvetica, sans-serif">' +
+        '<rect width="' + W + '" height="' + H + '" fill="' + D.bg + '"/>' + out.join('') + '</svg>'
+    };
+  }
+
+  function pngResumen24h(m) {
+    var grande = m.svg.replace('width="' + m.W + '" height="' + m.H + '"', 'width="' + m.W * ESCALA_IMG + '" height="' + m.H * ESCALA_IMG + '"');
+    return svgAImagen(grande).then(function (img) {
+      var lienzo = document.createElement('canvas');
+      lienzo.width = m.W * ESCALA_IMG;
+      lienzo.height = m.H * ESCALA_IMG;
+      lienzo.getContext('2d').drawImage(img, 0, 0, lienzo.width, lienzo.height);
+      return new Promise(function (ok, fallo) {
+        lienzo.toBlob(function (b) { if (b) ok(b); else fallo(new Error('No se pudo crear la imagen.')); }, 'image/png');
+      });
+    });
+  }
+
+  // Ventana con la imagen y los botones Copiar / Descargar. Usa el mismo cierre que el expediente (Esc, clic afuera).
+  function abrirResumen24h(r) {
+    cerrarExpediente();
+    var ahora = Date.now(), p = partesBogota(ahora), blob = null;
+    var nombre = 'Resumen24h_DPF_' + slug(r.nombre) + '_' + p.a + pad2(p.m + 1) + pad2(p.d) + '_' + pad2(p.h) + pad2(p.mi) + '.png';
+    var superposicion = crear('div', {
+      position: 'fixed', top: ALTO_BARRA_MYGEOTAB + 'px', left: '0', right: '0', bottom: '0', zIndex: '10000', overflowY: 'auto',
+      background: 'rgba(8,10,16,0.74)', padding: '0 16px 24px 16px', boxSizing: 'border-box', fontFamily: T.font
+    });
+    superposicion.setAttribute('role', 'dialog');
+    superposicion.setAttribute('aria-modal', 'true');
+    superposicion.setAttribute('aria-label', 'Resumen de las últimas 24 h del móvil ' + r.nombre);
+    superposicion.addEventListener('mousedown', function (e) { if (e.target === superposicion) cerrarExpediente(); });
+    var tarjeta = crear('div', {
+      width: '100%', maxWidth: '1140px', margin: '16px auto 0 auto', color: D.text,
+      background: D.panel, border: '1px solid ' + D.border, borderRadius: '8px', boxShadow: '0 25px 50px rgba(0,0,0,0.5)'
+    });
+    var cab = crear('div', {
+      display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px',
+      position: 'sticky', top: '0', zIndex: '3', borderRadius: '8px 8px 0 0', background: D.panelAlt, borderBottom: '1px solid ' + D.border, padding: '14px 20px'
+    });
+    cab.appendChild(crear('h2', { margin: '0', fontSize: '1.1rem', fontWeight: '700', color: '#FFFFFF' }, 'Resumen ' + RES24_H + ' h · ' + r.nombre));
+    var derecha = crear('div', { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '6px' });
+    var botones = crear('div', { display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' });
+    var bCopiar = botonExpediente('Copiar imagen', 'copiar', 'verde'), bDescargar = botonExpediente('Descargar imagen', 'descargar', 'gris');
+    var bCerrar = botonExpediente('Cerrar', 'cerrar', 'borde');
+    var aviso = crear('div', { fontSize: '0.74rem', color: D.verde, maxWidth: '360px', textAlign: 'right', lineHeight: '1.35' });
+    function habilitar(si) {
+      bCopiar.disabled = bDescargar.disabled = !si;
+      bCopiar.style.opacity = bDescargar.style.opacity = si ? '1' : '0.6';
+    }
+    habilitar(false);
+    bDescargar.addEventListener('click', function () {
+      descargarArchivo(nombre, blob, 'image/png');
+      aviso.textContent = 'Imagen descargada: adjúntala en el grupo de WhatsApp.';
+    });
+    bCopiar.addEventListener('click', function () {
+      var puede = navigator.clipboard && navigator.clipboard.write && window.ClipboardItem;
+      (puede ? navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]) : Promise.reject(new Error('sin portapapeles'))).then(function () {
+        aviso.textContent = '✓ Imagen copiada: pégala en el grupo de WhatsApp (Ctrl+V).';
+      }, function () {
+        descargarArchivo(nombre, blob, 'image/png');
+        aviso.textContent = 'No se pudo copiar al portapapeles: se descargó la imagen, adjúntala en WhatsApp.';
+      });
+    });
+    bCerrar.addEventListener('click', cerrarExpediente);
+    botones.appendChild(bCopiar);
+    botones.appendChild(bDescargar);
+    botones.appendChild(bCerrar);
+    derecha.appendChild(botones);
+    derecha.appendChild(aviso);
+    cab.appendChild(derecha);
+    tarjeta.appendChild(cab);
+    var cuerpo = crear('div', { padding: '16px 20px 20px 20px' });
+    cuerpo.appendChild(mensajeVacio('Consultando las últimas ' + RES24_H + ' h de ' + r.nombre + ' en Geotab…'));
+    tarjeta.appendChild(cuerpo);
+    superposicion.appendChild(tarjeta);
+    document.body.appendChild(superposicion);
+    var alTeclado = function (e) { if (e.key === 'Escape') cerrarExpediente(); };
+    document.addEventListener('keydown', alTeclado);
+    expedienteAbierto = { superposicion: superposicion, foco: document.activeElement, desbordeBody: document.body.style.overflow, alTeclado: alTeclado };
+    document.body.style.overflow = 'hidden';
+    bCerrar.focus();
+
+    datosResumen24h(r.id, ahora).then(function (d) { return pngResumen24h(svgResumen24h(r, d)); }).then(function (b) {
+      if (!superposicion.parentNode) return;   // la cerraron mientras consultaba
+      blob = b;
+      cuerpo.innerHTML = '';
+      var img = crear('img', { width: '100%', display: 'block', borderRadius: '8px' });
+      img.src = URL.createObjectURL(b);
+      img.alt = 'Resumen de las últimas ' + RES24_H + ' h de ' + r.nombre;
+      cuerpo.appendChild(img);
+      habilitar(true);
+    }, function (err) {
+      if (!superposicion.parentNode) return;
+      cuerpo.innerHTML = '';
+      cuerpo.appendChild(crear('div', { padding: '14px', color: D.rojo, fontSize: '0.84rem' }, 'No se pudo armar el resumen: ' + describirError(err)));
+    });
+  }
+
   function ponerSoloAvisos(activo) {
     ficha.soloAvisos = activo;
     // Al volver a todos, la próxima carga es la base de "próximos": no se anuncian de golpe los que ya estaban.
@@ -4256,9 +4776,19 @@ geotab.addin.seguimientoRegeneracion = function () {
       });
       barra.appendChild(b);
     });
+    if (r) {
+      var res24 = crear('button', {
+        marginLeft: 'auto', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
+        border: '1px solid ' + D.verde, background: 'rgba(0,208,132,0.14)', color: D.verde
+      }, '🕘 Resumen ' + RES24_H + ' h');
+      res24.type = 'button';
+      res24.title = 'Imagen con las regeneraciones, los códigos de falla y el estado de las últimas ' + RES24_H + ' h, lista para copiar o descargar.';
+      res24.addEventListener('click', function () { abrirResumen24h(r); });
+      barra.appendChild(res24);
+    }
     if (r && ficha.estado === 'listo' && ficha.datos) {
       var pdf = crear('button', {
-        marginLeft: 'auto', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
+        padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
         border: '1px solid ' + D.azul, background: 'rgba(78,168,255,0.14)', color: D.azul
       }, '📄 Descargar PDF');
       pdf.type = 'button';
@@ -4268,7 +4798,7 @@ geotab.addin.seguimientoRegeneracion = function () {
     }
     if (r) {
       var solo = crear('button', {
-        marginLeft: ficha.estado === 'listo' && ficha.datos ? '0' : 'auto', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
+        padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontFamily: T.font, fontSize: '0.8rem', fontWeight: '700',
         border: '1px solid ' + (ficha.soloAvisos ? D.naranja : D.border), background: ficha.soloAvisos ? 'rgba(251,146,60,0.18)' : 'transparent',
         color: ficha.soloAvisos ? D.naranja : D.textSoft
       }, ficha.soloAvisos ? '🔈 Avisos solo de este vehículo: encendido' : '🔈 Avisos solo de este vehículo');

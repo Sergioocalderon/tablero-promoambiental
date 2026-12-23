@@ -1401,21 +1401,41 @@ def revisar_regeneracion_pendiente(api, claves_ya_notificadas):
 ALERTA_REGEN_SEGUIDAS = True
 MIN_REGENERACIONES_DIA = 3
 GAP_FUSION_REGEN_MIN = 15
+# Parpadeo al encender (2026-12-23): el testigo marca 1 unos 50 s, 7-13 s después de dar encendido, y pasa a 2 o a 0.
+# Es el chequeo del arranque, no una regeneración: 1639 de 4659 tramos (35 %) en 23 vehículos, 17-08 a 20-12. Con él,
+# del 1 al 19-12 el aviso de ">= 3 al día" salía en 92 días-vehículo; sin él, en 63. Misma regla que
+# esParpadeoEncendido del add-in Seguimiento DPF v1.68: si se cambia aquí, cambiarla allá.
+ID_IGNICION = 'DiagnosticIgnitionId'
+PARPADEO_TRAS_ENCENDIDO_S = 30
+PARPADEO_MAX_S = 90
 
 
-def sesiones_regeneracion(puntos):
-    """[(dateTime, valor)] ordenados -> [inicio de cada sesión], fusionando cortes < GAP_FUSION_REGEN_MIN."""
-    sesiones, ini, ultimo_fin = [], None, None
+def es_parpadeo_encendido(desde, hasta, encendidos):
+    """Tramo cerrado de testigo 1 de <= PARPADEO_MAX_S que empieza <= PARPADEO_TRAS_ENCENDIDO_S tras un encendido."""
+    if (hasta - desde).total_seconds() > PARPADEO_MAX_S:
+        return False
+    return any(0 <= (desde - e).total_seconds() <= PARPADEO_TRAS_ENCENDIDO_S for e in encendidos)
+
+
+def sesiones_regeneracion(puntos, ignicion=()):
+    """[(dateTime, valor)] ordenados -> [inicio de cada sesión], sin los parpadeos al encender (necesita la serie de
+    ignición) y fusionando cortes < GAP_FUSION_REGEN_MIN."""
+    encendidos = [t for (_, a), (t, b) in zip(ignicion, ignicion[1:]) if a < 1 and b == 1]
+    crudos, ini = [], None
     for t, v in puntos:
         if v == 1 and ini is None:
-            if ultimo_fin is not None and (t - ultimo_fin).total_seconds() < GAP_FUSION_REGEN_MIN * 60:
-                ini = sesiones.pop()   # retoma la sesión anterior
-            else:
-                ini = t
+            ini = t
         elif v != 1 and ini is not None:
-            sesiones.append(ini); ultimo_fin = t; ini = None
-    if ini is not None:
-        sesiones.append(ini)
+            crudos.append((ini, t)); ini = None
+    sesiones, ultimo_fin = [], None
+    for a, b in crudos:
+        if es_parpadeo_encendido(a, b, encendidos):
+            continue
+        if ultimo_fin is None or (a - ultimo_fin).total_seconds() >= GAP_FUSION_REGEN_MIN * 60:
+            sesiones.append(a)   # si no, retoma la sesión anterior
+        ultimo_fin = b
+    if ini is not None and (ultimo_fin is None or (ini - ultimo_fin).total_seconds() >= GAP_FUSION_REGEN_MIN * 60):
+        sesiones.append(ini)   # sigue abierta
     return sesiones
 
 
@@ -1432,11 +1452,14 @@ def revisar_regeneraciones_seguidas(api, claves_ya_notificadas):
     if not pendientes:
         return []
     # 1 h antes de medianoche: una sesión que venía de ayer no se cuenta como de hoy, pero se ve que ya estaba abierta
-    series = _traer_serie_statusdata(api, ID_REGEN_ACTIVA_DPF, pendientes,
-                                     (inicio_dia - timedelta(hours=1)).astimezone(timezone.utc), datetime.now(timezone.utc))
+    desde, hasta = (inicio_dia - timedelta(hours=1)).astimezone(timezone.utc), datetime.now(timezone.utc)
+    series = _traer_serie_statusdata(api, ID_REGEN_ACTIVA_DPF, pendientes, desde, hasta)
+    # La ignición empieza 1 h antes que el testigo: un parpadeo al inicio de la ventana necesita su encendido previo.
+    ignicion = _traer_serie_statusdata(api, ID_IGNICION, pendientes, desde - timedelta(hours=1), hasta)
     claves_nuevas = []
     for id_veh in pendientes:
-        de_hoy = [t for t in sesiones_regeneracion(series.get(id_veh, [])) if t.tz_convert(ZONA_BOGOTA) >= inicio_dia]
+        de_hoy = [t for t in sesiones_regeneracion(series.get(id_veh, []), ignicion.get(id_veh, []))
+                  if t.tz_convert(ZONA_BOGOTA) >= inicio_dia]
         if len(de_hoy) < MIN_REGENERACIONES_DIA:
             continue
         horas = ', '.join(t.tz_convert(ZONA_BOGOTA).strftime('%H:%M') for t in de_hoy)

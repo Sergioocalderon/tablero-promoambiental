@@ -163,13 +163,25 @@
     return { valor: validas[n - 1][1], t: validas[n - 1][0], desde: validas[i + 1][0] };
   }
 
-  // Lecturas para dibujar la gráfica: las limpias más las de techo que se repiten (>= 2 seguidas).
+  // Lecturas para dibujar la gráfica: como limpiarLecturasHollin, más las de techo que se repiten (>= 2 seguidas).
+  // v1.67 (caso 1156-NWX542, 23/12): una subida brusca solo es ruido si la lectura siguiente no la repite. El motor
+  // recalcula el hollín tras regenerar (11 -> 35 -> 85 -> 85 -> 78 % en 4 min) y la gráfica se quedaba en 35 % con la
+  // tarjeta en 85 %. Si es la última lectura se muestra: aún no hay con qué llamarla ruido y la tarjeta ya la usa.
+  // Solo afecta el dibujo; la detección de regeneraciones sigue con limpiarLecturasHollin (igual que el Python).
   function lecturasParaGrafica(lecturas) {
-    var extra = [];
-    for (var i = 1; i < lecturas.length; i++) {
-      if (lecturas[i][1] >= UMBRAL_TECHO_PCT && lecturas[i - 1][1] >= UMBRAL_TECHO_PCT) extra.push(lecturas[i]);
+    var salida = [], ant = null;
+    for (var i = 0; i < lecturas.length; i++) {
+      var t = lecturas[i][0], v = lecturas[i][1], sig = lecturas[i + 1];
+      if (v >= UMBRAL_TECHO_PCT) {
+        if (i > 0 && lecturas[i - 1][1] >= UMBRAL_TECHO_PCT) salida.push(lecturas[i]);
+        continue;
+      }
+      var salto = ant && v - ant[1] >= SALTO_RUIDO_PP && (t - ant[0]) / 1000 <= SALTO_RUIDO_SEG;
+      if (salto && sig && !(sig[1] < UMBRAL_TECHO_PCT && Math.abs(sig[1] - v) < SALTO_RUIDO_PP)) continue;
+      ant = lecturas[i];
+      salida.push(ant);
     }
-    return limpiarLecturasHollin(lecturas).concat(extra).sort(function (a, b) { return a[0] - b[0]; });
+    return salida;
   }
 
   function mediana(valores) {
