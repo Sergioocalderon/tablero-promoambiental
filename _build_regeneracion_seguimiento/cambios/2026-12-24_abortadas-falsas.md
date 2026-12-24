@@ -17,7 +17,7 @@ El informe de turno del 23-12 (día) mostró dos regeneraciones «Abortada (< 2 
 
 ## Medido (23 vehículos, 17-08 a 20-12; `investigacion_dpf/revision_claude/criterio_union_testigo2.py`)
 - Tramos de testigo 1 de ≤ 90 s: 1647 empiezan en los primeros 30 s tras encender, solo 2 entre 30 y 90 s.
-- Patrón 1 → 2 → 1 sin 0 ni apagado: 1071 casos; minutos en 2: mediana 30, p90 90. Hasta 60 min: 921 casos (188 de menos de 15 min ya se unían antes; 733 nuevos).
+- Patrón 1 → 2 → 1 sin 0 ni apagado: 1071 casos; minutos en 2: mediana 30, p90 90. Hasta 60 min: 834 casos con el tiempo exacto (921 si se redondea a minutos, como hacía mi script; corregido tras la revisión de Codex). 192 de menos de 15 min ya se unían antes.
 
 ## Qué NO cambia
 - El conteo «regeneraciones de hoy» y el aviso de ≥ 3 al día (siguen contando cada tramo; solo cambia el parpadeo).

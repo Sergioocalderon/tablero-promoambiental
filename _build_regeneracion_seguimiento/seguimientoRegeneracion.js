@@ -3007,13 +3007,17 @@ geotab.addin.seguimientoRegeneracion = function () {
     function pausaEnDos(prev, s) {
       if ((s.desde - prev.hasta) / MS_MIN > HIST_PAUSA_DOS_MIN) return false;
       var medio = regen.filter(function (m) { return m[0] >= prev.hasta && m[0] < s.desde; });
-      return medio.length > 0 && medio.every(function (m) { return m[1] === 2; }) &&
-        !(ignicion || []).some(function (m) { return m[1] < 1 && m[0] >= prev.hasta && m[0] <= s.desde; });
+      return medio.length > 0 && medio.every(function (m) { return m[1] === 2; });
+    }
+    // v1.71 (revisión de Codex, 24-12): un apagado de motor entre dos tramos impide CUALQUIER unión, también la de < 15 min
+    // (1148 17-11: 05:00:51 en 1, apaga 05:07:11, enciende 05:17:44, 1 otra vez 05:20:21 -> salía como una sola).
+    function apagoEntre(prev, s) {
+      return (ignicion || []).some(function (m) { return m[1] < 1 && m[0] >= prev.hasta && m[0] <= s.desde; });
     }
     var sesiones = [];
     crudas.forEach(function (s) {
       var prev = sesiones[sesiones.length - 1];
-      if (prev && ((s.desde - prev.hasta) / MS_MIN < HIST_FUSION_MIN || pausaEnDos(prev, s))) { prev.hasta = s.hasta; prev.abierta = s.abierta; }
+      if (prev && !apagoEntre(prev, s) && ((s.desde - prev.hasta) / MS_MIN < HIST_FUSION_MIN || pausaEnDos(prev, s))) { prev.hasta = s.hasta; prev.abierta = s.abierta; }
       else sesiones.push(s);
     });
 

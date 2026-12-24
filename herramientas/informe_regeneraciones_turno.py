@@ -25,6 +25,7 @@ Solo LEE datos de Geotab. Solo datos y observaciones, sin recomendaciones (va a 
 import argparse
 import html
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -102,7 +103,8 @@ def senales(api, vehiculos, ahora, desde_turno):
     diags = dict(ie.DIAGNOSTICOS)
     diags['temp'] = (ID_TEMP_DPF, (ahora - desde_turno).total_seconds() / 3600 + 1)
     fallas = gc._multi_call_con_reintentos(api, [('Get', {'typeName': 'FaultData', 'search': {
-        'diagnosticSearch': {'id': ID_FALLA_INHIBICION}, 'fromDate': ie._fm(desde_turno), 'toDate': ie._fm(ahora)}})],
+        'diagnosticSearch': {'id': ID_FALLA_INHIBICION}, 'fromDate': ie._fm(desde_turno.astimezone(timezone.utc)),
+        'toDate': ie._fm(ahora)}})],
         'inhibición')[0] or []
     for v in vehiculos:
         v.setdefault('filas', {})['inhib'] = sorted(
@@ -183,11 +185,21 @@ def _valor_en(serie, t):
     return previos[-1] if previos else None
 
 
-def _freno(regen, t):
-    """¿Había una regeneración en curso al inhibir? Última lectura del testigo distinta de 2 entre 30 min antes y 1 min
-    después (el testigo pasa a 2 en el mismo minuto de la falla: 1148 02-11 05:49 en 1, 06:00 en 2, falla 06:00:38)."""
-    previas = [v for ts, v in regen if t - timedelta(minutes=30) <= ts <= t + timedelta(minutes=1) and v != 2]
-    return bool(previas) and previas[-1] == 1
+MISMO_INSTANTE = timedelta(seconds=2)   # el testigo y el hollín llegan en el mismo milisegundo que la falla (±2 ms)
+TESTIGO_VIGENTE = timedelta(minutes=90)  # igual que el add-in: sin lecturas del testigo en 90 min = sin dato
+
+
+def estado_testigo(regen, t):
+    """Estado del testigo al inhibir: 'freno' / 'pedida' / 'sin_regeneracion' / None (sin dato).
+    Revisión de Codex 24-12: el testigo pasa a 2 en el mismo instante que la falla (1149 17-10: 2 ms antes; 1148 02-11:
+    1 ms después), así que «frenó» = la última lectura ANTES de ese instante era 1. Nada posterior a la falla cuenta."""
+    vigentes = [(ts, v) for ts, v in regen if t - TESTIGO_VIGENTE <= ts <= t + MISMO_INSTANTE]
+    if not vigentes:
+        return None
+    antes = [v for ts, v in vigentes if ts < t - MISMO_INSTANTE]
+    if antes and antes[-1] == 1:
+        return 'freno'
+    return 'pedida' if vigentes[-1][1] == 2 else 'sin_regeneracion'
 
 
 def inhibiciones(filas, desde, hasta):
@@ -198,15 +210,16 @@ def inhibiciones(filas, desde, hasta):
     episodios = []
     for t in inh:
         ult = episodios[-1] if episodios else None
+        estado = estado_testigo(regen, t)
         if ult and t - ult['hasta'] < timedelta(minutes=UNIR_INHIBICION_MIN):
             ult['veces'] += 1
             ult['hasta'] = t
-            ult['freno'] = ult['freno'] or _freno(regen, t)
+            ult['freno'] = ult['freno'] or estado == 'freno'
         else:
-            episodios.append({'desde': t, 'hasta': t, 'veces': 1, 'freno': _freno(regen, t),
-                              'pedida': _valor_en(regen, t + timedelta(minutes=1)) == 2})
+            episodios.append({'desde': t, 'hasta': t, 'veces': 1, 'freno': estado == 'freno', 'pedida': estado == 'pedida',
+                              'sin_dato': estado is None})
     for ep in episodios:
-        ep['hollinInicio'] = _valor_en(hol, ep['desde'])
+        ep['hollinInicio'] = _valor_en(hol, ep['desde'] + MISMO_INSTANTE)   # 1148 02-11: 34 % a +1 ms, no el 51 % de las 05:49
         despues = [v for ts, v in hol if ep['desde'] <= ts <= hasta]
         ep['hollinMax'] = max([x for x in [ep['hollinInicio']] + despues if x is not None], default=None)
         ep['lampara'] = _valor_en(lamp, ep['desde'])   # 1 / 0 / None (sin lectura: se muestra «—», no «Apagada»)
@@ -214,26 +227,34 @@ def inhibiciones(filas, desde, hasta):
 
 
 def _probar_inhibiciones():
-    def f(dia, h, m=0, s=0):
-        return datetime(2026, 11, dia, h, m, s, tzinfo=TZ)
+    def f(dia, h, m=0, s=0, ms=0, mes=11):
+        return datetime(2026, mes, dia, h, m, s, ms * 1000, tzinfo=TZ)
 
     def filas(**k):
         return {n: [{'dateTime': t.isoformat(), 'data': v} for t, v in serie] for n, serie in k.items()}
-    # 1148 02-11: regenerando (05:49 en 1), falla a las 06:00:38, el testigo pasa a 2 en ese minuto -> frenó
-    eps = inhibiciones(filas(inhib=[(f(2, 6, 0, 38), 1)], regen=[(f(2, 5, 37), 1), (f(2, 5, 49), 1), (f(2, 6, 0, 50), 2), (f(2, 6, 4), 0)],
-                             hollin=[(f(2, 5), 90), (f(2, 7), 120)], lampara=[(f(2, 5), 1)]), f(2, 4, 30), f(2, 16, 30))
-    assert len(eps) == 1 and eps[0]['freno'] and eps[0]['pedida'] and eps[0]['hollinInicio'] == 90 and eps[0]['hollinMax'] == 120
-    assert eps[0]['lampara']
-    # 1148 14-12: testigo en 2 desde antes -> no frenó nada; la regeneración estaba pedida
-    eps = inhibiciones(filas(inhib=[(f(14, 11, 53, 11), 1)], regen=[(f(14, 11, 23), 2), (f(14, 11, 51), 2)]), f(14, 4, 30), f(14, 16, 30))
-    assert len(eps) == 1 and not eps[0]['freno'] and eps[0]['pedida'], eps
-    # 1149 17-10: tres registros en 15 min = un episodio de 3 veces; uno fuera del turno no cuenta
-    eps = inhibiciones(filas(inhib=[(f(17, 3, 20, 32), 1), (f(17, 3, 29, 46), 1), (f(17, 3, 35, 57), 1), (f(17, 5), 1)],
-                             regen=[(f(17, 3, 5), 1), (f(17, 3, 20), 2)]), f(16, 16, 30), f(17, 4, 30))
+    # 1148 02-11 (datos reales al milisegundo): testigo 1 a las 05:49:29, falla 06:00:38.530, testigo 2 y hollín 34 a +1 ms
+    t = f(2, 6, 0, 38, 530)
+    eps = inhibiciones(filas(inhib=[(t, 1)], regen=[(f(2, 5, 49, 29, 797), 1), (f(2, 6, 0, 38, 531), 2), (f(2, 6, 4, 15), 0)],
+                             hollin=[(f(2, 5, 49, 29, 797), 51), (f(2, 6, 0, 38, 531), 34), (f(2, 7), 120)], lampara=[(f(2, 5), 1)]),
+                       f(2, 4, 30), f(2, 16, 30))
+    assert len(eps) == 1 and eps[0]['freno'] and not eps[0]['pedida'] and eps[0]['hollinInicio'] == 34, eps
+    assert eps[0]['hollinMax'] == 120 and eps[0]['lampara'] == 1
+    # 1148 14-12: testigo en 2 desde antes -> pedida, no frenó
+    eps = inhibiciones(filas(inhib=[(f(14, 11, 53, 11, 168, 12), 1)], regen=[(f(14, 11, 27, 26, 0, 12), 2), (f(14, 11, 51, 18, 0, 12), 2)]),
+                       f(14, 4, 30, mes=12), f(14, 16, 30, mes=12))
+    assert len(eps) == 1 and not eps[0]['freno'] and eps[0]['pedida'] and eps[0]['lampara'] is None, eps
+    # 1149 17-10: testigo 2 llega 2 ms ANTES de la falla; tres registros en 15 min = un episodio de 3; uno fuera del turno no cuenta
+    eps = inhibiciones(filas(inhib=[(f(17, 3, 20, 32, 682, 10), 1), (f(17, 3, 29, 46, 0, 10), 1), (f(17, 3, 35, 57, 0, 10), 1), (f(17, 5, mes=10), 1)],
+                             regen=[(f(17, 2, 55, 4, 770, 10), 1), (f(17, 3, 20, 32, 680, 10), 2)]), f(16, 16, 30, mes=10), f(17, 4, 30, mes=10))
     assert len(eps) == 1 and eps[0]['veces'] == 3 and eps[0]['freno'], eps
-    # una regeneración que terminó normal (1 -> 0) antes de inhibir no cuenta como frenada
-    eps = inhibiciones(filas(inhib=[(f(3, 10, 20), 1)], regen=[(f(3, 10), 1), (f(3, 10, 10), 0)]), f(3, 4, 30), f(3, 16, 30))
-    assert not eps[0]['freno'] and not eps[0]['pedida']
+    # casos límite de la revisión de Codex
+    r = lambda *x: [(f(3, *a), v) for a, v in x]   # noqa: E731
+    t = f(3, 10, 20)
+    assert estado_testigo(r(((10, 0), 1), ((10, 10), 0)), t) == 'sin_regeneracion'   # terminó normal antes de inhibir
+    assert estado_testigo(r(((10, 20, 30), 1)), t) is None                            # un 1 posterior no cuenta
+    assert estado_testigo(r(((9, 52), 1), ((9, 54), 2)), t) == 'pedida'               # 1 hace 28 min y 2 hace 26 min
+    assert estado_testigo(r(((10, 15), 1), ((10, 20, 1), 0)), t) == 'freno'           # un 0 posterior no borra el 1 previo
+    assert estado_testigo([], t) is None and estado_testigo(r(((8, 0), 1)), t) is None   # sin lecturas en 90 min = sin dato
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -262,11 +283,12 @@ def f_pct(v):
 
 
 def f_temp(v):
-    return '—' if v is None else f'{round(v)} °C'
+    # Hacia abajo, no redondeo: 449,75 °C se veía «450 °C» al lado de «sin llegar a 450 °C» (revisión de Codex 24-12).
+    return '—' if v is None else f'{math.floor(v)} °C'
 
 
 def f_dur(minutos):
-    m = round(minutos)
+    m = math.floor(minutos)   # 1,9 min se veía «2 min» al lado de «Abortada (< 2 min)»
     if m < 1:
         return '< 1 min'
     return f'{m} min' if m < 60 else f'{m // 60} h {m % 60:02d} min'
@@ -298,7 +320,9 @@ def resultado_corto(s, c):
         return 'En curso'
     if r == 'ABORTADA':
         return f'Abortada (< {c["abortadaMin"]} min)'
-    if r == 'BAJO_SIN_T' or s['hollinAntes'] is None or s['hollinMin'] is None:
+    if r == 'BAJO_SIN_T':
+        return 'Redujo, sin dato de temperatura'
+    if s['hollinAntes'] is None or s['hollinMin'] is None:
         return 'Sin confirmar'
     caida = s['hollinAntes'] - s['hollinMin']
     if caida >= c['caidaMin']:
@@ -385,12 +409,14 @@ def observaciones(regs, no_realizadas, inh, c, desde, hasta):
                 fallidas += 1
                 continue
             if s['resultado'] == 'EFECTIVA' and fallidas >= 2:
-                hol = [x for ts, x in _serie(v['filas'].get('hollin')) if desde <= ts <= datetime.fromtimestamp(s['desde'] / 1000, TZ)]
+                # desde la primera fallida (no desde el inicio del turno): el pico no puede ser anterior a los intentos
+                ini = datetime.fromtimestamp(ses[k - 1 - fallidas]['desde'] / 1000, TZ)
+                hol = [x for ts, x in _serie(v['filas'].get('hollin')) if ini <= ts <= datetime.fromtimestamp(s['desde'] / 1000, TZ)]
                 pico = max([x for x in hol + [s['hollinAntes']] if x is not None], default=None)
                 todas_sin = all(resultado_corto(x, c) == 'Sin reducción' for x in ses[k - 1 - fallidas:k - 1])
                 txt = f'Después de {numero(fallidas)} regeneraciones {"sin reducción" if todas_sin else "que no cumplieron los criterios"}'
                 txt += f', el hollín alcanzó el {f_pct(pico)}.' if pico is not None else '.'
-                txt += (f' La {ordinal(k)} regeneración duró {round(s["minutos"])} minutos'
+                txt += (f' La {ordinal(k)} regeneración duró {math.floor(s["minutos"])} minutos'
                         + (f' y alcanzó {f_temp(s["tempMax"])}.' if s['tempMax'] is not None else '.'))
                 obs.append((unidad(v), txt, ''))
             fallidas = 0
@@ -488,7 +514,7 @@ def armar_html(desde, hasta, turno, conteo, criterios, regs, no_realizadas, inh)
          else 'Sin datos suficientes para evaluar la reducción'),
     ]
     filas = ''.join(
-        f'<tr><td class="u">{e(unidad(v))}{" · " + str(k) if n > 1 else ""}</td><td>{round(s["minutos"])} min</td>'
+        f'<tr><td class="u">{e(unidad(v))}{" · " + str(k) if n > 1 else ""}</td><td>{f_dur(s["minutos"])}</td>'
         f'<td>{f_pct(s["hollinAntes"])}</td><td>{f_pct(s["hollinMin"])}</td><td>{f_temp(s["tempMax"])}</td>'
         f'<td class="{"ok" if s["resultado"] == "EFECTIVA" else ""}">{e(resultado_corto(s, c))}</td></tr>'
         for v, k, n, s in regs)
@@ -500,8 +526,8 @@ def armar_html(desde, hasta, turno, conteo, criterios, regs, no_realizadas, inh)
     if inh:
         filas_i = ''
         for v, ep in sorted(inh, key=lambda x: (unidad(x[0]), x[1]['desde'])):
-            al = ('<b class="mal">Frenó una regeneración</b>' if ep['freno'] else
-                  'Regeneración pedida' if ep['pedida'] else 'Sin regeneración en curso')
+            al = ('<b class="mal">Frenó una regeneración</b>' if ep['freno'] else 'Regeneración pedida' if ep['pedida'] else
+                  'Sin dato del testigo' if ep['sin_dato'] else 'Sin regeneración en curso')
             filas_i += (f'<tr><td class="u">{e(unidad(v))}</td><td class="nw">{ep["desde"].astimezone(TZ):%H:%M}</td><td>{ep["veces"]}</td>'
                         f'<td>{al}</td><td>{f_pct(ep["hollinInicio"])} → {f_pct(ep["hollinMax"])}</td>'
                         f'<td>{ {1: "Encendida", 0: "Apagada"}.get(ep["lampara"], "—") }</td></tr>')
@@ -606,7 +632,8 @@ def main():
     def html_de(res):
         _, nr, sd, conteo = clasificar(vehiculos, res)
         con_datos = [v for v in vehiculos if v['nombre'] not in sd]
-        inh = [(v, ep) for v in con_datos for ep in inhibiciones(v.get('filas', {}), desde, hasta)]
+        # todos los vehículos, no solo los que tienen hollín/lámpara/testigo: la falla del motor basta (revisión de Codex)
+        inh = [(v, ep) for v in vehiculos for ep in inhibiciones(v.get('filas', {}), desde, hasta)]
         resumen.update(ef=conteo['EFECTIVA'], total=conteo['total'], nr=len(nr), sd=len(sd),
                        inh=len(inh))
         return armar_html(desde, hasta, turno, conteo, res['criterios'], regeneraciones(con_datos), nr, inh)

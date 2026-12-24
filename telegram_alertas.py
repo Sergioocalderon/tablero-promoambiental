@@ -1478,10 +1478,14 @@ def revisar_regeneraciones_seguidas(api, claves_ya_notificadas):
 # falla del MOTOR SPN 3703 «regeneración activa del DPF inhibida debido al interruptor» (2777 en Cummins). Dura ~24 s en
 # Active y pasa a None, así que el aviso general de fallas activas casi nunca la ve. En 120 días: 5 registros (1148 ×2,
 # 1149 ×3) y en ninguno el botón 2991 marcó 1 -> el 2991 no sirve para esto. Solo vista en Cummins X12.
-# Append-only: un aviso por episodio (registros a < 15 min = el mismo), clave f"{id}|{inicio}", solo si el envío salió.
+# Append-only: un aviso por episodio (registros a < 15 min = el mismo). Se guarda la clave f"{id}|{hora}" de CADA registro
+# del episodio, y un registro a < 15 min de uno ya avisado es continuación (revisión de Codex 24-12: con la ventana de 2 h
+# un episodio partido entre corridas, 1149 17-10 03:20/03:29/03:35, daba hasta 3 avisos). Solo si el envío salió.
 ALERTA_INHIBICION_DPF = True
 ID_FALLA_INHIBICION_DPF = 'a4lxDUGB1mkGySs3Ho0f6dg'
 UNIR_INHIBICION_MIN = 15
+MISMO_INSTANTE_S = 2          # testigo y hollín llegan en el mismo milisegundo que la falla (1149: -2 ms; 1148: +1 ms)
+TESTIGO_VIGENTE_MIN = 90      # igual que el add-in: sin lecturas del testigo en 90 min = sin dato
 
 
 def episodios_inhibicion(tiempos):
@@ -1493,6 +1497,24 @@ def episodios_inhibicion(tiempos):
         else:
             episodios.append([t])
     return episodios
+
+
+def estado_testigo_inhibicion(regen, t):
+    """'freno' / 'pedida' / 'sin_regeneracion' / None. Misma regla que estado_testigo de informe_regeneraciones_turno.py:
+    «frenó» = la última lectura ANTES del instante de la falla era 1; nada posterior a la falla cuenta."""
+    mismo = timedelta(seconds=MISMO_INSTANTE_S)
+    vigentes = [(ts, v) for ts, v in regen if t - timedelta(minutes=TESTIGO_VIGENTE_MIN) <= ts <= t + mismo]
+    if not vigentes:
+        return None
+    antes = [v for ts, v in vigentes if ts < t - mismo]
+    if antes and antes[-1] == 1:
+        return 'freno'
+    return 'pedida' if vigentes[-1][1] == 2 else 'sin_regeneracion'
+
+
+def _ya_avisado(ep, avisados):
+    """¿El episodio es continuación de uno ya avisado? (algún aviso entre 15 min antes de su inicio y su último registro)"""
+    return any(ep[0] - timedelta(minutes=UNIR_INHIBICION_MIN) < a <= ep[-1] for a in avisados)
 
 
 def revisar_inhibicion_dpf(api, claves_ya_notificadas):
@@ -1512,24 +1534,26 @@ def revisar_inhibicion_dpf(api, claves_ya_notificadas):
         ciudad, _ = resolver_ciudad_tipologia(devices.get(id_veh, {}).get('groups'), mapa_grupos)
         if CIUDAD_FILTRO and ciudad != CIUDAD_FILTRO:
             continue
+        avisados = [pd.to_datetime(c.split('|', 1)[1]) for c in claves_ya_notificadas if c.startswith(f"{id_veh}|")]
         for ep in episodios_inhibicion([t for t, d in activas if d == id_veh]):
-            clave = f"{id_veh}|{ep[0].isoformat()}"
-            if clave in claves_ya_notificadas:
+            claves_ep = [f"{id_veh}|{t.isoformat()}" for t in ep]
+            if _ya_avisado(ep, avisados):
+                claves_nuevas += [c for c in claves_ep if c not in claves_ya_notificadas]   # continuación: no se repite
                 continue
             t = ep[0]
-            # Testigo: última lectura distinta de 2 entre 30 min antes y 1 min después (pasa a 2 en el mismo minuto).
-            regen = _traer_serie_statusdata(api, ID_REGEN_ACTIVA_DPF, [id_veh], t - timedelta(minutes=30), t + timedelta(minutes=1))[id_veh]
-            no_dos = [v for _, v in regen if v != 2]
-            # Hollín al inhibir: última lectura <= t. Geotab agrega un valor interpolado en los bordes de la consulta (1148
-            # 02-11: 29,7 a las 06:02); se descartan los puntos fuera de (t - 3 h + 1 min, t] para no mostrar uno inventado.
-            hollin = [(ts, v) for ts, v in _traer_serie_statusdata(api, ID_HOLLIN_DPF, [id_veh], t - timedelta(hours=3), t + timedelta(minutes=1))[id_veh]
-                      if t - timedelta(hours=3) + timedelta(minutes=1) < ts <= t]
-            if no_dos and no_dos[-1] == 1:
-                estado_regen = "Estaba regenerando: la regeneración se frenó."
-            elif regen and regen[-1][1] == 2:
-                estado_regen = "La regeneración estaba pedida (testigo en 2)."
-            else:
-                estado_regen = "No había una regeneración en curso."
+            mismo = timedelta(seconds=MISMO_INSTANTE_S)
+            # Geotab agrega valores interpolados en los bordes de la consulta (1148 02-11: hollín 29,7 a las 06:02): se pide
+            # con margen y se descartan los puntos de los bordes.
+            regen = [(ts, v) for ts, v in _traer_serie_statusdata(api, ID_REGEN_ACTIVA_DPF, [id_veh],
+                                                                 t - timedelta(minutes=TESTIGO_VIGENTE_MIN + 1), t + timedelta(minutes=1))[id_veh]
+                     if t - timedelta(minutes=TESTIGO_VIGENTE_MIN) <= ts <= t + mismo]
+            hollin = [(ts, v) for ts, v in _traer_serie_statusdata(api, ID_HOLLIN_DPF, [id_veh], t - timedelta(hours=3, minutes=1),
+                                                                  t + timedelta(minutes=1))[id_veh]
+                      if t - timedelta(hours=3) <= ts <= t + mismo]
+            estado_regen = {'freno': "Estaba regenerando: la regeneración se frenó.",
+                            'pedida': "La regeneración estaba pedida (testigo en 2).",
+                            'sin_regeneracion': "No había una regeneración en curso.",
+                            None: "Sin dato del testigo de regeneración en la última hora y media."}[estado_testigo_inhibicion(regen, t)]
             texto = (f"🚫 REGENERACIÓN INHIBIDA DESDE EL INTERRUPTOR — {devices.get(id_veh, {}).get('name', id_veh)}\n"
                      f"Hora: {t.tz_convert(ZONA_BOGOTA).strftime('%d/%m/%Y %H:%M')}"
                      + (f" ({len(ep)} registros seguidos)" if len(ep) > 1 else "") + "\n"
@@ -1538,8 +1562,8 @@ def revisar_inhibicion_dpf(api, claves_ya_notificadas):
                      + (f"Hollín: {hollin[-1][1]:.0f} %.\n" if hollin else "Hollín: sin lectura en las últimas 3 h.\n") +
                      f"Confirmar con el conductor si fue por error.")
             if enviar_telegram(texto):
-                print(f"Notificado (inhibición DPF): {clave}")
-                claves_nuevas.append(clave)
+                print(f"Notificado (inhibición DPF): {claves_ep[0]}")
+                claves_nuevas += claves_ep
     return claves_nuevas
 
 
