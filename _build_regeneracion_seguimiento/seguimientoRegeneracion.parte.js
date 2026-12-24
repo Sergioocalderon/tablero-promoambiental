@@ -147,6 +147,16 @@
       return i > 0 && m[1] === 1 && ignicion[i - 1][1] < 1 && desde >= m[0] && desde - m[0] <= PARPADEO_TRAS_ENCENDIDO_S * 1000;
     });
   }
+  // v1.72: las dos reglas de unión del historial (v1.70/v1.71), compartidas con regeneracionesHoy para que el conteo de hoy
+  // y el informe de turno no se contradigan. Misma regla en telegram_alertas.py (sesiones_regeneracion).
+  function apagoEntreTramos(a, b, ignicion) {
+    return (ignicion || []).some(function (m) { return m[1] < 1 && m[0] >= a && m[0] <= b; });
+  }
+  function pausaEnDosTramos(a, b, regen) {
+    if ((b - a) / MS_MIN > HIST_PAUSA_DOS_MIN) return false;
+    var medio = regen.filter(function (m) { return m[0] >= a && m[0] < b; });
+    return medio.length > 0 && medio.every(function (m) { return m[1] === 2; });
+  }
   function regeneracionesHoy(regen, ahoraMs, ignicion) {
     var d = new Date(ahoraMs - 5 * MS_HORA);
     d.setUTCHours(0, 0, 0, 0);
@@ -160,7 +170,7 @@
     crudos.forEach(function (c) {
       if (!c[2] && esParpadeoEncendido(c[0], c[1], ignicion)) return;
       var ult = tramos[tramos.length - 1];
-      if (ult && c[0] - ult[1] <= REGEN_UNIR_MIN * MS_MIN) ult[1] = Math.max(ult[1], c[1]);
+      if (ult && !apagoEntreTramos(ult[1], c[0], ignicion) && (c[0] - ult[1] <= REGEN_UNIR_MIN * MS_MIN || pausaEnDosTramos(ult[1], c[0], regen))) ult[1] = Math.max(ult[1], c[1]);
       else tramos.push([c[0], c[1]]);
     });
     return tramos.filter(function (t) { return t[1] >= dia; }).length;
@@ -1954,16 +1964,10 @@
     // v1.70 (caso 1154, 23-12): el testigo pasa 1 -> 2 -> 1 a mitad de una regeneración (05:14 1, 05:15 2, 05:45 1, 07:09 0,
     // DPF a 487 °C y hollín 61 -> 0) y salía partida en "Abortada 1 min" + "Efectiva". Se une si estuvo en 2 hasta
     // HIST_PAUSA_DOS_MIN, sin un 0 ni apagar el motor. Medido (23 vehículos, ago-dic): 1071 casos 1->2->1, mediana 30 min en 2.
-    function pausaEnDos(prev, s) {
-      if ((s.desde - prev.hasta) / MS_MIN > HIST_PAUSA_DOS_MIN) return false;
-      var medio = regen.filter(function (m) { return m[0] >= prev.hasta && m[0] < s.desde; });
-      return medio.length > 0 && medio.every(function (m) { return m[1] === 2; });
-    }
+    function pausaEnDos(prev, s) { return pausaEnDosTramos(prev.hasta, s.desde, regen); }
     // v1.71 (revisión de Codex, 24-12): un apagado de motor entre dos tramos impide CUALQUIER unión, también la de < 15 min
     // (1148 17-11: 05:00:51 en 1, apaga 05:07:11, enciende 05:17:44, 1 otra vez 05:20:21 -> salía como una sola).
-    function apagoEntre(prev, s) {
-      return (ignicion || []).some(function (m) { return m[1] < 1 && m[0] >= prev.hasta && m[0] <= s.desde; });
-    }
+    function apagoEntre(prev, s) { return apagoEntreTramos(prev.hasta, s.desde, ignicion); }
     var sesiones = [];
     crudas.forEach(function (s) {
       var prev = sesiones[sesiones.length - 1];

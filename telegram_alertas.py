@@ -1418,10 +1418,26 @@ def es_parpadeo_encendido(desde, hasta, encendidos):
     return any(0 <= (desde - e).total_seconds() <= PARPADEO_TRAS_ENCENDIDO_S for e in encendidos)
 
 
+PAUSA_EN_DOS_MIN = 60   # 2026-12-24: igual que HIST_PAUSA_DOS_MIN del add-in Seguimiento DPF (v1.70-1.72)
+
+
+def _se_unen(fin_ant, ini, puntos, apagados):
+    """Misma regla que el add-in (v1.72): nunca si el motor se apagó entre los dos tramos; si no, se unen los cortes
+    < GAP_FUSION_REGEN_MIN o una pausa de hasta PAUSA_EN_DOS_MIN con el testigo solo en 2 (1154 23-12: 1 -> 2 30 min -> 1)."""
+    if any(fin_ant <= t <= ini for t in apagados):
+        return False
+    gap = (ini - fin_ant).total_seconds()
+    if gap < GAP_FUSION_REGEN_MIN * 60:
+        return True
+    medio = [v for t, v in puntos if fin_ant <= t < ini]
+    return gap <= PAUSA_EN_DOS_MIN * 60 and bool(medio) and all(v == 2 for v in medio)
+
+
 def sesiones_regeneracion(puntos, ignicion=()):
     """[(dateTime, valor)] ordenados -> [inicio de cada sesión], sin los parpadeos al encender (necesita la serie de
-    ignición) y fusionando cortes < GAP_FUSION_REGEN_MIN."""
+    ignición) y uniendo los tramos que _se_unen."""
     encendidos = [t for (_, a), (t, b) in zip(ignicion, ignicion[1:]) if a < 1 and b == 1]
+    apagados = [t for t, v in ignicion if v < 1]
     crudos, ini = [], None
     for t, v in puntos:
         if v == 1 and ini is None:
@@ -1432,10 +1448,10 @@ def sesiones_regeneracion(puntos, ignicion=()):
     for a, b in crudos:
         if es_parpadeo_encendido(a, b, encendidos):
             continue
-        if ultimo_fin is None or (a - ultimo_fin).total_seconds() >= GAP_FUSION_REGEN_MIN * 60:
+        if ultimo_fin is None or not _se_unen(ultimo_fin, a, puntos, apagados):
             sesiones.append(a)   # si no, retoma la sesión anterior
         ultimo_fin = b
-    if ini is not None and (ultimo_fin is None or (ini - ultimo_fin).total_seconds() >= GAP_FUSION_REGEN_MIN * 60):
+    if ini is not None and (ultimo_fin is None or not _se_unen(ultimo_fin, ini, puntos, apagados)):
         sesiones.append(ini)   # sigue abierta
     return sesiones
 
