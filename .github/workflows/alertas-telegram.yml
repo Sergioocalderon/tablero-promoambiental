@@ -313,8 +313,8 @@ jobs:
             gh cache delete "$id" || echo "  -> ya no existia: $id"
           done
 
-      # --- Informe de turno: regeneraciones DPF abortadas y no realizadas, Bogota (2026-12-11) ---
-      # PDF a las 04:30 (turno de noche) y a las 16:00 (turno de dia, cambiado el 2026-12-23) para reenviar a Mantenimiento y
+      # --- Informe de turno: regeneraciones DPF e inhibiciones, Bogota (2026-12-11; diseño nuevo 2026-12-23) ---
+      # PDF a las 04:30 (turno de noche) y a las 16:30 (turno de dia, desde el 2026-12-23) para reenviar a Mantenimiento y
       # Operaciones. El script sale enseguida salvo una vez por turno; el estado viaja en el cache regen-turno-.
       - name: Restaurar estado del informe de turno
         if: always()
