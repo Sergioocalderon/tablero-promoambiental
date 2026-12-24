@@ -124,6 +124,7 @@
     if (manualNoArranco(r, ahora)) r.estado = estadoNoArranco(r);
     r.regenHoy = r.tieneRegen ? regeneracionesHoy(sen.regen, ahora, sen.ignicion) : null;
     r.lamparaUltima = sen.lampara.length ? sen.lampara[sen.lampara.length - 1] : null;
+    r.ignicionUltima = sen.ignicion && sen.ignicion.length ? sen.ignicion[sen.ignicion.length - 1] : null;   // [t, valor]
     r.boton = resultadoBoton(sen.interruptor, sen.hollin, ahora);
     r.ancestros = v.ancestros;   // filtro "Grupos" de MyGeotab
     return r;
@@ -137,7 +138,9 @@
   // una regeneración. Medido en 23 vehículos (17-08 a 20-12): 1639 de 4659 tramos del testigo en 1 (35 %) duran 45-56 s
   // y empiezan 7-13 s después de encender; casi no hay tramos entre 56 y 300 s. Se descarta el tramo cerrado de <= 90 s
   // que empieza <= 30 s después de un encendido. Misma regla en telegram_alertas.py (es_parpadeo_encendido).
-  var PARPADEO_TRAS_ENCENDIDO_S = 30, PARPADEO_MAX_S = 90;
+  // v1.70 (2026-12-24): 30 -> 90 s tras encender (1156 23-12: empezó a los 49 s y duró 12 s). En los mismos datos solo 2
+  // tramos de <= 90 s empiezan entre 30 y 90 s tras encender, contra 1647 en los primeros 30.
+  var PARPADEO_TRAS_ENCENDIDO_S = 90, PARPADEO_MAX_S = 90;
   function esParpadeoEncendido(desde, hasta, ignicion) {
     if (hasta - desde > PARPADEO_MAX_S * 1000) return false;
     return (ignicion || []).some(function (m, i) {
@@ -1175,7 +1178,10 @@
     var horas = (datosCache.ahora - h.t) / MS_HORA, vieja = horas > BARRIDO_LECTURA_VIEJA_H;
     var caja = crear('div');
     caja.appendChild(crear('div', {}, fmtFecha(h.t)));
-    caja.appendChild(crear('div', { fontSize: '0.7rem', color: vieja ? D.amarillo : D.muted }, 'hace ' + fmtMinutos(horas * 60) + (vieja ? ' · ¿parqueado?' : '')));
+    // v1.69: con el motor encendido no es "parqueado": el hollín dejó de llegar (1149, 22-12: 10 h andando sin hollín).
+    var encendido = r.ignicionUltima && r.ignicionUltima[1] === 1;
+    caja.appendChild(crear('div', { fontSize: '0.7rem', color: vieja ? D.amarillo : D.muted }, 'hace ' + fmtMinutos(horas * 60) +
+      (vieja ? (encendido ? ' · motor encendido, hollín sin reportar' : ' · ¿parqueado?') : '')));
     return caja;
   }
   function celdaEstadoBarrido(r) {
@@ -1886,7 +1892,7 @@
   var DIAS_HISTORIAL_REGEN = 7;
   var ID_DIAG_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw';   // temperatura del gas de admisión del DPF
   var HIST_FUSION_MIN = 15, HIST_ABORTADA_MIN = 2, HIST_T_SIN_CALENTAR = 100, HIST_T_EFECTIVA = 450;
-  var HIST_HOLLIN_ANTES_MAX_H = 3, HIST_HOLLIN_DESPUES_MIN = 60, HIST_MARGEN_GRAFICA_MIN = 90;
+  var HIST_HOLLIN_ANTES_MAX_H = 3, HIST_HOLLIN_DESPUES_MIN = 60, HIST_MARGEN_GRAFICA_MIN = 90, HIST_PAUSA_DOS_MIN = 60;
 
   var RESULTADO_REGEN = {
     EFECTIVA: { etiqueta: 'Efectiva', color: D.verde },
@@ -1945,10 +1951,19 @@
       var off = (ignicion || []).filter(function (m) { return m[1] < 1 && m[0] > s.desde && m[0] < s.hasta; })[0];
       if (off) { s.hasta = off[0]; s.abierta = false; }
     });
+    // v1.70 (caso 1154, 23-12): el testigo pasa 1 -> 2 -> 1 a mitad de una regeneración (05:14 1, 05:15 2, 05:45 1, 07:09 0,
+    // DPF a 487 °C y hollín 61 -> 0) y salía partida en "Abortada 1 min" + "Efectiva". Se une si estuvo en 2 hasta
+    // HIST_PAUSA_DOS_MIN, sin un 0 ni apagar el motor. Medido (23 vehículos, ago-dic): 1071 casos 1->2->1, mediana 30 min en 2.
+    function pausaEnDos(prev, s) {
+      if ((s.desde - prev.hasta) / MS_MIN > HIST_PAUSA_DOS_MIN) return false;
+      var medio = regen.filter(function (m) { return m[0] >= prev.hasta && m[0] < s.desde; });
+      return medio.length > 0 && medio.every(function (m) { return m[1] === 2; }) &&
+        !(ignicion || []).some(function (m) { return m[1] < 1 && m[0] >= prev.hasta && m[0] <= s.desde; });
+    }
     var sesiones = [];
     crudas.forEach(function (s) {
       var prev = sesiones[sesiones.length - 1];
-      if (prev && (s.desde - prev.hasta) / MS_MIN < HIST_FUSION_MIN) { prev.hasta = s.hasta; prev.abierta = s.abierta; }
+      if (prev && ((s.desde - prev.hasta) / MS_MIN < HIST_FUSION_MIN || pausaEnDos(prev, s))) { prev.hasta = s.hasta; prev.abierta = s.abierta; }
       else sesiones.push(s);
     });
 

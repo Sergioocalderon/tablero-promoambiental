@@ -1406,7 +1406,7 @@ GAP_FUSION_REGEN_MIN = 15
 # del 1 al 19-12 el aviso de ">= 3 al día" salía en 92 días-vehículo; sin él, en 63. Misma regla que
 # esParpadeoEncendido del add-in Seguimiento DPF v1.68: si se cambia aquí, cambiarla allá.
 ID_IGNICION = 'DiagnosticIgnitionId'
-PARPADEO_TRAS_ENCENDIDO_S = 30
+PARPADEO_TRAS_ENCENDIDO_S = 90   # 2026-12-24 (add-in v1.70): 30 -> 90 s; 1156 23-12 empezó a los 49 s
 PARPADEO_MAX_S = 90
 
 
