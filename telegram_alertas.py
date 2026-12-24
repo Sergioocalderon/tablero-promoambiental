@@ -141,7 +141,7 @@ def cargar_estado():
         "regeneracion_dpf_notificados": [], "temperatura_motor_notificados": [],
         "vehiculos_seguimiento": [], "seguimiento_fallas_notificadas": [],
         "seguimiento_revolucion_notificados": [], "seguimiento_dpf_notificados": [],
-        "chip_nfc_notificados": [], "regen_seguidas_notificados": [],
+        "chip_nfc_notificados": [], "regen_seguidas_notificados": [], "inhibicion_dpf_notificados": [],
         "fallas_ultimo_aviso": {}, "hollin_parar_activos": [], "umbral_regen": {}, "errores_avisados": {},
     }
     # En Actions el estado solo vive en la caché: si no está, se perdieron suscriptores y /seguir (main() lo avisa).
@@ -160,7 +160,7 @@ def cargar_estado():
             "temperatura_motor_notificados",
             "vehiculos_seguimiento", "seguimiento_fallas_notificadas",
             "seguimiento_revolucion_notificados", "seguimiento_dpf_notificados", "chip_nfc_notificados", "regen_seguidas_notificados",
-            "hollin_parar_activos",
+            "hollin_parar_activos", "inhibicion_dpf_notificados",
         ):
             valor = datos.get(clave)
             if isinstance(valor, list):
@@ -200,6 +200,7 @@ def guardar_estado(estado):
         "seguimiento_dpf_notificados": estado.get("seguimiento_dpf_notificados", [])[-MAX_CLAVES_GUARDADAS:],
         "chip_nfc_notificados": estado.get("chip_nfc_notificados", [])[-MAX_CLAVES_GUARDADAS:],
         "regen_seguidas_notificados": estado.get("regen_seguidas_notificados", [])[-MAX_CLAVES_GUARDADAS:],
+        "inhibicion_dpf_notificados": estado.get("inhibicion_dpf_notificados", [])[-MAX_CLAVES_GUARDADAS:],
         "fallas_ultimo_aviso": estado.get("fallas_ultimo_aviso", {}),
         "hollin_parar_activos": estado.get("hollin_parar_activos", []),
         "umbral_regen": estado.get("umbral_regen", {}),
@@ -1470,6 +1471,75 @@ def revisar_regeneraciones_seguidas(api, claves_ya_notificadas):
         if enviar_telegram(texto):
             claves_nuevas.append(f"{id_veh}|{fecha}")
     print(f"Regeneraciones seguidas notificadas en esta corrida: {len(claves_nuevas)}")
+    return claves_nuevas
+
+
+# Inhibición desde el interruptor (pedido del usuario 2026-12-24, con la pantalla de INSITE del 1148 que mandó Cummins):
+# falla del MOTOR SPN 3703 «regeneración activa del DPF inhibida debido al interruptor» (2777 en Cummins). Dura ~24 s en
+# Active y pasa a None, así que el aviso general de fallas activas casi nunca la ve. En 120 días: 5 registros (1148 ×2,
+# 1149 ×3) y en ninguno el botón 2991 marcó 1 -> el 2991 no sirve para esto. Solo vista en Cummins X12.
+# Append-only: un aviso por episodio (registros a < 15 min = el mismo), clave f"{id}|{inicio}", solo si el envío salió.
+ALERTA_INHIBICION_DPF = True
+ID_FALLA_INHIBICION_DPF = 'a4lxDUGB1mkGySs3Ho0f6dg'
+UNIR_INHIBICION_MIN = 15
+
+
+def episodios_inhibicion(tiempos):
+    """[datetime] ordenados -> [[datetime, ...]] uniendo registros a menos de UNIR_INHIBICION_MIN del anterior."""
+    episodios = []
+    for t in tiempos:
+        if episodios and (t - episodios[-1][-1]).total_seconds() < UNIR_INHIBICION_MIN * 60:
+            episodios[-1].append(t)
+        else:
+            episodios.append([t])
+    return episodios
+
+
+def revisar_inhibicion_dpf(api, claves_ya_notificadas):
+    f_fin = datetime.now(timezone.utc)
+    f_inicio = f_fin - timedelta(hours=VENTANA_REVISION_HORAS)
+    fallas = api_get_con_reintentos(api, 'FaultData', {'diagnosticSearch': {'id': ID_FALLA_INHIBICION_DPF},
+                                                       'fromDate': f_inicio, 'toDate': f_fin})
+    activas = sorted((pd.to_datetime(f['dateTime']), f['device']['id']) for f in fallas or []
+                     if f.get('faultState') == 'Active' and isinstance(f.get('device'), dict))
+    if not activas:
+        print("Sin inhibiciones de regeneración desde el interruptor.")
+        return []
+    devices = {d['id']: d for d in api_get_con_reintentos(api, 'Device')}
+    mapa_grupos = obtener_mapa_grupos(api)
+    claves_nuevas = []
+    for id_veh in sorted({d for _, d in activas}):
+        ciudad, _ = resolver_ciudad_tipologia(devices.get(id_veh, {}).get('groups'), mapa_grupos)
+        if CIUDAD_FILTRO and ciudad != CIUDAD_FILTRO:
+            continue
+        for ep in episodios_inhibicion([t for t, d in activas if d == id_veh]):
+            clave = f"{id_veh}|{ep[0].isoformat()}"
+            if clave in claves_ya_notificadas:
+                continue
+            t = ep[0]
+            # Testigo: última lectura distinta de 2 entre 30 min antes y 1 min después (pasa a 2 en el mismo minuto).
+            regen = _traer_serie_statusdata(api, ID_REGEN_ACTIVA_DPF, [id_veh], t - timedelta(minutes=30), t + timedelta(minutes=1))[id_veh]
+            no_dos = [v for _, v in regen if v != 2]
+            # Hollín al inhibir: última lectura <= t. Geotab agrega un valor interpolado en los bordes de la consulta (1148
+            # 02-11: 29,7 a las 06:02); se descartan los puntos fuera de (t - 3 h + 1 min, t] para no mostrar uno inventado.
+            hollin = [(ts, v) for ts, v in _traer_serie_statusdata(api, ID_HOLLIN_DPF, [id_veh], t - timedelta(hours=3), t + timedelta(minutes=1))[id_veh]
+                      if t - timedelta(hours=3) + timedelta(minutes=1) < ts <= t]
+            if no_dos and no_dos[-1] == 1:
+                estado_regen = "Estaba regenerando: la regeneración se frenó."
+            elif regen and regen[-1][1] == 2:
+                estado_regen = "La regeneración estaba pedida (testigo en 2)."
+            else:
+                estado_regen = "No había una regeneración en curso."
+            texto = (f"🚫 REGENERACIÓN INHIBIDA DESDE EL INTERRUPTOR — {devices.get(id_veh, {}).get('name', id_veh)}\n"
+                     f"Hora: {t.tz_convert(ZONA_BOGOTA).strftime('%d/%m/%Y %H:%M')}"
+                     + (f" ({len(ep)} registros seguidos)" if len(ep) > 1 else "") + "\n"
+                     f"El motor registró que la regeneración del DPF se inhibió con el botón (SPN 3703; 2777 en Cummins).\n"
+                     f"{estado_regen}\n"
+                     + (f"Hollín: {hollin[-1][1]:.0f} %.\n" if hollin else "Hollín: sin lectura en las últimas 3 h.\n") +
+                     f"Confirmar con el conductor si fue por error.")
+            if enviar_telegram(texto):
+                print(f"Notificado (inhibición DPF): {clave}")
+                claves_nuevas.append(clave)
     return claves_nuevas
 
 
@@ -3064,6 +3134,13 @@ def main():
                 estado['regen_seguidas_notificados'] = list(claves_seg_previas | set(revisar_regeneraciones_seguidas(api, claves_seg_previas)))
             except Exception as e:
                 errores['Regeneraciones seguidas'] = e
+
+        if ALERTA_INHIBICION_DPF:
+            try:
+                claves_inh_previas = set(estado.get('inhibicion_dpf_notificados', []))
+                estado['inhibicion_dpf_notificados'] = list(claves_inh_previas | set(revisar_inhibicion_dpf(api, claves_inh_previas)))
+            except Exception as e:
+                errores['Inhibición DPF desde el interruptor'] = e
 
         if ALERTA_HOLLIN_PARAR:
             try:

@@ -1,4 +1,4 @@
-"""Informe de turno de regeneraciones DPF de Bogotá (PDF de una página), con las activaciones del interruptor de inhibición.
+"""Informe de turno de regeneraciones DPF de Bogotá (PDF de una página), con las inhibiciones desde el interruptor.
 
 Pedido del usuario (2026-12-11): un informe en la mañana y otro en la tarde para Mantenimiento y Operaciones;
 llega como PDF por el bot de Telegram y el usuario lo reenvía. Diseño desde el 2026-12-23 = el PDF de ejemplo que mandó
@@ -11,7 +11,8 @@ observaciones del turno y criterio de efectividad).
       Efectiva     = el hollín bajó al menos `caidaMin` puntos y la entrada del DPF llegó a `tEfectiva` °C.
       Sin regenerar al cierre = lámpara DPF encendida y el conductor sin regenerar (estados Avisar / Escalar), o hollín
                      sobre el umbral de la marca sin ninguna regeneración en el turno.
-  - Inhibición = el conductor activó el botón de inhibir la regeneración (GoDiagnostic 2991).
+  - Inhibición = el motor registró la regeneración inhibida desde el interruptor (falla SPN 3703, 2777 en Cummins);
+    desde el 2026-12-24 ya no se usa el botón 2991, que no coincidió con ninguna inhibición real.
 
     python informe_regeneraciones_turno.py                  # último turno cerrado, PDF en reportes/ y Descargas
     python informe_regeneraciones_turno.py --telegram       # además lo manda por el bot
@@ -46,9 +47,11 @@ CORTE_NOCHE = (4, 30)                 # (hora, minuto) en que cierra el turno de
 CORTE_DIA = (16, 30)                  # (hora, minuto) en que cierra el turno de día y sale su PDF (2026-12-23: 16:30)
 HORAS_TARDE_MAX = 4                   # pasado esto sin enviar (bot caído), ese turno ya no se manda
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
-# Botón de inhibir la regeneración (GoDiagnostic 2991, pareja del interruptor manual 2992). Validado 2026-12-16: reporta en los
-# mismos 61 vehículos que el manual; al oprimirlo el testigo pasa de 1 a 2 (1151 la noche del 25-11: hollín 98 → 162 %).
-ID_INHIBICION = 'aoQsV7O16ykqeR_r1f_hf1A'
+# Inhibición desde el interruptor = la falla del MOTOR «regeneración activa del DPF inhibida debido al interruptor»
+# (SPN 3703, código 2777 en INSITE de Cummins). Desde 2026-12-24 reemplaza al botón 2991 (GoDiagnostic): en 120 días el
+# motor la registró 5 veces (1148 ×2, 1149 ×3) y en ninguna el 2991 marcó 1; los pulsos del 2991 tampoco traen la falla.
+# Dura ~24 s en Active y pasa a None. Solo se ha visto en Cummins X12; en otras marcas no se sabe si la reportan.
+ID_FALLA_INHIBICION = 'a4lxDUGB1mkGySs3Ho0f6dg'
 UNIR_INHIBICION_MIN = 15              # activaciones a menos de esto se cuentan como un mismo episodio (igual que las regeneraciones)
 NO_EFECTIVA = {'ABORTADA', 'SIN_CALENTAR', 'INCOMPLETA', 'BAJO_POCO', 'BAJO_T_BAJA'}
 SIN_REGENERAR = {'AVISAR', 'ESCALADO', 'NO_ARRANCO'}   # NO_ARRANCO (add-in 1.57): oprimió la manual y el testigo quedó en 2
@@ -98,7 +101,14 @@ def senales(api, vehiculos, ahora, desde_turno):
     """Mismas ventanas que el add-in (imagen_expediente.DIAGNOSTICOS) más la temperatura del DPF del turno."""
     diags = dict(ie.DIAGNOSTICOS)
     diags['temp'] = (ID_TEMP_DPF, (ahora - desde_turno).total_seconds() / 3600 + 1)
-    diags['inhib'] = (ID_INHIBICION, (ahora - desde_turno).total_seconds() / 3600 + 1)
+    fallas = gc._multi_call_con_reintentos(api, [('Get', {'typeName': 'FaultData', 'search': {
+        'diagnosticSearch': {'id': ID_FALLA_INHIBICION}, 'fromDate': ie._fm(desde_turno), 'toDate': ie._fm(ahora)}})],
+        'inhibición')[0] or []
+    for v in vehiculos:
+        v.setdefault('filas', {})['inhib'] = sorted(
+            ({'dateTime': f['dateTime'].isoformat() if hasattr(f['dateTime'], 'isoformat') else str(f['dateTime']), 'data': 1}
+             for f in fallas if gc.obtener_id(f.get('device')) == v['id'] and f.get('faultState') == 'Active'),
+            key=lambda x: x['dateTime'])
     for i in range(0, len(vehiculos), VEHICULOS_POR_LLAMADA):
         lote = vehiculos[i:i + VEHICULOS_POR_LLAMADA]
         llamadas, claves = [], []
@@ -173,50 +183,57 @@ def _valor_en(serie, t):
     return previos[-1] if previos else None
 
 
+def _freno(regen, t):
+    """¿Había una regeneración en curso al inhibir? Última lectura del testigo distinta de 2 entre 30 min antes y 1 min
+    después (el testigo pasa a 2 en el mismo minuto de la falla: 1148 02-11 05:49 en 1, 06:00 en 2, falla 06:00:38)."""
+    previas = [v for ts, v in regen if t - timedelta(minutes=30) <= ts <= t + timedelta(minutes=1) and v != 2]
+    return bool(previas) and previas[-1] == 1
+
+
 def inhibiciones(filas, desde, hasta):
-    """Episodios del turno en que se activó el botón de inhibir la regeneración.
-    Cuenta solo los cambios a 1 dentro del turno (un 1 sin lectura previa no cuenta: en 1156/1158 quedó un 1 'pegado'
-    días enteros mientras el motor sí regeneraba). Activaciones a menos de UNIR_INHIBICION_MIN se unen en un episodio."""
-    inh, regen, hol, lamp = (_serie(filas.get(k)) for k in ('inhib', 'regen', 'hollin', 'lampara'))
-    activaciones = []
-    for i, (t, v) in enumerate(inh):
-        if v == 1 and i > 0 and inh[i - 1][1] != 1 and desde <= t < hasta:
-            fin = next((ts for ts, x in inh[i + 1:] if x != 1), None)
-            activaciones.append({'desde': t, 'hasta': fin, 'testigo': _valor_en(regen, t)})
+    """Episodios del turno en que el motor registró la regeneración inhibida desde el interruptor (SPN 3703 en Active).
+    Registros a menos de UNIR_INHIBICION_MIN se unen en un episodio (1149 17-10: tres en 15 min)."""
+    inh = [t for t, _ in _serie(filas.get('inhib')) if desde <= t < hasta]
+    regen, hol, lamp = (_serie(filas.get(k)) for k in ('regen', 'hollin', 'lampara'))
     episodios = []
-    for a in activaciones:
+    for t in inh:
         ult = episodios[-1] if episodios else None
-        if ult and ult['hasta'] and a['desde'] - ult['hasta'] < timedelta(minutes=UNIR_INHIBICION_MIN):
+        if ult and t - ult['hasta'] < timedelta(minutes=UNIR_INHIBICION_MIN):
             ult['veces'] += 1
-            ult['hasta'] = a['hasta']
-            ult['minutos'] += ((a['hasta'] or hasta) - a['desde']).total_seconds() / 60
-            ult['freno'] = ult['freno'] or a['testigo'] == 1
-            ult['pedida'] = ult['pedida'] or a['testigo'] == 2
+            ult['hasta'] = t
+            ult['freno'] = ult['freno'] or _freno(regen, t)
         else:
-            episodios.append({'desde': a['desde'], 'hasta': a['hasta'], 'veces': 1, 'freno': a['testigo'] == 1,
-                              'pedida': a['testigo'] == 2, 'minutos': ((a['hasta'] or hasta) - a['desde']).total_seconds() / 60})
+            episodios.append({'desde': t, 'hasta': t, 'veces': 1, 'freno': _freno(regen, t),
+                              'pedida': _valor_en(regen, t + timedelta(minutes=1)) == 2})
     for ep in episodios:
-        fin = ep['hasta'] or hasta
         ep['hollinInicio'] = _valor_en(hol, ep['desde'])
-        dentro = [v for ts, v in hol if ep['desde'] <= ts <= fin]
-        ep['hollinMax'] = max([x for x in [ep['hollinInicio']] + dentro if x is not None], default=None)
-        ep['lampara'] = _valor_en(lamp, ep['desde']) == 1 or any(v == 1 for ts, v in lamp if ep['desde'] <= ts <= fin)
+        despues = [v for ts, v in hol if ep['desde'] <= ts <= hasta]
+        ep['hollinMax'] = max([x for x in [ep['hollinInicio']] + despues if x is not None], default=None)
+        ep['lampara'] = _valor_en(lamp, ep['desde'])   # 1 / 0 / None (sin lectura: se muestra «—», no «Apagada»)
     return episodios
 
 
 def _probar_inhibiciones():
-    def f(h, m=0):
-        return datetime(2026, 11, 25, h, m, tzinfo=TZ).isoformat()
-    filas = {'inhib': [{'dateTime': f(22), 'data': 0}, {'dateTime': f(23, 22), 'data': 1}, {'dateTime': f(23, 30), 'data': 0},
-                       {'dateTime': f(23, 33), 'data': 1}, {'dateTime': f(23, 49), 'data': 0}, {'dateTime': f(23, 55), 'data': 1}],
-             'regen': [{'dateTime': f(23), 'data': 1}, {'dateTime': f(23, 31), 'data': 2}],
-             'hollin': [{'dateTime': f(23), 'data': 98}, {'dateTime': f(23, 40), 'data': 130}], 'lampara': []}
-    eps = inhibiciones(filas, datetime(2026, 11, 25, 17, tzinfo=TZ), datetime(2026, 11, 26, 4, 30, tzinfo=TZ))
-    assert len(eps) == 1 and eps[0]['veces'] == 3 and eps[0]['freno'] and eps[0]['pedida'] and eps[0]['hasta'] is None, eps
-    assert eps[0]['hollinInicio'] == 98 and eps[0]['hollinMax'] == 130 and not eps[0]['lampara']
-    # un 1 sin lectura previa (pegado de antes) no cuenta
-    assert inhibiciones({'inhib': [{'dateTime': f(23), 'data': 1}]}, datetime(2026, 11, 25, 17, tzinfo=TZ),
-                        datetime(2026, 11, 26, 4, 30, tzinfo=TZ)) == []
+    def f(dia, h, m=0, s=0):
+        return datetime(2026, 11, dia, h, m, s, tzinfo=TZ)
+
+    def filas(**k):
+        return {n: [{'dateTime': t.isoformat(), 'data': v} for t, v in serie] for n, serie in k.items()}
+    # 1148 02-11: regenerando (05:49 en 1), falla a las 06:00:38, el testigo pasa a 2 en ese minuto -> frenó
+    eps = inhibiciones(filas(inhib=[(f(2, 6, 0, 38), 1)], regen=[(f(2, 5, 37), 1), (f(2, 5, 49), 1), (f(2, 6, 0, 50), 2), (f(2, 6, 4), 0)],
+                             hollin=[(f(2, 5), 90), (f(2, 7), 120)], lampara=[(f(2, 5), 1)]), f(2, 4, 30), f(2, 16, 30))
+    assert len(eps) == 1 and eps[0]['freno'] and eps[0]['pedida'] and eps[0]['hollinInicio'] == 90 and eps[0]['hollinMax'] == 120
+    assert eps[0]['lampara']
+    # 1148 14-12: testigo en 2 desde antes -> no frenó nada; la regeneración estaba pedida
+    eps = inhibiciones(filas(inhib=[(f(14, 11, 53, 11), 1)], regen=[(f(14, 11, 23), 2), (f(14, 11, 51), 2)]), f(14, 4, 30), f(14, 16, 30))
+    assert len(eps) == 1 and not eps[0]['freno'] and eps[0]['pedida'], eps
+    # 1149 17-10: tres registros en 15 min = un episodio de 3 veces; uno fuera del turno no cuenta
+    eps = inhibiciones(filas(inhib=[(f(17, 3, 20, 32), 1), (f(17, 3, 29, 46), 1), (f(17, 3, 35, 57), 1), (f(17, 5), 1)],
+                             regen=[(f(17, 3, 5), 1), (f(17, 3, 20), 2)]), f(16, 16, 30), f(17, 4, 30))
+    assert len(eps) == 1 and eps[0]['veces'] == 3 and eps[0]['freno'], eps
+    # una regeneración que terminó normal (1 -> 0) antes de inhibir no cuenta como frenada
+    eps = inhibiciones(filas(inhib=[(f(3, 10, 20), 1)], regen=[(f(3, 10), 1), (f(3, 10, 10), 0)]), f(3, 4, 30), f(3, 16, 30))
+    assert not eps[0]['freno'] and not eps[0]['pedida']
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -301,7 +318,7 @@ def regeneraciones(vehiculos):
 
 
 def destacado(regs, inh):
-    """El párrafo del recuadro: la unidad con más regeneraciones (si tuvo 3 o más) y lo que pasó con el interruptor de inhibición."""
+    """El párrafo del recuadro: la unidad con más regeneraciones (si tuvo 3 o más) y las inhibiciones desde el interruptor."""
     frases = []
     por_v = {}
     for v, _, _, s in regs:
@@ -316,36 +333,40 @@ def destacado(regs, inh):
                       f' el hollín bajó del {f_pct(u["hollinAntes"])} al {f_pct(u["hollinMin"])}.')
             frases.append(f)
     if not inh:
-        frases.append('No se registraron activaciones del interruptor de inhibición durante el turno.')
+        frases.append('El motor no registró inhibiciones de la regeneración desde el interruptor durante el turno.')
     else:
         por_u = {}
         for v, ep in inh:
             por_u.setdefault(unidad(v), []).append(ep)
-        veces = sum(ep['veces'] for _, ep in inh)
-        partes = ', '.join(f'{u} ({n} {"vez" if n == 1 else "veces"})'
-                           for u, n in sorted((u, sum(ep['veces'] for ep in eps)) for u, eps in por_u.items()))
-        f = (f'Se registr{"ó una activación" if veces == 1 else f"aron {veces} activaciones"} del interruptor de inhibición: '
-             f'{partes}.')
+        n = len(inh)
+        partes = ', '.join(u + ' (' + ', '.join(f'{ep["desde"].astimezone(TZ):%H:%M}' for ep in sorted(eps, key=lambda e: e['desde'])) + ')'
+                           for u, eps in sorted(por_u.items()))
+        f = (f'El motor registró {"una inhibición" if n == 1 else f"{numero(n)} inhibiciones"} de la regeneración desde el '
+             f'interruptor: {partes}.')
         frenos = sum(1 for _, ep in inh if ep['freno'])
         if frenos:
-            f += f' En {numero(frenos) if frenos > 1 else "un"} caso{"s" if frenos > 1 else ""} se frenó una regeneración en curso.'
+            f += (' Frenó una regeneración que estaba en curso.' if n == 1 else
+                  f' En {numero(frenos) if frenos > 1 else "un"} caso{"s" if frenos > 1 else ""} se frenó una regeneración en curso.')
         frases.append(f)
     return ' '.join(frases)
 
 
 def texto_inhibicion(eps):
-    """Una frase por unidad con lo que pasó con el botón de inhibir en el turno."""
-    veces = sum(ep['veces'] for ep in eps)
+    """Una frase por unidad con lo que registró el motor sobre la inhibición desde el interruptor en el turno."""
     frenos = sum(1 for ep in eps if ep['freno'])
-    txt = f'Activó el interruptor de inhibición {veces} {"vez" if veces == 1 else "veces"}'
-    txt += ' (' + ', '.join(f'{ep["desde"].astimezone(TZ):%H:%M}' for ep in eps) + ')'
+    txt = ('El motor registró la regeneración inhibida desde el interruptor' +
+           ('' if len(eps) == 1 else f' {numero(len(eps))} veces') +
+           ' (' + ', '.join(f'{ep["desde"].astimezone(TZ):%H:%M}' for ep in eps) + ')')
     if frenos:
-        txt += f'; frenó {frenos} regeneraci{"ón" if frenos == 1 else "ones"} en curso'
+        txt += (', con una regeneración en curso que se frenó' if frenos == 1 and len(eps) == 1 else
+                f'; frenó {frenos} regeneraci{"ón" if frenos == 1 else "ones"} en curso')
+    elif any(ep['pedida'] for ep in eps):
+        txt += ', con la regeneración pedida (testigo en 2)'
     ini = eps[0]['hollinInicio']
     mx = max((ep['hollinMax'] for ep in eps if ep['hollinMax'] is not None), default=None)
     if ini is not None and mx is not None and mx > ini:
         txt += f' y el hollín subió del {round(ini)} % al {round(mx)} %'
-    if any(ep['lampara'] for ep in eps):
+    if any(ep['lampara'] == 1 for ep in eps):
         txt += ', con la lámpara DPF encendida'
     return txt + '.'
 
@@ -388,7 +409,7 @@ def observaciones(regs, no_realizadas, inh, c, desde, hasta):
         unidades = sorted({unidad(v) for v, _, _, _ in bajas})
         obs.append((' y '.join([', '.join(unidades[:-1]), unidades[-1]]) if len(unidades) > 1 else unidades[0],
                     txt[0].upper() + txt[1:] + f'. {cierre} reducir {c["caidaMin"]} puntos porcentuales desde el valor inicial.', ''))
-    # 3) Activaciones del interruptor de inhibición
+    # 3) Inhibiciones desde el interruptor (falla del motor SPN 3703)
     por_u = {}
     for v, ep in inh:
         por_u.setdefault(unidad(v), []).append(ep)
@@ -441,7 +462,7 @@ def _probar_textos():
     regs = [(v, 1, 4, s('INCOMPLETA', 82, 82)), (v, 2, 4, s('INCOMPLETA', 96, 99)), (v, 3, 4, s('INCOMPLETA', 103, 103)),
             (v, 4, 4, s('EFECTIVA', 150, 11, 563, 66, True))]
     assert destacado(regs, []) == ('La 1156 registró cuatro regeneraciones. En la última, de inicio manual, el hollín bajó del 150 % '
-                                   'al 11 %. No se registraron activaciones del interruptor de inhibición durante el turno.')
+                                   'al 11 %. El motor no registró inhibiciones de la regeneración desde el interruptor durante el turno.')
     obs = observaciones(regs, [], [], c, datetime(2026, 12, 22, 16, 30, tzinfo=TZ), datetime(2026, 12, 23, 4, 30, tzinfo=TZ))
     assert obs == [('1156', 'Después de tres regeneraciones sin reducción, el hollín alcanzó el 150 %. '
                             'La cuarta regeneración duró 66 minutos y alcanzó 563 °C.', '')], obs
@@ -479,15 +500,15 @@ def armar_html(desde, hasta, turno, conteo, criterios, regs, no_realizadas, inh)
     if inh:
         filas_i = ''
         for v, ep in sorted(inh, key=lambda x: (unidad(x[0]), x[1]['desde'])):
-            fin = 'seguía al cierre' if ep['hasta'] is None else ep['hasta'].astimezone(TZ).strftime('%H:%M')
             al = ('<b class="mal">Frenó una regeneración</b>' if ep['freno'] else
                   'Regeneración pedida' if ep['pedida'] else 'Sin regeneración en curso')
-            filas_i += (f'<tr><td class="u">{e(unidad(v))}</td><td class="nw">{ep["desde"].astimezone(TZ):%H:%M} – {fin}</td><td>{ep["veces"]}</td>'
-                        f'<td>{f_dur(ep["minutos"])}</td><td>{al}</td><td>{f_pct(ep["hollinInicio"])} → {f_pct(ep["hollinMax"])}</td>'
-                        f'<td>{"Encendida" if ep["lampara"] else "Apagada"}</td></tr>')
-        seccion_inh = (f'<h2>Activaciones del interruptor de inhibición</h2><table><tr><th>Unidad</th><th>Inicio – fin</th><th>Veces</th>'
-                       f'<th>Tiempo inhibido</th><th>Al activarlo</th><th>Hollín inicio → máx.</th><th>Lámpara DPF</th></tr>{filas_i}</table>'
-                       f'<p class="nota">Activaciones a menos de {UNIR_INHIBICION_MIN} min se cuentan en la misma fila (columna «Veces»).</p>')
+            filas_i += (f'<tr><td class="u">{e(unidad(v))}</td><td class="nw">{ep["desde"].astimezone(TZ):%H:%M}</td><td>{ep["veces"]}</td>'
+                        f'<td>{al}</td><td>{f_pct(ep["hollinInicio"])} → {f_pct(ep["hollinMax"])}</td>'
+                        f'<td>{ {1: "Encendida", 0: "Apagada"}.get(ep["lampara"], "—") }</td></tr>')
+        seccion_inh = (f'<h2>Inhibiciones desde el interruptor</h2><table><tr><th>Unidad</th><th>Hora</th><th>Registros</th>'
+                       f'<th>Al inhibir</th><th>Hollín al inhibir → máx. del turno</th><th>Lámpara DPF</th></tr>{filas_i}</table>'
+                       f'<p class="nota">Sale de la falla del motor «regeneración inhibida debido al interruptor» (SPN 3703; 2777 en Cummins). '
+                       f'Registros a menos de {UNIR_INHIBICION_MIN} min se cuentan en la misma fila.</p>')
 
     def e(x):   # el número no se separa de su unidad al partir renglón («563 / °C»)
         return html.escape(x).replace(' °C', '&nbsp;°C').replace(' %', '&nbsp;%')
@@ -587,11 +608,11 @@ def main():
         con_datos = [v for v in vehiculos if v['nombre'] not in sd]
         inh = [(v, ep) for v in con_datos for ep in inhibiciones(v.get('filas', {}), desde, hasta)]
         resumen.update(ef=conteo['EFECTIVA'], total=conteo['total'], nr=len(nr), sd=len(sd),
-                       inh=sum(ep['veces'] for _, ep in inh))
+                       inh=len(inh))
         return armar_html(desde, hasta, turno, conteo, res['criterios'], regeneraciones(con_datos), nr, inh)
 
     evaluar_y_pdf(entrada, html_de, ruta)
-    print(f'{ruta.name}: {resumen["ef"]} de {resumen["total"]} regeneraciones efectivas, {resumen["inh"]} activaciones de inhibición, '
+    print(f'{ruta.name}: {resumen["ef"]} de {resumen["total"]} regeneraciones efectivas, {resumen["inh"]} inhibiciones desde el interruptor, '
           f'{resumen["nr"]} sin regenerar al cierre, {resumen["sd"]} vehículos sin datos.')
     if not args.auto:
         try:
@@ -601,7 +622,7 @@ def main():
             print(f'(no se pudo copiar a Descargas: {e})')
     if args.telegram:
         caption = (f'Regeneraciones DPF Bogotá · turno de {turno} ({fechas_turno(desde, hasta)}): {resumen["ef"]} de {resumen["total"]} '
-                   f'efectivas, {resumen["inh"]} activaciones del interruptor de inhibición, {resumen["nr"]} sin regenerar al cierre.')
+                   f'efectivas, {resumen["inh"]} inhibiciones desde el interruptor, {resumen["nr"]} sin regenerar al cierre.')
         if enviar_pdf(ruta, caption):
             RUTA_ESTADO.write_text(json.dumps({'ultimo': clave}), encoding='utf-8')
             print('Telegram: enviado.')
