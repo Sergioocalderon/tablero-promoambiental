@@ -28,7 +28,7 @@ jobs:
           python-version: '3.11'
       # playwright (2026-11-28): la imagen del expediente que acompaña el aviso de cruce de hollín se dibuja con el js del
       # add-in en el Google Chrome que ya trae ubuntu-latest (herramientas/imagen_expediente.py); no se descarga navegador.
-      - run: pip install mygeotab pandas requests reportlab python-dotenv playwright cryptography
+      - run: pip install mygeotab pandas requests reportlab python-dotenv playwright cryptography openpyxl
         timeout-minutes: 10
 
       - name: Restaurar estado de notificaciones ya enviadas
@@ -313,9 +313,9 @@ jobs:
             gh cache delete "$id" || echo "  -> ya no existia: $id"
           done
 
-      # --- Informe de turno: regeneraciones DPF e inhibiciones, Bogota (2026-12-11; diseño nuevo 2026-12-23) ---
-      # PDF a las 04:30 (turno de noche) y a las 16:30 (turno de dia, desde el 2026-12-23) para reenviar a Mantenimiento y
-      # Operaciones. El script sale enseguida salvo una vez por turno; el estado viaja en el cache regen-turno-.
+      # --- Informe diario de regeneraciones DPF, Bogota (2026-12-11; uno solo con dia y noche desde 2026-12-28) ---
+      # PDF a las 04:30 con las 24 h anteriores, para reenviar a Mantenimiento y Operaciones. El script sale enseguida salvo
+      # una vez al dia; el estado viaja en el cache regen-turno-. Lleva nombres de conductores: NO publicarlo como artefacto.
       - name: Restaurar estado del informe de turno
         if: always()
         continue-on-error: true
@@ -334,6 +334,7 @@ jobs:
         timeout-minutes: 20
         run: python informe_regeneraciones_turno.py --auto --telegram
         env:
+          HOJA_TURNOS_URL: ${{ secrets.HOJA_TURNOS_URL }}   # enlace de la hoja de turnos (secret: abre nombres y cedulas)
           INFORME_ELABORADO_POR: ${{ vars.INFORME_ELABORADO_POR }}   # firma del pie del PDF (variable del repo: el repo es publico)
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
           GEOTAB_CONTRASENA: ${{ secrets.GEOTAB_CONTRASENA }}
