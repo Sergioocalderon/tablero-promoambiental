@@ -2,13 +2,14 @@
 
 Pedido del usuario: llega como PDF por el bot de Telegram y el usuario lo reenvía. Desde el 2026-12-28 es UNO solo en la
 madrugada (antes 04:30 y 16:30), con el formato del reporte de diciembre que aprobó: no efectivas por motivo, efectivas, ya
-estaba limpio y sin datos, cada una con el conductor que tenía el camión según la hoja de turnos (conductores_turno.py).
+estaba limpio, en curso, por confirmar y faltan lecturas, cada una con el conductor que tenía el camión según la hoja de turnos (conductores_turno.py).
 
   - Cubre 24 h, de 04:30 a 04:30: día (04:30 a 16:30) y noche (16:30 a 04:30), según la hora en que EMPEZÓ. Hora Bogotá.
   - Las regeneraciones salen del add-in Seguimiento de Regeneraciones DPF (su js en un navegador sin pantalla, entrada
     `informeTurno`): efectiva = el hollín bajó al menos CAIDA_MIN puntos y la entrada del DPF llegó a `tEfectiva` °C.
     La que empezó con menos de 10 % va aparte («Ya estaba limpio») y el hollín mínimo no entra en la regeneración siguiente.
-    Es la regla del tablero desde Seguimiento DPF v1.74; aquí, además, la que terminó hace menos de 1 h queda «Sin datos».
+    Es la regla del tablero desde Seguimiento DPF v1.74; aquí, además, la que terminó hace menos de 1 h queda «Por confirmar».
+  - Las que cerraron en curso o por confirmar salen con su resultado al día siguiente («Quedaron pendientes ayer»), sin sumar.
   - Inhibición = el motor registró la regeneración inhibida desde el interruptor (falla SPN 3703, 2777 en Cummins);
     desde el 2026-12-24 ya no se usa el botón 2991, que no coincidió con ninguna inhibición real.
   - Lleva nombres: va solo a los chats fijos (TELEGRAM_CHAT_ID), no a quien se suscribió con /start, y no se publica como
@@ -50,6 +51,8 @@ CIUDAD = 'Bogotá (Distrito)'
 CORTE_NOCHE = (4, 30)                 # (hora, minuto) en que cierra el turno de noche y sale el PDF del día completo
 CORTE_DIA = (16, 30)                  # (hora, minuto) en que termina el turno de día y empieza el de noche
 CAIDA_MIN = 10                        # puntos de hollín para ser efectiva = REGEN_CAIDA_MIN_PP del add-in (28-12 se probó 3; el usuario volvió a 10)
+EN_CURSO, POR_CONFIRMAR = 'sd: Seguía en curso', 'sd: Terminó menos de 1 hora antes del cierre'
+SIN_CONDUCTOR = 'Pendiente actualización de conductores por controladores'
 HOJA_ATRASADA_H = 3                   # en diciembre el hueco normal a las 04:30 fue < 3 h; más = la hoja puede ir atrasada
 HORAS_TARDE_MAX = 4                   # pasado esto sin enviar (bot caído), ese día ya no se manda
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
@@ -100,9 +103,9 @@ def vehiculos_bogota(api, ahora):
 
 
 def senales(api, vehiculos, ahora, desde_turno):
-    """Mismas ventanas que el add-in (imagen_expediente.DIAGNOSTICOS) más la temperatura del DPF del turno."""
+    """Mismas ventanas que el add-in (imagen_expediente.DIAGNOSTICOS) más la temperatura del DPF desde el día anterior (para las que quedaron pendientes)."""
     diags = dict(ie.DIAGNOSTICOS)
-    diags['temp'] = (ID_TEMP_DPF, (ahora - desde_turno).total_seconds() / 3600 + 1)
+    diags['temp'] = (ID_TEMP_DPF, (ahora - desde_turno).total_seconds() / 3600 + 25)
     fallas = gc._multi_call_con_reintentos(api, [('Get', {'typeName': 'FaultData', 'search': {
         'diagnosticSearch': {'id': ID_FALLA_INHIBICION}, 'fromDate': ie._fm(desde_turno.astimezone(timezone.utc)),
         'toDate': ie._fm(ahora)}})],
@@ -292,11 +295,11 @@ def grupo(s, c, ahora_ms):
     t = s['tempMax']
     caida = None if antes is None or mn is None else antes - mn
     if s['resultado'] == 'EN_CURSO':
-        return 'sd: Seguía en curso'
+        return EN_CURSO
     if s['minutos'] >= c['abortadaMin'] and caida is not None and caida >= c['caidaMin'] and t is not None and t >= c['tEfectiva']:
         return 'efectiva'
     if s['hasta'] + c['hollinDespuesMin'] * 60000 > ahora_ms:   # el hollín todavía puede bajar
-        return 'sd: Terminó menos de 1 hora antes del cierre'
+        return POR_CONFIRMAR
     if caida is not None and antes < c['caidaMin']:
         return 'limpio'
     if s['minutos'] >= c['abortadaMin'] and not (t is not None and t < c['tSinCalentar']):
@@ -317,8 +320,15 @@ def grupo(s, c, ahora_ms):
     return 'corto'
 
 
-def completar(vehiculos, res, c, turnos):
-    """Agrega a cada regeneración del add-in: hollín mínimo sin entrar en la siguiente, si se apagó el motor y el conductor."""
+def quedo_pendiente(s, hollin_corte, corte_ms, c):
+    """True si en el informe anterior (cerrado en corte_ms) salió en curso o por confirmar. hollin_corte = mínimo hasta ese cierre.
+    shortcut: se recalcula, no se guarda; si aquel informe salió tarde, puede repetir un resultado que ya había dado."""
+    return s['desde'] < corte_ms and (s['hasta'] > corte_ms or
+                                      grupo({**s, 'hollinMin': hollin_corte}, c, corte_ms) == POR_CONFIRMAR)
+
+
+def completar(vehiculos, res, c, turnos, desde):
+    """Agrega a cada regeneración del add-in: hollín mínimo sin entrar en la siguiente, si se apagó el motor, el conductor y si quedó pendiente ayer."""
     por_id = {r['id']: r for r in res['vehiculos']}
     salida = []
     for v in sorted(vehiculos, key=unidad):
@@ -341,7 +351,10 @@ def completar(vehiculos, res, c, turnos):
             s['ini'], s['fin'] = a, None if s['resultado'] == 'EN_CURSO' else b
             s['u'], s['turno'] = unidad(v), turno_de(a)
             s['nombres'], s['obs'] = turnos.conductor(s['u'], b.replace(tzinfo=None)) if turnos else ([], '')
+            corte = min(tope, desde)
+            s['pendiente'] = quedo_pendiente(s, min((x for t, x in limpias if a <= t <= corte), default=None), desde.timestamp() * 1000, c)
             salida.append(s)
+        v['r']['sesiones'] = [s for s in ses if s['ini'] >= desde]   # las del día; las de ayer solo cuentan si quedaron pendientes
     return salida
 
 
@@ -355,6 +368,8 @@ def detalle(s, g):
         return f'De {f_pct(s["hollinAntes"])} a {f_pct(s["hollinMin"])}, {temp}{apagado}'
     if g == 'limpio':
         return f'Empezó con {f_pct(s["hollinAntes"])} de hollín{apagado}'
+    if g == EN_CURSO:
+        return 'Falta hollín inicial' if s['hollinAntes'] is None else f'Empezó con {f_pct(s["hollinAntes"])} de hollín'
     if g.startswith('sd: '):
         return g[4:] + apagado
     if g == 'apagado':
@@ -366,16 +381,17 @@ def detalle(s, g):
     return f'{hollin}<br>' + (f'Duró {dur}' if g == 'sintemp' else f'{temp[0].upper()}{temp[1:]}, {dur}')
 
 
-def tabla(ses, c, ahora_ms, cab):
+def tabla(ses, c, ahora_ms, cab, hay_hoja):
     filas = ''
     for s in ses:
         g = grupo(s, c, ahora_ms)
         res = ('<b class="si">Efectiva</b>' if g == 'efectiva' else '<b class="sd">Ya estaba limpio</b>' if g == 'limpio' else
-               '<b class="sd">Sin datos</b>' if g.startswith('sd: ') else '<b class="no">No efectiva</b>')
-        quien = html.escape(' / '.join(s['nombres'])) if s['nombres'] else '<i>Sin conductor en la hoja</i>'
+               '<b class="cu">En curso de regeneración</b>' if g == EN_CURSO else '<b class="sd">Por confirmar</b>' if g == POR_CONFIRMAR else
+               '<b class="sd">Faltan lecturas</b>' if g.startswith('sd: ') else '<b class="no">No efectiva</b>')
+        quien = html.escape(' / '.join(s['nombres'])) if s['nombres'] else f'<i>{SIN_CONDUCTOR if hay_hoja else "No se pudo leer la hoja de turnos"}</i>'
         quien += f'<small>{html.escape(s["obs"])}</small>' if s['obs'] else ''
         filas += (f'<tr><td class="u">{html.escape(s["u"])}</td><td>{s["turno"]}</td><td>{s["ini"]:%d/%m %H:%M}</td>'
-                  f'<td>{s["fin"].strftime("%d/%m %H:%M") if s["fin"] else "—"}</td><td class="c">{quien}</td><td>{res}</td><td class="m">{detalle(s, g).replace(" °C", "&nbsp;°C").replace(" %", "&nbsp;%")}</td></tr>')
+                  f'<td>{s["fin"].strftime("%d/%m %H:%M") if s["fin"] else "—"}</td><td class="c">{quien}</td><td class="r1">{res}</td><td class="m">{detalle(s, g).replace(" °C", "&nbsp;°C").replace(" %", "&nbsp;%")}</td></tr>')
     return ('<table><thead><tr><th>Unidad</th><th>Turno</th><th>Empezó</th><th>Terminó</th><th class="c">Conductor</th><th>Resultado</th>'
             f'<th>{cab}</th></tr></thead><tbody>{filas}</tbody></table>')
 
@@ -393,50 +409,46 @@ def _probar_grupos():
     assert g(80, 80, 300, minutos=1) == 'breve' and g(80, 10, 500, resultado='EN_CURSO') == 'sd: Seguía en curso'
     assert g(None, 10, 500) == 'sd: Falta hollín inicial' and g(None, 10, 500, tope=True) == 'sd: Hollín inicial en el tope del sensor'
     assert g(80, None, 500) == g(5, None, 500) == 'sd: Falta hollín del evento' and g(80, 10, None) == 'sd: Falta la temperatura'
-    assert g(80, 80, 500, hasta=9.5 * HORA) == 'sd: Terminó menos de 1 hora antes del cierre'
+    assert g(80, 80, 500, hasta=9.5 * HORA) == POR_CONFIRMAR
+
+    def q(desde, hasta, mn):
+        return quedo_pendiente({'desde': desde * HORA, 'hasta': hasta * HORA, 'hollinAntes': 80, 'hollinMin': 10, 'tempMax': 500, 'minutos': 60,
+                                'apagado': False, 'resultado': '', 'topeAntes': False, 'topeDespues': False}, mn, 10 * HORA, c)
+    assert q(9, 10.1, 80) and q(8, 9.5, 80)          # seguía en curso / terminó hacía media hora sin bajar todavía
+    assert not q(8, 9.5, 10) and not q(7, 8, 80) and not q(10, 11, 80)   # ya era efectiva / ya se había dado / es de hoy
 
 
-def armar_html(desde, hasta, ses, c, nr, inh, ahora_ms, turnos):
+def armar_html(desde, hasta, ses, ayer, c, nr, inh, ahora_ms, turnos):
     e = html.escape
     fmt = {'t': c['tEfectiva'], 'p': c['caidaMin'], 'b': c['abortadaMin']}
     por = collections.defaultdict(list)
     for s in ses:
         por[grupo(s, c, ahora_ms)].append(s)
     ef, lim = por['efectiva'], por['limpio']
-    sd = [s for s in ses if grupo(s, c, ahora_ms).startswith('sd: ')]
+    cur, conf = por[EN_CURSO], por[POR_CONFIRMAR]
+    sd = [s for k in por if k.startswith('sd: ') and k not in (EN_CURSO, POR_CONFIRMAR) for s in por[k]]
     ne = [s for k in MOTIVOS for s in por[k]]
-    assert len(ne) + len(ef) + len(lim) + len(sd) == len(ses)
-    tarjetas = ((ne, 'No efectivas'), (ef, 'Efectivas'), (lim, 'Ya estaba limpio'), (sd, 'Sin datos para saberlo'))
+    assert len(ne) + len(ef) + len(lim) + len(cur) + len(conf) + len(sd) == len(ses)
+    tarjetas = [(ne, 'No efectivas'), (ef, 'Efectivas'), (lim, 'Ya estaba limpio')] + [
+        x for x in ((cur, 'En curso de regeneración'), (conf, 'Por confirmar'), (sd, 'Faltan lecturas')) if x[0]]
     por_turno = ''.join(f'<tr{" class=tot" if n == "Total" else ""}><td>{n}</td>' + ''.join(
-        f'<td>{sum(n in ("Total", s["turno"]) for s in z)}</td>' for z in (ne, ef, lim, sd, ses)) + '</tr>' for n in ('Día', 'Noche', 'Total'))
+        f'<td>{sum(n in ("Total", s["turno"]) for s in z)}</td>' for z in [z for z, _ in tarjetas] + [ses]) + '</tr>' for n in ('Día', 'Noche', 'Total'))
     motivos = ''.join(f'<tr><td>{t.format(**fmt)}</td><td>{x.format(**fmt)}</td><td>{len(por[k])}</td></tr>' for k, (t, x) in MOTIVOS.items() if por[k])
-
-    lineas = []
-    if ses:
-        lineas.append(f'{len(ef)} de {len(ses)} regeneraciones fueron efectivas.')
-    if por['bajo']:
-        n = len(por['bajo'])
-        lineas.append(f'En {n} de las {len(ne)} no efectivas el hollín sí bajó {c["caidaMin"]} puntos o más, así que solo faltó llegar a {c["tEfectiva"]} °C.')
-    cuenta = collections.Counter(s['u'] for s in ne)
-    rep = [f'{u} ({n})' for u, n in sorted(cuenta.items()) if n > 1 and not any(s['u'] == u for s in ef)]
-    if rep:
-        lineas.append('Unidades con dos o más no efectivas y ninguna efectiva: ' + ', '.join(rep) + '.')
-    if nr:
-        lineas.append(f'Al cierre, {len(nr)} {"unidad seguía" if len(nr) == 1 else "unidades seguían"} con la lámpara encendida o el hollín alto.')
-    if not inh:
-        lineas.append('El motor no registró inhibiciones de la regeneración desde el interruptor.')
 
     sec = []
     if ne:
         sec.append(f'<h1>No efectivas ({len(ne)})</h1>' + ''.join(
-            f'<h2>{t.format(**fmt)} ({len(por[k])})</h2><p class="x">{x.format(**fmt)}</p>' + tabla(por[k], c, ahora_ms, 'Detalle')
+            f'<h2>{t.format(**fmt)} ({len(por[k])})</h2><p class="x">{x.format(**fmt)}</p>' + tabla(por[k], c, ahora_ms, 'Detalle', turnos)
             for k, (t, x) in MOTIVOS.items() if por[k]))
     for z, titulo, texto, cab in (
             (ef, 'Efectivas', f'El filtro llegó a {fmt["t"]} °C y el hollín bajó al menos {fmt["p"]} puntos.', 'Hollín'),
             (lim, 'Ya estaba limpio', f'Empezó con menos de {fmt["p"]} % de hollín y no podía bajar {fmt["p"]} puntos. Por eso no se cuenta como no efectiva.', 'Hollín inicial'),
-            (sd, 'Sin datos para saberlo', 'No se puede decir si limpiaron o no.', 'Motivo')):
+            (cur, 'En curso de regeneración', f'A las {hasta:%H:%M} el camión todavía estaba regenerando. El resultado sale en el informe siguiente.', 'Hollín inicial'),
+            (conf, 'Por confirmar', 'Terminó menos de 1 hora antes del cierre y el hollín todavía podía bajar. El resultado sale en el informe siguiente.', 'Motivo'),
+            (sd, 'Faltan lecturas', 'No llegó una lectura útil del hollín o de la temperatura, así que no se puede decir si limpió o no.', 'Motivo'),
+            (ayer, 'Quedaron pendientes ayer', f'A las {desde:%H:%M} del {desde:%d/%m} todavía no se sabía su resultado. No se suman al total de este informe.', 'Detalle')):
         if z:
-            sec.append(f'<h1>{titulo} ({len(z)})</h1><p class="x">{texto}</p>' + tabla(z, c, ahora_ms, cab))
+            sec.append(f'<h1>{titulo} ({len(z)})</h1><p class="x">{texto}</p>' + tabla(z, c, ahora_ms, cab, turnos))
     if inh:
         filas = ''
         for v, ep in sorted(inh, key=lambda x: (unidad(x[0]), x[1]['desde'])):
@@ -460,7 +472,8 @@ def armar_html(desde, hasta, ses, c, nr, inh, ahora_ms, turnos):
                    f'<th>Hollín al cierre</th></tr></thead><tbody>{filas}</tbody></table>')
     con = sum(bool(s['nombres']) for s in ses)
     nota = (f'{con} de {len(ses)} regeneraciones tienen conductor en la hoja de turnos. Es quien tenía el camión a la hora en que terminó. '
-            'El nombre no indica quién hizo una acción ni quién causó el resultado.' if turnos else
+            'El nombre no indica quién hizo una acción ni quién causó el resultado.'
+            + (f' «{SIN_CONDUCTOR}» = la hoja no tenía turno para ese camión a esa hora.' if any(not s['nombres'] for s in ses + ayer) else '') if turnos else
             'La hoja de turnos no se pudo leer, por eso este informe sale sin conductores.')
     ultimo = turnos and turnos.datos_hasta(hasta.replace(tzinfo=None))
     if ultimo and hasta.replace(tzinfo=None) - ultimo > timedelta(hours=HOJA_ATRASADA_H):
@@ -472,19 +485,19 @@ h2 {{ font-size: 14px; margin: 13px 0 4px; break-after: avoid; }} p {{ margin: 3
 table {{ width: 100%; border-collapse: collapse; }} thead {{ display: table-header-group; }} tr {{ break-inside: avoid; }} thead tr {{ break-after: avoid; }}
 th {{ background: #173648; color: #fff; padding: 5px 7px; text-align: left; }} td {{ padding: 4px 7px; border-bottom: 1px solid #cfe0e2; white-space: nowrap; }}
 tbody tr:nth-child(even) {{ background: #f3f7f8; }} td.u {{ font-weight: 700; color: #006560; }} td.c {{ font-weight: 600; white-space: normal; width: 29%; }}
-td.m, .r td {{ white-space: normal; }} .si {{ color: #00786c; }} .no {{ color: #b3380f; }} .sd {{ color: #5b6b73; }} td i {{ font-weight: 400; color: #496579; }}
+td.m, .r td {{ white-space: normal; }} .si {{ color: #00786c; }} .no {{ color: #b3380f; }} .sd {{ color: #5b6b73; }} .cu {{ color: #8a5a00; }} td.r1 {{ white-space: normal; }} td i {{ font-weight: 400; color: #496579; }}
 small {{ display: block; font-weight: 400; font-size: 9.6px; line-height: 1.2; color: #9a4a00; }}
 .r td:last-child, .r th:last-child {{ text-align: right; font-weight: 700; }} .tot td {{ background: #d6ebe8; font-weight: 700; }}
 .tar {{ display: flex; gap: 10px; margin: 10px 0 8px; }} .tar div {{ flex: 1; border: 1px solid #c5dcdc; border-radius: 7px; padding: 7px 13px; }}
-.tar b {{ display: block; font-size: 24px; line-height: 1.2; color: #00786c; }} ol {{ margin: 0; padding-left: 20px; }} li {{ margin-bottom: 3px; }}
+.tar b {{ display: block; font-size: 24px; line-height: 1.2; color: #00786c; }}
 .n {{ font-size: 10.5px; color: #496579; margin-top: 9px; }}
 </style></head><body>
 <h1 class="t">Regeneraciones efectivas y no efectivas</h1><p>Bogotá, turnos de día y de noche. Del {desde:%d/%m/%Y %H:%M} al {hasta:%d/%m/%Y %H:%M}.</p>
 <div class="tar">{''.join(f'<div><b>{len(z)}</b>{t}</div>' for z, t in tarjetas)}</div>
 <p><b>Efectiva</b> = el filtro llegó a {fmt['t']} °C y el hollín bajó al menos {fmt['p']} puntos. <b>Ya estaba limpio</b> = empezó con menos de {fmt['p']} % de hollín, así que no podía bajar {fmt['p']} puntos.</p>
-<h2>Por turno</h2><table class="r"><thead><tr><th>Turno</th><th>No efectivas</th><th>Efectivas</th><th>Ya estaba limpio</th><th>Sin datos</th><th>Total</th></tr></thead><tbody>{por_turno}</tbody></table>
+<h2>Por turno</h2><table class="r"><thead><tr><th>Turno</th>{''.join(f'<th>{t}</th>' for _, t in tarjetas)}<th>Total</th></tr></thead><tbody>{por_turno}</tbody></table>
 {f'<h2>¿Por qué no fueron efectivas?</h2><table class="r"><thead><tr><th>Motivo</th><th>Qué pasó</th><th>Eventos</th></tr></thead><tbody>{motivos}</tbody></table>' if ne else ''}
-<h2>Conclusiones</h2><ol>{''.join(f'<li>{e(x)}</li>' for x in (lineas if ses else ['No hubo regeneraciones en estos dos turnos.'] + lineas))}</ol>
+{'' if ses else '<p>No hubo regeneraciones en estos dos turnos.</p>'}
 <p class="n">{nota}</p>
 {''.join(sec)}
 </body></html>"""
@@ -534,24 +547,25 @@ def main():
     senales(api, vehiculos, ahora, desde)
     turnos = conductores_turno.cargar()
     ahora_ms = int(ahora.timestamp() * 1000)
-    entrada = {'ahora': ahora_ms, 'desde': int(desde.timestamp() * 1000), 'hasta': int(hasta.timestamp() * 1000), 'vehiculos': vehiculos}
+    entrada = {'ahora': ahora_ms, 'desde': int((desde - timedelta(days=1)).timestamp() * 1000), 'hasta': int(hasta.timestamp() * 1000), 'vehiculos': vehiculos}
     ruta = CARPETA_REPO / 'reportes' / f'Regeneraciones_DPF_Bogota_dia_y_noche_{hasta:%Y%m%d}.pdf'
     ruta.parent.mkdir(parents=True, exist_ok=True)
     resumen = {}
 
     def html_de(res):
         c = {**res['criterios'], 'caidaMin': CAIDA_MIN}
-        ses = completar(vehiculos, res, c, turnos)
+        todas = completar(vehiculos, res, c, turnos, desde)
+        ses, ayer = [s for s in todas if s['ini'] >= desde], [s for s in todas if s['pendiente']]
         nr = pendientes_al_cierre(vehiculos)
         # todos los vehículos, no solo los que tienen hollín/lámpara/testigo: la falla del motor basta (revisión de Codex)
         inh = [(v, ep) for v in vehiculos for ep in inhibiciones(v['filas'], desde, hasta)]
-        resumen.update(ef=sum(grupo(s, c, ahora_ms) == 'efectiva' for s in ses), total=len(ses), nr=len(nr), inh=len(inh),
+        resumen.update(ef=sum(grupo(s, c, ahora_ms) == 'efectiva' for s in ses), total=len(ses), ayer=len(ayer), nr=len(nr), inh=len(inh),
                        con=sum(bool(s['nombres']) for s in ses),
                        sd=sum(not any(v['filas'].get(k) for k in ('hollin', 'lampara', 'regen')) for v in vehiculos))
-        return armar_html(desde, hasta, ses, c, nr, inh, ahora_ms, turnos)
+        return armar_html(desde, hasta, ses, ayer, c, nr, inh, ahora_ms, turnos)
 
     evaluar_y_pdf(entrada, html_de, ruta)
-    print(f'{ruta.name}: {resumen["ef"]} de {resumen["total"]} regeneraciones efectivas, {resumen["con"]} con conductor, {resumen["inh"]} inhibiciones '
+    print(f'{ruta.name}: {resumen["ef"]} de {resumen["total"]} regeneraciones efectivas, {resumen["con"]} con conductor, {resumen["ayer"]} pendientes de ayer, {resumen["inh"]} inhibiciones '
           f'desde el interruptor, {resumen["nr"]} con lámpara u hollín alto al cierre, {resumen["sd"]} vehículos sin datos.')
     if not args.auto:
         try:
