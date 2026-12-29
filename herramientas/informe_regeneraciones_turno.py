@@ -1,12 +1,11 @@
-"""Informe de regeneraciones DPF de Bogotá (PDF): 04:30 (día y noche, 24 h) y 16:00 (turno de día).
+"""Informe de regeneraciones DPF de Bogotá (PDF): el día vencido, de 04:30 a 04:30. Sale a las 04:30 y otra vez a las 16:00.
 
 Pedido del usuario: llega como PDF por el bot de Telegram y el usuario lo reenvía. El 2026-12-28 pasó a uno solo en la
 madrugada y el 2026-12-29 volvió también el de la tarde, como respaldo. Formato del reporte de diciembre que aprobó: no efectivas por motivo, efectivas, ya
 estaba limpio, en curso, por confirmar y faltan lecturas, cada una con el conductor que tenía el camión según la hoja de turnos (conductores_turno.py).
 
   - Turnos: día (04:30 a 16:30) y noche (16:30 a 04:30), según la hora en que EMPEZÓ. Hora Bogotá.
-    El de la tarde sale a las 16:00 (pedido 29-12): lo que empieza de 16:00 a 16:30 va en el de la madrugada, como Día.
-  - Si el de las 04:30 no salió, se sigue intentando hasta las 20:30, antes que el de la tarde.
+  - El de las 16:00 lleva el mismo período ya cerrado (pedido 29-12, «turno vencido»): es respaldo y trae los conductores que se hayan anotado en el día.
   - Las regeneraciones salen del add-in Seguimiento de Regeneraciones DPF (su js en un navegador sin pantalla, entrada
     `informeTurno`): efectiva = el hollín bajó al menos CAIDA_MIN puntos y la entrada del DPF llegó a `tEfectiva` °C.
     La que empezó con menos de 10 % va aparte («Ya estaba limpio») y el hollín mínimo no entra en la regeneración siguiente.
@@ -52,13 +51,12 @@ TZ = ZoneInfo('America/Bogota')
 CIUDAD = 'Bogotá (Distrito)'
 CORTE_NOCHE = (4, 30)                 # (hora, minuto) en que cierra el turno de noche y sale el PDF del día completo
 CORTE_DIA = (16, 30)                  # (hora, minuto) en que termina el turno de día y empieza el de noche
-SALE_TARDE = (16, 0)                  # (hora, minuto) en que sale el PDF de la tarde, media hora antes de terminar el turno
+SALE_TARDE = (16, 0)                  # (hora, minuto) en que se vuelve a enviar el mismo día vencido, como respaldo
 CAIDA_MIN = 10                        # puntos de hollín para ser efectiva = REGEN_CAIDA_MIN_PP del add-in (28-12 se probó 3; el usuario volvió a 10)
 EN_CURSO, POR_CONFIRMAR = 'sd: Seguía en curso', 'sd: Terminó menos de 1 hora antes del cierre'
 SIN_CONDUCTOR = 'Pendiente actualización de conductores por controladores'
 HOJA_ATRASADA_H = 3                   # en diciembre el hueco normal a las 04:30 fue < 3 h; más = la hoja puede ir atrasada
-PLAZO_MADRUGADA_H = 16                # el de las 04:30 se reintenta hasta las 20:30: si falla en la mañana, sale en la tarde (pedido 29-12)
-PLAZO_TARDE_H = 4                     # el de las 16:00, hasta las 20:00; después ya va dentro del de la madrugada
+PLAZO_H = 16                          # horas después del cierre en que todavía se intenta enviar: hasta las 20:30
 CLAVE = '%Y-%m-%d %H:%M'              # formato de la clave de cada cierre en el estado
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
 # Inhibición desde el interruptor = la falla del MOTOR «regeneración activa del DPF inhibida debido al interruptor»
@@ -72,23 +70,19 @@ RUTA_ESTADO = CARPETA_REPO / 'reportes' / 'estado_informe_regen_turno.json'
 VEHICULOS_POR_LLAMADA = 8
 
 
-def cierres(ahora_bog):
-    """[(desde, hasta, horas de plazo)] de los últimos cierres: el de las 04:30 (24 h) y, si ya pasó, el de las 16:00 (turno de día)."""
+def periodo(ahora_bog):
+    """(desde, hasta, salida): el último día vencido (04:30 a 04:30) y la última hora en que tocaba enviarlo (04:30 o 16:00)."""
     m = ahora_bog.replace(hour=CORTE_NOCHE[0], minute=CORTE_NOCHE[1], second=0, microsecond=0)
     if ahora_bog < m:
         m -= timedelta(days=1)
     t = m.replace(hour=SALE_TARDE[0], minute=SALE_TARDE[1])
-    return [(m - timedelta(days=1), m, PLAZO_MADRUGADA_H)] + ([(m, t, PLAZO_TARDE_H)] if ahora_bog >= t else [])
+    return m - timedelta(days=1), m, t if ahora_bog >= t else m
 
 
 def por_enviar(ahora_bog, ultimo):
-    """(desde, hasta) del primer cierre sin enviar y dentro de su plazo, o None. ultimo = clave del último enviado."""
-    return next(((d, h) for d, h, plazo in cierres(ahora_bog)
-                 if ahora_bog - h <= timedelta(hours=plazo) and f'{h:{CLAVE}}' > (ultimo or '')), None)
-
-
-def solo_dia(desde, hasta):
-    return hasta - desde < timedelta(days=1)
+    """periodo() si esa salida no se ha enviado y no pasó el plazo, o None. ultimo = clave de la última salida enviada."""
+    p = periodo(ahora_bog)
+    return p if ahora_bog - p[1] <= timedelta(hours=PLAZO_H) and f'{p[2]:{CLAVE}}' > (ultimo or '') else None
 
 
 def turno_de(t):
@@ -98,16 +92,16 @@ def turno_de(t):
 def _probar_turnos():
     def t(h, m=0, d=11):
         return datetime(2026, 12, d, h, m, tzinfo=TZ)
-    madrugada, tarde = (t(4, 30, 10), t(4, 30)), (t(4, 30), t(16))
-    assert cierres(t(4, 29))[0][:2] == (t(4, 30, 9), t(4, 30, 10)) and [x[:2] for x in cierres(t(16))] == [madrugada, tarde]
+    madrugada = (t(4, 30, 10), t(4, 30), t(4, 30))
+    tarde = (*madrugada[:2], t(16))                      # el mismo día vencido, otra salida
+    assert periodo(t(4, 29))[:2] == (t(4, 30, 9), t(4, 30, 10)) and periodo(t(15, 59)) == madrugada and periodo(t(16)) == tarde
     ya = ('2026-12-10 16:00', '2026-12-11 04:30', '2026-12-11 16:00')
     assert por_enviar(t(4, 30), ya[0]) == por_enviar(t(4, 30), None) == por_enviar(t(12), ya[0]) == madrugada
     assert por_enviar(t(4, 31), ya[1]) is None and por_enviar(t(15, 59), ya[1]) is None
-    assert por_enviar(t(16), ya[1]) == tarde and por_enviar(t(16), ya[0]) == madrugada   # falló en la mañana: primero ese
+    assert por_enviar(t(16), ya[1]) == por_enviar(t(16), ya[0]) == tarde   # si falló en la mañana sale una sola vez
     assert por_enviar(t(16, 1), ya[2]) is None and por_enviar(t(20, 31), ya[0]) is None and por_enviar(t(4, 30, 12), ya[2])
     assert [turno_de(t(*x)) for x in ((4, 29), (4, 30), (16, 29), (16, 30), (0, 0))] == ['Noche', 'Día', 'Día', 'Noche', 'Noche']
     assert fechas_turno(t(4, 30, 10), t(4, 30)) == '10 y 11 de diciembre de 2026'
-    assert fechas_turno(*tarde) == '11 de diciembre de 2026'
     assert fechas_turno(datetime(2026, 12, 31, 4, 30), datetime(2027, 1, 1, 4, 30)) == '31 de diciembre de 2026 y 1 de enero de 2027'
 
 
@@ -287,10 +281,8 @@ def unidad(v):
 
 
 def fechas_turno(desde, hasta):
-    """Fechas del turno en palabras: «22 y 23 de diciembre de 2026», o una sola si cae en un día."""
+    """Fechas del turno en palabras: «22 y 23 de diciembre de 2026»."""
     d, h = desde.date(), hasta.date()
-    if d == h:
-        return f'{d.day} de {MESES[d.month - 1]} de {d.year}'
     if (d.month, d.year) == (h.month, h.year):
         return f'{d.day} y {h.day} de {MESES[h.month - 1]} de {h.year}'
     if d.year == h.year:
@@ -453,7 +445,7 @@ def armar_html(desde, hasta, ses, ayer, c, nr, inh, ahora_ms, turnos):
     tarjetas = [(ne, 'No efectivas'), (ef, 'Efectivas'), (lim, 'Ya estaba limpio')] + [
         x for x in ((cur, 'En curso de regeneración'), (conf, 'Por confirmar'), (sd, 'Faltan lecturas')) if x[0]]
     por_turno = ''.join(f'<tr{" class=tot" if n == "Total" else ""}><td>{n}</td>' + ''.join(
-        f'<td>{sum(n in ("Total", s["turno"]) for s in z)}</td>' for z in [z for z, _ in tarjetas] + [ses]) + '</tr>' for n in (('Total',) if solo_dia(desde, hasta) else ('Día', 'Noche', 'Total')))
+        f'<td>{sum(n in ("Total", s["turno"]) for s in z)}</td>' for z in [z for z, _ in tarjetas] + [ses]) + '</tr>' for n in ('Día', 'Noche', 'Total'))
     motivos = ''.join(f'<tr><td>{t.format(**fmt)}</td><td>{x.format(**fmt)}</td><td>{len(por[k])}</td></tr>' for k, (t, x) in MOTIVOS.items() if por[k])
 
     sec = []
@@ -513,10 +505,10 @@ small {{ display: block; font-weight: 400; font-size: 9.6px; line-height: 1.2; c
 .tar b {{ display: block; font-size: 24px; line-height: 1.2; color: #00786c; }}
 .n {{ font-size: 10.5px; color: #496579; margin-top: 9px; }}
 </style></head><body>
-<h1 class="t">Regeneraciones efectivas y no efectivas</h1><p>Bogotá, {"turno de día" if solo_dia(desde, hasta) else "turnos de día y de noche"}. Del {desde:%d/%m/%Y %H:%M} al {hasta:%d/%m/%Y %H:%M}.</p>
+<h1 class="t">Regeneraciones efectivas y no efectivas</h1><p>Bogotá, turnos de día y de noche. Del {desde:%d/%m/%Y %H:%M} al {hasta:%d/%m/%Y %H:%M}.</p>
 <div class="tar">{''.join(f'<div><b>{len(z)}</b>{t}</div>' for z, t in tarjetas)}</div>
 <p><b>Efectiva</b> = el filtro llegó a {fmt['t']} °C y el hollín bajó al menos {fmt['p']} puntos. <b>Ya estaba limpio</b> = empezó con menos de {fmt['p']} % de hollín, así que no podía bajar {fmt['p']} puntos.</p>
-<h2>{"Turno de día" if solo_dia(desde, hasta) else "Por turno"}</h2><table class="r"><thead><tr><th>Turno</th>{''.join(f'<th>{t}</th>' for _, t in tarjetas)}<th>Total</th></tr></thead><tbody>{por_turno}</tbody></table>
+<h2>Por turno</h2><table class="r"><thead><tr><th>Turno</th>{''.join(f'<th>{t}</th>' for _, t in tarjetas)}<th>Total</th></tr></thead><tbody>{por_turno}</tbody></table>
 {f'<h2>¿Por qué no fueron efectivas?</h2><table class="r"><thead><tr><th>Motivo</th><th>Qué pasó</th><th>Eventos</th></tr></thead><tbody>{motivos}</tbody></table>' if ne else ''}
 {'' if ses else '<p>No hubo regeneraciones en este período.</p>'}
 <p class="n">{nota}</p>
@@ -542,7 +534,7 @@ def enviar_pdf(ruta, caption):
 
 def main():
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    ap = argparse.ArgumentParser(description='Informe de regeneraciones DPF de Bogotá: 04:30 (día y noche) y 16:00 (turno de día).')
+    ap = argparse.ArgumentParser(description='Informe de regeneraciones DPF de Bogotá: el día vencido (04:30 a 04:30); sale a las 04:30 y a las 16:00.')
     ap.add_argument('--telegram', action='store_true', help='Mandar el PDF por el bot de Telegram.')
     ap.add_argument('--auto', action='store_true', help='Solo si hay un cierre sin enviar y dentro de su plazo (para el bot).')
     ap.add_argument('--al', help='Armar el informe como si fuera esta hora de Bogotá, "AAAA-MM-DD HH:MM" (ejemplos; no envía).')
@@ -557,13 +549,13 @@ def main():
         ahora = datetime.strptime(args.al, '%Y-%m-%d %H:%M').replace(tzinfo=TZ).astimezone(timezone.utc)
         args.auto = args.telegram = False
     ahora_bog = ahora.astimezone(TZ)
-    cierre = por_enviar(ahora_bog, cargar_estado().get('ultimo')) if args.auto else cierres(ahora_bog)[-1][:2]
+    cierre = por_enviar(ahora_bog, cargar_estado().get('ultimo')) if args.auto else periodo(ahora_bog)
     if not cierre:
         print('Informe de regeneraciones: nada por enviar a esta hora.')
         rrc.avisar_github(False)
         return
-    desde, hasta = cierre
-    clave = f'{hasta:{CLAVE}}'
+    desde, hasta, salida = cierre
+    clave = f'{salida:{CLAVE}}'
     ahora = hasta.astimezone(timezone.utc)   # todo se mira a la hora del cierre: si sale tarde, el informe es el mismo
 
     api = gc.conectar_geotab()
@@ -572,7 +564,7 @@ def main():
     turnos = conductores_turno.cargar()
     ahora_ms = int(ahora.timestamp() * 1000)
     entrada = {'ahora': ahora_ms, 'desde': int((desde - timedelta(days=1)).timestamp() * 1000), 'hasta': int(hasta.timestamp() * 1000), 'vehiculos': vehiculos}
-    ruta = CARPETA_REPO / 'reportes' / f'Regeneraciones_DPF_Bogota_{"dia" if solo_dia(desde, hasta) else "dia_y_noche"}_{hasta:%Y%m%d}.pdf'
+    ruta = CARPETA_REPO / 'reportes' / f'Regeneraciones_DPF_Bogota_dia_y_noche_{hasta:%Y%m%d}.pdf'
     ruta.parent.mkdir(parents=True, exist_ok=True)
     resumen = {}
 
@@ -598,7 +590,7 @@ def main():
         except OSError as e:
             print(f'(no se pudo copiar a Descargas: {e})')
     if args.telegram:
-        caption = (f'Regeneraciones DPF Bogotá · {"turno de día" if solo_dia(desde, hasta) else "día y noche"} ({fechas_turno(desde, hasta)}): {resumen["ef"]} de {resumen["total"]} '
+        caption = (f'Regeneraciones DPF Bogotá · día y noche ({fechas_turno(desde, hasta)}): {resumen["ef"]} de {resumen["total"]} '
                    f'efectivas, {resumen["inh"]} inhibiciones desde el interruptor, {resumen["nr"]} con la lámpara encendida o el hollín alto al cierre.')
         if enviar_pdf(ruta, caption):
             RUTA_ESTADO.write_text(json.dumps({'ultimo': clave}), encoding='utf-8')
