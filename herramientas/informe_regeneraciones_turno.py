@@ -50,7 +50,7 @@ CIUDAD = 'Bogotá (Distrito)'
 CORTE_NOCHE = (4, 30)                 # (hora, minuto) en que cierra el turno de noche y sale el PDF del día completo
 CORTE_DIA = (16, 30)                  # (hora, minuto) en que termina el turno de día y empieza el de noche
 CAIDA_MIN = 10                        # puntos de hollín para ser efectiva = REGEN_CAIDA_MIN_PP del add-in (28-12 se probó 3; el usuario volvió a 10)
-HOJA_ATRASADA_H = 3                   # entre semana salen camiones a toda hora: 3 h sin turnos nuevos = hoja atrasada
+HOJA_ATRASADA_H = 3                   # en diciembre el hueco normal a las 04:30 fue < 3 h; más = la hoja puede ir atrasada
 HORAS_TARDE_MAX = 4                   # pasado esto sin enviar (bot caído), ese día ya no se manda
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
 # Inhibición desde el interruptor = la falla del MOTOR «regeneración activa del DPF inhibida debido al interruptor»
@@ -464,7 +464,7 @@ def armar_html(desde, hasta, ses, c, nr, inh, ahora_ms, turnos):
             'La hoja de turnos no se pudo leer, por eso este informe sale sin conductores.')
     ultimo = turnos and turnos.datos_hasta(hasta.replace(tzinfo=None))
     if ultimo and hasta.replace(tzinfo=None) - ultimo > timedelta(hours=HOJA_ATRASADA_H):
-        nota += f' <b>La hoja solo tenía turnos hasta el {ultimo:%d/%m %H:%M}; por eso faltan nombres.</b>'
+        nota += f' <b>La hoja tenía turnos hasta el {ultimo:%d/%m %H:%M}; pueden faltar nombres de la noche.</b>'
     return f"""<!doctype html><html lang="es"><head><meta charset="utf-8"><style>
 * {{ box-sizing: border-box; }} body {{ margin: 0; color: #173648; font: 11.5px/1.35 'Segoe UI', 'Noto Sans', 'DejaVu Sans', Arial, sans-serif; }}
 h1 {{ font-size: 18px; margin: 20px 0 0; border-top: 4px solid #00786c; padding-top: 7px; break-after: avoid; }} h1.t {{ font-size: 23px; margin: 0; }}
