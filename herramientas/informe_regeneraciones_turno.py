@@ -1,24 +1,25 @@
-"""Informe diario de regeneraciones DPF de Bogotá (PDF): turno de día y turno de noche en un solo envío a las 04:30.
+"""Informe de regeneraciones DPF de Bogotá (PDF): 04:30 (día y noche, 24 h) y 16:30 (turno de día).
 
-Pedido del usuario: llega como PDF por el bot de Telegram y el usuario lo reenvía. Desde el 2026-12-28 es UNO solo en la
-madrugada (antes 04:30 y 16:30), con el formato del reporte de diciembre que aprobó: no efectivas por motivo, efectivas, ya
+Pedido del usuario: llega como PDF por el bot de Telegram y el usuario lo reenvía. El 2026-12-28 pasó a uno solo en la
+madrugada y el 2026-12-29 volvió también el de la tarde, como respaldo. Formato del reporte de diciembre que aprobó: no efectivas por motivo, efectivas, ya
 estaba limpio, en curso, por confirmar y faltan lecturas, cada una con el conductor que tenía el camión según la hoja de turnos (conductores_turno.py).
 
-  - Cubre 24 h, de 04:30 a 04:30: día (04:30 a 16:30) y noche (16:30 a 04:30), según la hora en que EMPEZÓ. Hora Bogotá.
+  - Turnos: día (04:30 a 16:30) y noche (16:30 a 04:30), según la hora en que EMPEZÓ. Hora Bogotá.
+  - Si el de las 04:30 no salió, se sigue intentando hasta las 20:30, antes que el de la tarde.
   - Las regeneraciones salen del add-in Seguimiento de Regeneraciones DPF (su js en un navegador sin pantalla, entrada
     `informeTurno`): efectiva = el hollín bajó al menos CAIDA_MIN puntos y la entrada del DPF llegó a `tEfectiva` °C.
     La que empezó con menos de 10 % va aparte («Ya estaba limpio») y el hollín mínimo no entra en la regeneración siguiente.
     Es la regla del tablero desde Seguimiento DPF v1.74; aquí, además, la que terminó hace menos de 1 h queda «Por confirmar».
-  - Las que cerraron en curso o por confirmar salen con su resultado al día siguiente («Quedaron pendientes ayer»), sin sumar.
+  - Las que cerraron en curso o por confirmar salen con su resultado en el informe siguiente («Quedaron pendientes…»), sin sumar.
   - Inhibición = el motor registró la regeneración inhibida desde el interruptor (falla SPN 3703, 2777 en Cummins);
     desde el 2026-12-24 ya no se usa el botón 2991, que no coincidió con ninguna inhibición real.
   - Lleva nombres: va solo a los chats fijos (TELEGRAM_CHAT_ID), no a quien se suscribió con /start, y no se publica como
     artefacto. Nunca imprimir nombres: el registro de Actions es público.
 
-    python informe_regeneraciones_turno.py                  # último día cerrado, PDF en reportes/ y Descargas
+    python informe_regeneraciones_turno.py                  # último cierre, PDF en reportes/ y Descargas
     python informe_regeneraciones_turno.py --telegram       # además lo manda por el bot
     python informe_regeneraciones_turno.py --auto --telegram
-        # lo que corre alertas-telegram.yml en cada ciclo: solo actúa una vez al día, en las 4 h siguientes a las 04:30;
+        # lo que corre alertas-telegram.yml en cada ciclo: solo actúa si hay un cierre sin enviar y en su plazo;
         # si no, sale enseguida sin conectarse a Geotab. Solo se marca enviado si el envío salió.
 
 Solo LEE datos de Geotab. Solo datos y observaciones, sin recomendaciones (va a gerencia y se reenvía).
@@ -54,7 +55,9 @@ CAIDA_MIN = 10                        # puntos de hollín para ser efectiva = RE
 EN_CURSO, POR_CONFIRMAR = 'sd: Seguía en curso', 'sd: Terminó menos de 1 hora antes del cierre'
 SIN_CONDUCTOR = 'Pendiente actualización de conductores por controladores'
 HOJA_ATRASADA_H = 3                   # en diciembre el hueco normal a las 04:30 fue < 3 h; más = la hoja puede ir atrasada
-HORAS_TARDE_MAX = 4                   # pasado esto sin enviar (bot caído), ese día ya no se manda
+PLAZO_MADRUGADA_H = 16                # el de las 04:30 se reintenta hasta las 20:30: si falla en la mañana, sale en la tarde (pedido 29-12)
+PLAZO_TARDE_H = 4                     # el de las 16:30, hasta las 20:30; después ya va dentro del de la madrugada
+CLAVE = '%Y-%m-%d %H:%M'              # formato de la clave de cada cierre en el estado
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
 # Inhibición desde el interruptor = la falla del MOTOR «regeneración activa del DPF inhibida debido al interruptor»
 # (SPN 3703, código 2777 en INSITE de Cummins). Desde 2026-12-24 reemplaza al botón 2991 (GoDiagnostic): en 120 días el
@@ -67,12 +70,23 @@ RUTA_ESTADO = CARPETA_REPO / 'reportes' / 'estado_informe_regen_turno.json'
 VEHICULOS_POR_LLAMADA = 8
 
 
-def ultimo_dia(ahora_bog):
-    """(desde, hasta) de las últimas 24 h cerradas a las 04:30, en hora Bogotá."""
-    hasta = ahora_bog.replace(hour=CORTE_NOCHE[0], minute=CORTE_NOCHE[1], second=0, microsecond=0)
-    if ahora_bog < hasta:
-        hasta -= timedelta(days=1)
-    return hasta - timedelta(days=1), hasta
+def cierres(ahora_bog):
+    """[(desde, hasta, horas de plazo)] de los últimos cierres: el de las 04:30 (24 h) y, si ya pasó, el de las 16:30 (turno de día)."""
+    m = ahora_bog.replace(hour=CORTE_NOCHE[0], minute=CORTE_NOCHE[1], second=0, microsecond=0)
+    if ahora_bog < m:
+        m -= timedelta(days=1)
+    t = m.replace(hour=CORTE_DIA[0], minute=CORTE_DIA[1])
+    return [(m - timedelta(days=1), m, PLAZO_MADRUGADA_H)] + ([(m, t, PLAZO_TARDE_H)] if ahora_bog >= t else [])
+
+
+def por_enviar(ahora_bog, ultimo):
+    """(desde, hasta) del primer cierre sin enviar y dentro de su plazo, o None. ultimo = clave del último enviado."""
+    return next(((d, h) for d, h, plazo in cierres(ahora_bog)
+                 if ahora_bog - h <= timedelta(hours=plazo) and f'{h:{CLAVE}}' > (ultimo or '')), None)
+
+
+def solo_dia(desde, hasta):
+    return hasta - desde < timedelta(days=1)
 
 
 def turno_de(t):
@@ -82,10 +96,16 @@ def turno_de(t):
 def _probar_turnos():
     def t(h, m=0, d=11):
         return datetime(2026, 12, d, h, m, tzinfo=TZ)
-    assert ultimo_dia(t(4, 29)) == (t(4, 30, 9), t(4, 30, 10))
-    assert ultimo_dia(t(4, 30)) == ultimo_dia(t(16, 31)) == (t(4, 30, 10), t(4, 30))   # a las 16:30 ya no hay otro envío
+    madrugada, tarde = (t(4, 30, 10), t(4, 30)), (t(4, 30), t(16, 30))
+    assert cierres(t(4, 29))[0][:2] == (t(4, 30, 9), t(4, 30, 10)) and [x[:2] for x in cierres(t(16, 30))] == [madrugada, tarde]
+    ya = ('2026-12-10 16:30', '2026-12-11 04:30', '2026-12-11 16:30')
+    assert por_enviar(t(4, 30), ya[0]) == por_enviar(t(4, 30), None) == por_enviar(t(12), ya[0]) == madrugada
+    assert por_enviar(t(4, 31), ya[1]) is None and por_enviar(t(16, 29), ya[1]) is None
+    assert por_enviar(t(16, 30), ya[1]) == tarde and por_enviar(t(16, 30), ya[0]) == madrugada   # falló en la mañana: primero ese
+    assert por_enviar(t(16, 31), ya[2]) is None and por_enviar(t(20, 31), ya[0]) is None and por_enviar(t(4, 30, 12), ya[2])
     assert [turno_de(t(*x)) for x in ((4, 29), (4, 30), (16, 29), (16, 30), (0, 0))] == ['Noche', 'Día', 'Día', 'Noche', 'Noche']
     assert fechas_turno(t(4, 30, 10), t(4, 30)) == '10 y 11 de diciembre de 2026'
+    assert fechas_turno(*tarde) == '11 de diciembre de 2026'
     assert fechas_turno(datetime(2026, 12, 31, 4, 30), datetime(2027, 1, 1, 4, 30)) == '31 de diciembre de 2026 y 1 de enero de 2027'
 
 
@@ -321,8 +341,7 @@ def grupo(s, c, ahora_ms):
 
 
 def quedo_pendiente(s, hollin_corte, corte_ms, c):
-    """True si en el informe anterior (cerrado en corte_ms) salió en curso o por confirmar. hollin_corte = mínimo hasta ese cierre.
-    shortcut: se recalcula, no se guarda; si aquel informe salió tarde, puede repetir un resultado que ya había dado."""
+    """True si en el informe anterior (cerrado en corte_ms) salió en curso o por confirmar. hollin_corte = mínimo hasta ese cierre."""
     return s['desde'] < corte_ms and (s['hasta'] > corte_ms or
                                       grupo({**s, 'hollinMin': hollin_corte}, c, corte_ms) == POR_CONFIRMAR)
 
@@ -432,7 +451,7 @@ def armar_html(desde, hasta, ses, ayer, c, nr, inh, ahora_ms, turnos):
     tarjetas = [(ne, 'No efectivas'), (ef, 'Efectivas'), (lim, 'Ya estaba limpio')] + [
         x for x in ((cur, 'En curso de regeneración'), (conf, 'Por confirmar'), (sd, 'Faltan lecturas')) if x[0]]
     por_turno = ''.join(f'<tr{" class=tot" if n == "Total" else ""}><td>{n}</td>' + ''.join(
-        f'<td>{sum(n in ("Total", s["turno"]) for s in z)}</td>' for z in [z for z, _ in tarjetas] + [ses]) + '</tr>' for n in ('Día', 'Noche', 'Total'))
+        f'<td>{sum(n in ("Total", s["turno"]) for s in z)}</td>' for z in [z for z, _ in tarjetas] + [ses]) + '</tr>' for n in (('Total',) if solo_dia(desde, hasta) else ('Día', 'Noche', 'Total')))
     motivos = ''.join(f'<tr><td>{t.format(**fmt)}</td><td>{x.format(**fmt)}</td><td>{len(por[k])}</td></tr>' for k, (t, x) in MOTIVOS.items() if por[k])
 
     sec = []
@@ -446,7 +465,7 @@ def armar_html(desde, hasta, ses, ayer, c, nr, inh, ahora_ms, turnos):
             (cur, 'En curso de regeneración', f'A las {hasta:%H:%M} el camión todavía estaba regenerando. El resultado sale en el informe siguiente.', 'Hollín inicial'),
             (conf, 'Por confirmar', 'Terminó menos de 1 hora antes del cierre y el hollín todavía podía bajar. El resultado sale en el informe siguiente.', 'Motivo'),
             (sd, 'Faltan lecturas', 'No llegó una lectura útil del hollín o de la temperatura, así que no se puede decir si limpió o no.', 'Motivo'),
-            (ayer, 'Quedaron pendientes ayer', f'A las {desde:%H:%M} del {desde:%d/%m} todavía no se sabía su resultado. No se suman al total de este informe.', 'Detalle')):
+            (ayer, f'Quedaron pendientes el {desde:%d/%m} a las {desde:%H:%M}', 'A esa hora todavía no se sabía su resultado. No se suman al total de este informe.', 'Detalle')):
         if z:
             sec.append(f'<h1>{titulo} ({len(z)})</h1><p class="x">{texto}</p>' + tabla(z, c, ahora_ms, cab, turnos))
     if inh:
@@ -477,7 +496,7 @@ def armar_html(desde, hasta, ses, ayer, c, nr, inh, ahora_ms, turnos):
             'La hoja de turnos no se pudo leer, por eso este informe sale sin conductores.')
     ultimo = turnos and turnos.datos_hasta(hasta.replace(tzinfo=None))
     if ultimo and hasta.replace(tzinfo=None) - ultimo > timedelta(hours=HOJA_ATRASADA_H):
-        nota += f' <b>La hoja tenía turnos hasta el {ultimo:%d/%m %H:%M}; pueden faltar nombres de la noche.</b>'
+        nota += f' <b>La hoja tenía turnos hasta el {ultimo:%d/%m %H:%M}; pueden faltar nombres.</b>'
     return f"""<!doctype html><html lang="es"><head><meta charset="utf-8"><style>
 * {{ box-sizing: border-box; }} body {{ margin: 0; color: #173648; font: 11.5px/1.35 'Segoe UI', 'Noto Sans', 'DejaVu Sans', Arial, sans-serif; }}
 h1 {{ font-size: 18px; margin: 20px 0 0; border-top: 4px solid #00786c; padding-top: 7px; break-after: avoid; }} h1.t {{ font-size: 23px; margin: 0; }}
@@ -492,12 +511,12 @@ small {{ display: block; font-weight: 400; font-size: 9.6px; line-height: 1.2; c
 .tar b {{ display: block; font-size: 24px; line-height: 1.2; color: #00786c; }}
 .n {{ font-size: 10.5px; color: #496579; margin-top: 9px; }}
 </style></head><body>
-<h1 class="t">Regeneraciones efectivas y no efectivas</h1><p>Bogotá, turnos de día y de noche. Del {desde:%d/%m/%Y %H:%M} al {hasta:%d/%m/%Y %H:%M}.</p>
+<h1 class="t">Regeneraciones efectivas y no efectivas</h1><p>Bogotá, {"turno de día" if solo_dia(desde, hasta) else "turnos de día y de noche"}. Del {desde:%d/%m/%Y %H:%M} al {hasta:%d/%m/%Y %H:%M}.</p>
 <div class="tar">{''.join(f'<div><b>{len(z)}</b>{t}</div>' for z, t in tarjetas)}</div>
 <p><b>Efectiva</b> = el filtro llegó a {fmt['t']} °C y el hollín bajó al menos {fmt['p']} puntos. <b>Ya estaba limpio</b> = empezó con menos de {fmt['p']} % de hollín, así que no podía bajar {fmt['p']} puntos.</p>
-<h2>Por turno</h2><table class="r"><thead><tr><th>Turno</th>{''.join(f'<th>{t}</th>' for _, t in tarjetas)}<th>Total</th></tr></thead><tbody>{por_turno}</tbody></table>
+<h2>{"Turno de día" if solo_dia(desde, hasta) else "Por turno"}</h2><table class="r"><thead><tr><th>Turno</th>{''.join(f'<th>{t}</th>' for _, t in tarjetas)}<th>Total</th></tr></thead><tbody>{por_turno}</tbody></table>
 {f'<h2>¿Por qué no fueron efectivas?</h2><table class="r"><thead><tr><th>Motivo</th><th>Qué pasó</th><th>Eventos</th></tr></thead><tbody>{motivos}</tbody></table>' if ne else ''}
-{'' if ses else '<p>No hubo regeneraciones en estos dos turnos.</p>'}
+{'' if ses else '<p>No hubo regeneraciones en este período.</p>'}
 <p class="n">{nota}</p>
 {''.join(sec)}
 </body></html>"""
@@ -521,9 +540,9 @@ def enviar_pdf(ruta, caption):
 
 def main():
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    ap = argparse.ArgumentParser(description='Informe diario (día y noche) de regeneraciones DPF de Bogotá.')
+    ap = argparse.ArgumentParser(description='Informe de regeneraciones DPF de Bogotá: 04:30 (día y noche) y 16:30 (turno de día).')
     ap.add_argument('--telegram', action='store_true', help='Mandar el PDF por el bot de Telegram.')
-    ap.add_argument('--auto', action='store_true', help='Una vez al día, en las 4 h siguientes a las 04:30 (para el bot).')
+    ap.add_argument('--auto', action='store_true', help='Solo si hay un cierre sin enviar y dentro de su plazo (para el bot).')
     ap.add_argument('--al', help='Armar el informe como si fuera esta hora de Bogotá, "AAAA-MM-DD HH:MM" (ejemplos; no envía).')
     args = ap.parse_args()
     _probar_turnos()
@@ -535,12 +554,15 @@ def main():
     if args.al:
         ahora = datetime.strptime(args.al, '%Y-%m-%d %H:%M').replace(tzinfo=TZ).astimezone(timezone.utc)
         args.auto = args.telegram = False
-    desde, hasta = ultimo_dia(ahora.astimezone(TZ))
-    clave = hasta.strftime('%Y-%m-%d %H:%M')
-    if args.auto and (cargar_estado().get('ultimo') == clave or ahora - hasta > timedelta(hours=HORAS_TARDE_MAX)):
-        print(f'Informe diario: el de {clave} ya se envió o ya pasó su hora.')
+    ahora_bog = ahora.astimezone(TZ)
+    cierre = por_enviar(ahora_bog, cargar_estado().get('ultimo')) if args.auto else cierres(ahora_bog)[-1][:2]
+    if not cierre:
+        print('Informe de regeneraciones: nada por enviar a esta hora.')
         rrc.avisar_github(False)
         return
+    desde, hasta = cierre
+    clave = f'{hasta:{CLAVE}}'
+    ahora = hasta.astimezone(timezone.utc)   # todo se mira a la hora del cierre: si sale tarde, el informe es el mismo
 
     api = gc.conectar_geotab()
     vehiculos = vehiculos_bogota(api, ahora)
@@ -548,7 +570,7 @@ def main():
     turnos = conductores_turno.cargar()
     ahora_ms = int(ahora.timestamp() * 1000)
     entrada = {'ahora': ahora_ms, 'desde': int((desde - timedelta(days=1)).timestamp() * 1000), 'hasta': int(hasta.timestamp() * 1000), 'vehiculos': vehiculos}
-    ruta = CARPETA_REPO / 'reportes' / f'Regeneraciones_DPF_Bogota_dia_y_noche_{hasta:%Y%m%d}.pdf'
+    ruta = CARPETA_REPO / 'reportes' / f'Regeneraciones_DPF_Bogota_{"dia" if solo_dia(desde, hasta) else "dia_y_noche"}_{hasta:%Y%m%d}.pdf'
     ruta.parent.mkdir(parents=True, exist_ok=True)
     resumen = {}
 
@@ -574,7 +596,7 @@ def main():
         except OSError as e:
             print(f'(no se pudo copiar a Descargas: {e})')
     if args.telegram:
-        caption = (f'Regeneraciones DPF Bogotá · día y noche ({fechas_turno(desde, hasta)}): {resumen["ef"]} de {resumen["total"]} '
+        caption = (f'Regeneraciones DPF Bogotá · {"turno de día" if solo_dia(desde, hasta) else "día y noche"} ({fechas_turno(desde, hasta)}): {resumen["ef"]} de {resumen["total"]} '
                    f'efectivas, {resumen["inh"]} inhibiciones desde el interruptor, {resumen["nr"]} con la lámpara encendida o el hollín alto al cierre.')
         if enviar_pdf(ruta, caption):
             RUTA_ESTADO.write_text(json.dumps({'ultimo': clave}), encoding='utf-8')

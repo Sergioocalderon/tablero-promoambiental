@@ -313,9 +313,9 @@ jobs:
             gh cache delete "$id" || echo "  -> ya no existia: $id"
           done
 
-      # --- Informe diario de regeneraciones DPF, Bogota (2026-12-11; uno solo con dia y noche desde 2026-12-28) ---
-      # PDF a las 04:30 con las 24 h anteriores, para reenviar a Mantenimiento y Operaciones. El script sale enseguida salvo
-      # una vez al dia; el estado viaja en el cache regen-turno-. Lleva nombres de conductores: NO publicarlo como artefacto.
+      # --- Informe de regeneraciones DPF, Bogota (2026-12-11; 04:30 dia y noche, 16:30 turno de dia) ---
+      # PDF a las 04:30 (24 h) y a las 16:30 (turno de dia, respaldo), para reenviar a Mantenimiento y Operaciones. El script sale enseguida salvo
+      # esas dos veces al dia; el estado viaja en el cache regen-turno-. Lleva nombres de conductores: NO publicarlo como artefacto.
       - name: Restaurar estado del informe de turno
         if: always()
         continue-on-error: true
