@@ -143,6 +143,7 @@ def cargar_estado():
         "seguimiento_revolucion_notificados": [], "seguimiento_dpf_notificados": [],
         "chip_nfc_notificados": [], "regen_seguidas_notificados": [], "inhibicion_dpf_notificados": [],
         "fallas_ultimo_aviso": {}, "hollin_parar_activos": [], "umbral_regen": {}, "errores_avisados": {},
+        "informe_autorizados": [], "informe_pedidos": [],
     }
     # En Actions el estado solo vive en la caché: si no está, se perdieron suscriptores y /seguir (main() lo avisa).
     perdido = dict(default, _estado_perdido=True) if os.environ.get("GITHUB_ACTIONS") else default
@@ -160,7 +161,7 @@ def cargar_estado():
             "temperatura_motor_notificados",
             "vehiculos_seguimiento", "seguimiento_fallas_notificadas",
             "seguimiento_revolucion_notificados", "seguimiento_dpf_notificados", "chip_nfc_notificados", "regen_seguidas_notificados",
-            "hollin_parar_activos", "inhibicion_dpf_notificados",
+            "hollin_parar_activos", "inhibicion_dpf_notificados", "informe_autorizados", "informe_pedidos",
         ):
             valor = datos.get(clave)
             if isinstance(valor, list):
@@ -205,6 +206,8 @@ def guardar_estado(estado):
         "hollin_parar_activos": estado.get("hollin_parar_activos", []),
         "umbral_regen": estado.get("umbral_regen", {}),
         "errores_avisados": estado.get("errores_avisados", {}),
+        "informe_autorizados": estado.get("informe_autorizados", []),
+        "informe_pedidos": estado.get("informe_pedidos", []),
     }
     with open(ESTADO_PATH, "w", encoding="utf-8") as f:
         json.dump(estado_a_guardar, f)
@@ -226,12 +229,29 @@ def enviar_a_chat(token, chat_id, texto):
         return False
 
 
+def _chats_fijos():
+    return [c.strip() for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
+
+
+def _lista_guardada(clave):
+    """Lista de chats del estado persistido, para los procesos que corren aparte de main() (no depende del cwd)."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ESTADO_PATH), encoding="utf-8") as f:
+            return [str(c) for c in json.load(f).get(clave, [])]
+    except (OSError, ValueError):
+        return []
+
+
+def chats_informe():
+    """Quienes reciben el informe DPF con nombres de conductores: los fijos y los que ellos autorizaron. Nunca los de /start."""
+    return list(dict.fromkeys(_chats_fijos() + _lista_guardada("informe_autorizados")))
+
+
 def _chat_ids_destino():
     """Lista final de chat_id a los que se manda cada alerta: los fijos en
     TELEGRAM_CHAT_ID (separados por coma, ej. '111111,222222') mas los que se
     auto-suscribieron escribiendole /start al bot (ver
     _CHAT_IDS_SUSCRITOS/responder_mensajes_nuevos), sin duplicados."""
-    chat_ids_fijos = [c.strip() for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
     suscritos = _CHAT_IDS_SUSCRITOS
     if not suscritos:
         # CAMBIO (2026-10-10): _CHAT_IDS_SUSCRITOS solo se llena dentro de main() de este
@@ -239,12 +259,8 @@ def _chat_ids_destino():
         # de senales del motor, que corren como pasos aparte del workflow) mandaban SOLO a
         # los chats fijos: quien se suscribia con /start no recibia sus avisos. Se lee la
         # lista del estado persistido (junto a este archivo, sin depender del cwd).
-        try:
-            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ESTADO_PATH), encoding="utf-8") as f:
-                suscritos = [str(c) for c in json.load(f).get("suscriptores", [])]
-        except (OSError, ValueError):
-            suscritos = []
-    return list(dict.fromkeys(chat_ids_fijos + suscritos))
+        suscritos = _lista_guardada("suscriptores")
+    return list(dict.fromkeys(_chats_fijos() + suscritos))
 
 
 def enviar_telegram(texto, solo_fijos=False):
@@ -255,8 +271,7 @@ def enviar_telegram(texto, solo_fijos=False):
     solo_fijos: solo a TELEGRAM_CHAT_ID (avisos internos del bot, no para los suscritos)."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     ok_alguno = False
-    fijos = [c.strip() for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
-    for chat_id in (fijos if solo_fijos else _chat_ids_destino()):
+    for chat_id in (_chats_fijos() if solo_fijos else _chat_ids_destino()):
         try:
             resp = requests.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
@@ -308,8 +323,78 @@ TEXTO_BIENVENIDA = (
     "sobre-revolución, DPF pendiente) te llega destacada, con PDF en el caso "
     "de fallas.\n"
     "/dejarseguir <placa> -- lo saca del seguimiento.\n"
-    "/seguimiento -- lista los vehículos en seguimiento ahora mismo."
+    "/seguimiento -- lista los vehículos en seguimiento ahora mismo.\n\n"
+    "📄 /informe -- pide recibir el informe de regeneraciones. Lo aprueba quien administra el bot."
 )
+
+
+def _telegram(metodo, **datos):
+    """Una llamada a la API del bot. Nunca lanza ni imprime datos (el registro es publico): devuelve la respuesta, o {} si fallo."""
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/{metodo}", json=datos, timeout=15)
+        if r.ok:
+            return r.json()
+        print(f"*** Telegram {metodo}: {r.status_code} ***")
+    except (requests.RequestException, ValueError) as e:
+        print(f"*** Telegram {metodo}: {type(e).__name__} ***")
+    return {}
+
+
+def _botones_informe(cid, *cuales):
+    todos = {"si": "✅ Autorizar", "no": "❌ No autorizar", "quitar": "🚫 Quitar acceso"}
+    return {"inline_keyboard": [[{"text": todos[k], "callback_data": f"informe:{'no' if k == 'quitar' else k}:{cid}"} for k in cuales]]}
+
+
+def _quien(chat):
+    nombre = " ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x) or "Sin nombre"
+    return f"Nombre en Telegram: {nombre}" + (f"\nUsuario: @{chat['username']}" if chat.get("username") else "")
+
+
+def _pedir_informe(estado, chat):
+    """La solicitud les llega a los chats fijos con botones. Solo en chat privado: autorizar un grupo seria autorizar a todos."""
+    cid, pedidos = str(chat["id"]), estado.setdefault("informe_pedidos", [])
+    if chat.get("type") != "private":
+        texto = "Escríbame /informe en un chat privado."
+    elif cid in _chats_fijos() or cid in estado.get("informe_autorizados", []):
+        texto = "Ya está autorizado para recibir el informe de regeneraciones."
+    elif cid in pedidos:
+        texto = "Su solicitud ya está pendiente de aprobación."
+    elif any([_telegram("sendMessage", chat_id=fijo, reply_markup=_botones_informe(cid, "si", "no"),
+                        text="📄 Solicitud para recibir el informe de regeneraciones (lleva nombres de conductores)\n\n" + _quien(chat))
+              for fijo in _chats_fijos()]):
+        pedidos.append(cid)
+        texto = "Solicitud enviada. Le aviso cuando la respondan."
+    else:
+        texto = "No se pudo enviar la solicitud. Intente de nuevo en unos minutos."
+    _telegram("sendMessage", chat_id=cid, text=texto)
+
+
+def _responder_boton(estado, boton):
+    """Autorizar o quitar a alguien del informe. Solo valen los botones pulsados en un chat fijo."""
+    mensaje = boton.get("message") or {}
+    chat_id = str((mensaje.get("chat") or {}).get("id"))
+    m = re.fullmatch(r"informe:(si|no):(\d+)", boton.get("data") or "")
+    if not m or chat_id not in _chats_fijos():
+        return
+    si, cid = m[1] == "si", m[2]
+    autorizados, pedidos = (estado.setdefault(k, []) for k in ("informe_autorizados", "informe_pedidos"))
+    cambia = cid in pedidos or si != (cid in autorizados)
+    estado["informe_pedidos"] = [c for c in pedidos if c != cid]
+    estado["informe_autorizados"] = [c for c in autorizados if c != cid] + [cid] * si
+    if cambia:
+        _telegram("sendMessage", chat_id=cid, text="✅ Quedó autorizado. Recibirá el informe de regeneraciones a las 04:30 y a las 16:30."
+                  if si else "El informe de regeneraciones no está autorizado para usted.")
+    _telegram("editMessageText", chat_id=chat_id, message_id=mensaje.get("message_id"),
+              text=(mensaje.get("text") or "").split("\n\nEstado: ")[0] + "\n\nEstado: " + ("✅ Autorizado" if si else "❌ Sin acceso"),
+              reply_markup=_botones_informe(cid, "quitar" if si else "si"))
+
+
+def _listar_autorizados(estado, chat_id):
+    autorizados = estado.get("informe_autorizados", [])
+    _telegram("sendMessage", chat_id=chat_id, text=f"Autorizados para el informe de regeneraciones, además de los chats fijos: {len(autorizados)}")
+    for cid in autorizados:
+        _telegram("sendMessage", chat_id=chat_id, reply_markup=_botones_informe(cid, "quitar"),
+                  text=_quien(_telegram("getChat", chat_id=cid).get("result") or {}))
 
 
 def _buscar_vehiculo_por_texto(devices, texto_busqueda):
@@ -340,12 +425,14 @@ def responder_mensajes_nuevos(api, estado):
       criticidad) y se lo manda a quien lo pidio.
     - /reporte_velocidad: genera al vuelo un PDF con los excesos de velocidad
       (regla NOMBRE_REGLA_VELOCIDAD) del turno en curso hasta este momento.
-    - /miid: contesta el numero de chat de quien escribe.
+    - /informe: pide recibir el informe DPF con conductores; la solicitud les llega a los
+      chats fijos con botones y ellos deciden (_pedir_informe/_responder_boton).
+    - /autorizados (solo chats fijos): quienes lo reciben, con boton para quitarlos.
     Usa el offset guardado en el estado para no re-procesar ni re-responder los
     mismos mensajes en cada corrida del cron (cada 5 min); nunca lanza una
     excepcion que frene el resto del script."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
-    params = {"timeout": 0}
+    params = {"timeout": 0, "allowed_updates": '["message", "callback_query"]'}
     offset = estado.get("ultimo_update_id_procesado")
     if offset is not None:
         params["offset"] = offset + 1
@@ -360,6 +447,9 @@ def responder_mensajes_nuevos(api, estado):
     estado.setdefault("suscriptores", [])
     for act in actualizaciones:
         estado["ultimo_update_id_procesado"] = act["update_id"]
+        if act.get("callback_query"):
+            _responder_boton(estado, act["callback_query"])
+            continue
         mensaje = act.get("message") or {}
         texto = (mensaje.get("text") or "").strip()
         chat_id = mensaje.get("chat", {}).get("id")
@@ -381,9 +471,11 @@ def responder_mensajes_nuevos(api, estado):
             except Exception as e:
                 print(f"*** No se pudo enviar bienvenida a chat_id={chat_id}: {e} ***")
 
-        elif texto.startswith("/miid"):
-            # para autorizar a alguien en el informe con nombres (secret INFORME_CHAT_IDS); decir el numero no autoriza nada
-            enviar_a_chat(token, chat_id, f"Su número de Telegram es {chat_id}. Envíelo a quien administra el bot.")
+        elif texto.startswith("/informe"):
+            _pedir_informe(estado, mensaje["chat"])
+
+        elif texto.startswith("/autorizados") and str(chat_id) in _chats_fijos():
+            _listar_autorizados(estado, chat_id)
 
         elif texto.startswith("/reporte_velocidad") and not REPORTE_VELOCIDAD:
             try:
@@ -3111,8 +3203,8 @@ def main():
           f"{len(estado['regeneracion_dpf_notificados'])} regeneraciones DPF ya notificadas antes.")
     errores = {}   # aviso -> error de esta corrida; _avisar_errores lo manda a los chats fijos y el workflow sale en rojo
     if estado.pop('_estado_perdido', False):
-        errores['Estado del bot'] = ('no se encontró el estado guardado (caché de GitHub): la lista de suscritos por /start '
-                                     'y los vehículos en /seguir quedaron vacíos; hay que volver a escribirlos')
+        errores['Estado del bot'] = ('no se encontró el estado guardado (caché de GitHub): la lista de suscritos por /start, '
+                                     'los vehículos en /seguir y los autorizados con /informe quedaron vacíos; hay que volver a escribirlos')
 
     # Se guarda el estado pase lo que pase (incluso si algo falla a mitad de camino),
     # para no volver a notificar lo que ya se envio en esta misma corrida. Sin esto,

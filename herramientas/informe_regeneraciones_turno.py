@@ -13,7 +13,7 @@ estaba limpio, en curso, por confirmar y faltan lecturas, cada una con el conduc
   - Las que cerraron en curso o por confirmar salen con su resultado en el informe siguiente («Quedaron pendientes…»), sin sumar.
   - Inhibición = el motor registró la regeneración inhibida desde el interruptor (falla SPN 3703, 2777 en Cummins);
     desde el 2026-12-24 ya no se usa el botón 2991, que no coincidió con ninguna inhibición real.
-  - Lleva nombres: va solo a los chats fijos (TELEGRAM_CHAT_ID) y a los autorizados (secret INFORME_CHAT_IDS, separados por coma), no a quien se suscribió con /start, y no se publica como
+  - Lleva nombres: va solo a los chats fijos (TELEGRAM_CHAT_ID) y a los que ellos autorizaron con /informe, no a quien se suscribió con /start, y no se publica como
     artefacto. Nunca imprimir nombres: el registro de Actions es público.
 
     python informe_regeneraciones_turno.py                  # último cierre, PDF en reportes/ y Descargas
@@ -533,8 +533,7 @@ def enviar_pdf(ruta, caption):
     """Solo a los chats fijos y a los autorizados: el PDF lleva nombres y a la lista de /start se suma cualquiera que le escriba al bot."""
     import telegram_alertas as tg
     ok = False
-    ids = f"{os.environ['TELEGRAM_CHAT_ID']},{os.environ.get('INFORME_CHAT_IDS', '')}"
-    for chat_id in dict.fromkeys(c.strip() for c in ids.split(',') if c.strip()):
+    for chat_id in tg.chats_informe():
         ok = tg._enviar_documento_telegram(chat_id, ruta, ruta.name, caption) or ok
     return ok
 
