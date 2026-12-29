@@ -7,8 +7,8 @@ estaba limpio y sin datos, cada una con el conductor que tenía el camión segú
   - Cubre 24 h, de 04:30 a 04:30: día (04:30 a 16:30) y noche (16:30 a 04:30), según la hora en que EMPEZÓ. Hora Bogotá.
   - Las regeneraciones salen del add-in Seguimiento de Regeneraciones DPF (su js en un navegador sin pantalla, entrada
     `informeTurno`): efectiva = el hollín bajó al menos CAIDA_MIN puntos y la entrada del DPF llegó a `tEfectiva` °C.
-    Tres diferencias con el tablero, pedidas por el usuario: bastan 3 puntos de bajada (el tablero pide 10), la que empezó
-    con menos de 3 % va aparte («Ya estaba limpio») y el hollín mínimo no entra en la regeneración siguiente.
+    La que empezó con menos de 10 % va aparte («Ya estaba limpio») y el hollín mínimo no entra en la regeneración siguiente.
+    Es la regla del tablero desde Seguimiento DPF v1.74; aquí, además, la que terminó hace menos de 1 h queda «Sin datos».
   - Inhibición = el motor registró la regeneración inhibida desde el interruptor (falla SPN 3703, 2777 en Cummins);
     desde el 2026-12-24 ya no se usa el botón 2991, que no coincidió con ninguna inhibición real.
   - Lleva nombres: va solo a los chats fijos (TELEGRAM_CHAT_ID), no a quien se suscribió con /start, y no se publica como
@@ -49,7 +49,7 @@ TZ = ZoneInfo('America/Bogota')
 CIUDAD = 'Bogotá (Distrito)'
 CORTE_NOCHE = (4, 30)                 # (hora, minuto) en que cierra el turno de noche y sale el PDF del día completo
 CORTE_DIA = (16, 30)                  # (hora, minuto) en que termina el turno de día y empieza el de noche
-CAIDA_MIN = 3                         # puntos de hollín para ser efectiva (usuario, 2026-12-28: «nueve es un valor grande»); el add-in usa 10
+CAIDA_MIN = 10                        # puntos de hollín para ser efectiva = REGEN_CAIDA_MIN_PP del add-in (28-12 se probó 3; el usuario volvió a 10)
 HOJA_ATRASADA_H = 3                   # entre semana salen camiones a toda hora: 3 h sin turnos nuevos = hoja atrasada
 HORAS_TARDE_MAX = 4                   # pasado esto sin enviar (bot caído), ese día ya no se manda
 ID_TEMP_DPF = 'a4EQ0_7ZN40eiRAgigUMXtw'   # temperatura de entrada del DPF (la misma del historial del add-in)
@@ -287,7 +287,7 @@ MOTIVOS = {
 
 def grupo(s, c, ahora_ms):
     """'efectiva', 'limpio', una clave de MOTIVOS, o 'sd: <qué falta>' si no se puede saber. Uno solo por regeneración."""
-    # los porcentajes como se imprimen (f_pct): 24 % -> 21 % siempre son 3 puntos
+    # los porcentajes como se imprimen (f_pct): 24 % -> 14 % siempre son 10 puntos
     antes, mn = (None if s[k] is None else round(s[k]) for k in ('hollinAntes', 'hollinMin'))
     t = s['tempMax']
     caida = None if antes is None or mn is None else antes - mn
@@ -297,7 +297,7 @@ def grupo(s, c, ahora_ms):
         return 'efectiva'
     if s['hasta'] + c['hollinDespuesMin'] * 60000 > ahora_ms:   # el hollín todavía puede bajar
         return 'sd: Terminó menos de 1 hora antes del cierre'
-    if antes is not None and antes < c['caidaMin']:
+    if caida is not None and antes < c['caidaMin']:
         return 'limpio'
     if s['minutos'] >= c['abortadaMin'] and not (t is not None and t < c['tSinCalentar']):
         if antes is None:
@@ -386,13 +386,13 @@ def _probar_grupos():
     def g(antes, mn, t, minutos=30, apagado=False, resultado='', hasta=0, tope=False):
         return grupo({'hollinAntes': antes, 'hollinMin': mn, 'tempMax': t, 'minutos': minutos, 'apagado': apagado, 'resultado': resultado,
                       'hasta': hasta, 'topeAntes': tope, 'topeDespues': tope}, c, 10 * HORA)
-    assert g(80, 10, 500) == g(80, 10, 500, apagado=True) == g(80, 77, 450, hasta=10 * HORA) == g(24, 15, 552) == g(23.6, 21.4, 500) == 'efectiva'
-    assert g(80, 80, 500) == g(80, 78, 500) == g(9, 9, 500) == g(80, 95, 500) == 'corto'   # igual, casi igual o subió
-    assert g(80, 78, 449.9) == 'frio' and g(80, 77, 449.9) == 'bajo' and g(80, 80, None) == 'sintemp'
-    assert g(2, 0, 500) == g(0, 0, 300, apagado=True) == 'limpio' and g(80, 80, 300, apagado=True) == 'apagado'
+    assert g(80, 10, 500) == g(80, 10, 500, apagado=True) == g(80, 70, 450, hasta=10 * HORA) == g(23.6, 14.4, 500) == 'efectiva'
+    assert g(80, 80, 500) == g(24, 15, 552) == g(80, 95, 500) == 'corto'   # igual, bajó 9 o subió
+    assert g(80, 71, 449.9) == 'frio' and g(80, 70, 449.9) == 'bajo' and g(80, 80, None) == 'sintemp'
+    assert g(9, 0, 500) == g(0, 0, 300, apagado=True) == 'limpio' and g(80, 80, 300, apagado=True) == 'apagado'
     assert g(80, 80, 300, minutos=1) == 'breve' and g(80, 10, 500, resultado='EN_CURSO') == 'sd: Seguía en curso'
     assert g(None, 10, 500) == 'sd: Falta hollín inicial' and g(None, 10, 500, tope=True) == 'sd: Hollín inicial en el tope del sensor'
-    assert g(80, None, 500) == 'sd: Falta hollín del evento' and g(80, 10, None) == 'sd: Falta la temperatura'
+    assert g(80, None, 500) == g(5, None, 500) == 'sd: Falta hollín del evento' and g(80, 10, None) == 'sd: Falta la temperatura'
     assert g(80, 80, 500, hasta=9.5 * HORA) == 'sd: Terminó menos de 1 hora antes del cierre'
 
 
