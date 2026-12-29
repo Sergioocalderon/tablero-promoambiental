@@ -340,6 +340,7 @@ def responder_mensajes_nuevos(api, estado):
       criticidad) y se lo manda a quien lo pidio.
     - /reporte_velocidad: genera al vuelo un PDF con los excesos de velocidad
       (regla NOMBRE_REGLA_VELOCIDAD) del turno en curso hasta este momento.
+    - /miid: contesta el numero de chat de quien escribe.
     Usa el offset guardado en el estado para no re-procesar ni re-responder los
     mismos mensajes en cada corrida del cron (cada 5 min); nunca lanza una
     excepcion que frene el resto del script."""
@@ -379,6 +380,10 @@ def responder_mensajes_nuevos(api, estado):
                 print(f"Bienvenida enviada a chat_id={chat_id}")
             except Exception as e:
                 print(f"*** No se pudo enviar bienvenida a chat_id={chat_id}: {e} ***")
+
+        elif texto.startswith("/miid"):
+            # para autorizar a alguien en el informe con nombres (secret INFORME_CHAT_IDS); decir el numero no autoriza nada
+            enviar_a_chat(token, chat_id, f"Su número de Telegram es {chat_id}. Envíelo a quien administra el bot.")
 
         elif texto.startswith("/reporte_velocidad") and not REPORTE_VELOCIDAD:
             try:

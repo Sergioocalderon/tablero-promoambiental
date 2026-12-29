@@ -336,6 +336,7 @@ jobs:
         env:
           HOJA_TURNOS_URL: ${{ secrets.HOJA_TURNOS_URL }}   # enlace de la hoja de turnos (secret: abre nombres y cedulas)
           INFORME_ELABORADO_POR: ${{ vars.INFORME_ELABORADO_POR }}   # firma del pie del PDF (variable del repo: el repo es publico)
+          INFORME_CHAT_IDS: ${{ secrets.INFORME_CHAT_IDS }}   # autorizados a recibir el informe con nombres, ademas de TELEGRAM_CHAT_ID
           GEOTAB_USUARIO: ${{ secrets.GEOTAB_USUARIO }}
           GEOTAB_CONTRASENA: ${{ secrets.GEOTAB_CONTRASENA }}
           GEOTAB_DATABASE: ${{ secrets.GEOTAB_DATABASE }}
