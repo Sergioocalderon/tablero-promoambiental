@@ -382,7 +382,7 @@ def _responder_boton(estado, boton):
     estado["informe_pedidos"] = [c for c in pedidos if c != cid]
     estado["informe_autorizados"] = [c for c in autorizados if c != cid] + [cid] * si
     if cambia:
-        _telegram("sendMessage", chat_id=cid, text="✅ Quedó autorizado. Recibirá el informe de regeneraciones a las 04:30 y a las 16:30."
+        _telegram("sendMessage", chat_id=cid, text="✅ Quedó autorizado. Recibirá el informe de regeneraciones a las 04:30 y a las 16:00."
                   if si else "El informe de regeneraciones no está autorizado para usted.")
     _telegram("editMessageText", chat_id=chat_id, message_id=mensaje.get("message_id"),
               text=(mensaje.get("text") or "").split("\n\nEstado: ")[0] + "\n\nEstado: " + ("✅ Autorizado" if si else "❌ Sin acceso"),
